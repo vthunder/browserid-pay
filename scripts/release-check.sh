@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# The fast local equivalent of .github/workflows/release-candidate.yml: what
-# must be green before a commit is pushed to the staging mirror and submitted
-# for approval. The mirror's run of that workflow is what qualifies a
-# submission (sandmill-infra/ip-approval/PLAN.md); this is the quick loop
-# before it. Prints one line per step and exits non-zero on any failure.
+# The fast local equivalent of .github/workflows/release-candidate.yml, an
+# optional pre-flight before pushing to main (release.yml runs the real
+# checks and gates the deploy). Prints one line per step and exits non-zero on any failure.
 #
 #   make release-check                  # through ssh localtest (Gatekeeper)
 #   RELEASE_CHECK_SKIP="supply-chain" scripts/release-check.sh   # dev only
