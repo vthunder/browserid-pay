@@ -758,10 +758,14 @@ pub async fn ruling(verify: &Verify, db: &Db, publisher: &dyn Publisher, origin:
         };
         // The adjudicator fee: from escrow by default; "payer"/"payee" shifts
         // it onto that party's share (never beyond what is escrowed).
+        // The escrowed fee is refunded to the other party only as far as it is
+        // actually taken from the shifted party; a party with a zero share
+        // pays nothing and the fee stays funded from escrow.
+        let fee_minor = e.adjudicator_fee_minor;
         let (to_payee, to_payer, to_adjudicator) = match fee.as_str() {
-            "payee" => (to_payee - e.adjudicator_fee_minor.min(to_payee), to_payer + e.adjudicator_fee_minor, e.adjudicator_fee_minor),
-            "payer" => (to_payee + e.adjudicator_fee_minor, to_payer - e.adjudicator_fee_minor.min(to_payer), e.adjudicator_fee_minor),
-            _ => (to_payee, to_payer, e.adjudicator_fee_minor),
+            "payee" => { let x = fee_minor.min(to_payee); (to_payee - x, to_payer + x, fee_minor) }
+            "payer" => { let x = fee_minor.min(to_payer); (to_payee + x, to_payer - x, fee_minor) }
+            _ => (to_payee, to_payer, fee_minor),
         };
         Ok(Settlement { to_payee, to_payer, to_adjudicator, outcome: format!("ruled:{outcome}") })
     })?;
@@ -1626,5 +1630,43 @@ mod tests {
         assert_eq!(bal(&s, "dan@dsp.test"), 0);
         assert_eq!(bal(&s, "alice@x.test"), 10_000 - 5_600 + 2_000, "payer share to alice's human");
         assert_eq!(ruling(&s.verify, &s.db, &Log, ORIGIN, "agr_4", rr(&judge)).await.err().unwrap().error, "bad_state");
+    }
+
+    #[tokio::test]
+    async fn every_outcome_settles_with_every_fee_allocation() {
+        // Regression: shifting the fee onto a party whose share is zero (outcome
+        // "payer" with fee "payee", or the mirror) refunded the fee to the other
+        // side without taking it from anyone, the settlement did not balance,
+        // and the ruling errored, leaving the dispute unsettleable.
+        // Price 50.00, adjudicator fee 5.00; alice holds 44.00 after the lock.
+        let cases: [(&str, Option<(&str, &str)>, &str, i64, i64); 9] = [
+            ("payee", None, "escrow", 5_000, 4_400),
+            ("payee", None, "payee", 4_500, 4_900),
+            ("payee", None, "payer", 5_000, 4_400),
+            ("payer", None, "escrow", 0, 9_400),
+            ("payer", None, "payee", 0, 9_400),
+            ("payer", None, "payer", 500, 8_900),
+            ("split", Some(("30.00", "20.00")), "escrow", 3_000, 6_400),
+            ("split", Some(("30.00", "20.00")), "payee", 2_500, 6_900),
+            ("split", Some(("30.00", "20.00")), "payer", 3_500, 5_900),
+        ];
+        for (outcome, split, fee, bob, alice) in cases {
+            let s = setup();
+            let id = "agr_fee";
+            lock_t(&s, &crate::reputation::Reputation::new(true), lock_req(&s, id, "60.00", None)).await.unwrap();
+            let aud = contract_audience(id);
+            let d = presentation(&s.issuer, "bob@y.test", "bob+agent@y.test", &aud, vec![contract_scope("60.00", None)], 3);
+            dispute(&s.verify, &s.db, id, &d).await.unwrap();
+            let judge = presentation(&s.issuer, "dan@dsp.test", "judge+agent@dsp.test", ORIGIN, vec![ScopeEntry::Bare("ruling".into())], 5);
+            let mut r = json!({ "outcome": outcome, "fee": fee, "reasoning": "x" });
+            if let Some((a, b)) = split { r["split"] = json!({ "payee": a, "payer": b }); }
+            let e = ruling(&s.verify, &s.db, &Log, ORIGIN, id, RulingRequest { presentation: judge, ruling: r })
+                .await
+                .unwrap_or_else(|x| panic!("{outcome}/{fee}: {}", x.error));
+            assert_eq!(e.state, "settled", "{outcome}/{fee}");
+            assert_eq!(bal(&s, "judge+agent@dsp.test"), 500, "{outcome}/{fee}: adjudicator paid in full");
+            assert_eq!(bal(&s, "bob@y.test"), bob, "{outcome}/{fee}: payee");
+            assert_eq!(bal(&s, "alice@x.test"), alice, "{outcome}/{fee}: payer");
+        }
     }
 }
