@@ -3,8 +3,9 @@
 title: 'custodian: standing-grant cap test flakes across a second boundary (window anchored at each warrant''s iat)'
 status: todo
 type: bug
+priority: normal
 created_at: 2026-12-01T14:58:10Z
-updated_at: 2026-12-01T14:58:10Z
+updated_at: 2026-12-03T08:59:20Z
 ---
 
 escrow::tests::a_standing_grant_covers_many_agreements_until_its_cap_runs_out failed once in CI on 2026-12-01 (release run for 162fc64; passed on re-run and 6/6 locally).
@@ -12,5 +13,9 @@ escrow::tests::a_standing_grant_covers_many_agreements_until_its_cap_runs_out fa
 Cause: lock() measures the cap window from db::window_start(pc.iat, ...), i.e. the iat of the warrant in THIS presentation, while warrant_key is status uri#idx. The test mints a fresh warrant per lock (same idx, iat = now). If a second ticks between lock 2 and minting warrant 3, window_from > the earlier locked_at, locked_since() returns 0 and the third lock passes.
 
 Two questions:
-- [ ] Test: mint the warrant once and reuse it across the three presentations (deterministic).
+- [x] Test: mint the warrant once and reuse it across the three presentations (deterministic).
 - [ ] Semantics: a re-issued warrant under the same status idx restarts the window from its own iat. Only the grantor can re-issue, so it is not a bypass by the agent, but decide whether the window should anchor on the first iat seen for the warrant_key instead.
+
+## Test fixed (2026-12-03)
+
+The test now mints the warrant once and presents it for all three locks. Verified by forcing a 1.1s gap before the third lock: the old test fails deterministically, the new one passes. The semantics question stays open for Dan.

@@ -1175,12 +1175,17 @@ mod tests {
         s.db.with(|c| Db::adjust(c, "alice@x.test", "USD", 100_000, "credit", None)).unwrap();
         // One warrant on the collection, no per-agreement approval anywhere.
         // Each agreement costs 56.00, so a 150.00 cap admits exactly two.
+        // Mint it once and present the same one every time: the cap window
+        // starts at the warrant's iat, so a fresh mint per lock would move the
+        // window whenever a second ticked between locks (j5g7).
+        let grant = standing_lock_req(&s, "agr_s1", "150.00", Some("P30D")).presentation;
+        let req = |id: &str| LockRequest { presentation: grant.clone(), ..standing_lock_req(&s, id, "150.00", Some("P30D")) };
         for id in ["agr_s1", "agr_s2"] {
-            let e = lock_t(&s, &rep, standing_lock_req(&s, id, "150.00", Some("P30D"))).await.unwrap();
+            let e = lock_t(&s, &rep, req(id)).await.unwrap();
             assert_eq!(e.state, "locked", "{id} should lock under the standing grant");
         }
         // The third exceeds what is left, and the error says how much is left.
-        let e = lock_t(&s, &rep, standing_lock_req(&s, "agr_s3", "150.00", Some("P30D"))).await.err().unwrap();
+        let e = lock_t(&s, &rep, req("agr_s3")).await.err().unwrap();
         assert_eq!(e.error, "cap_exceeded");
         let d = e.detail.unwrap_or_default();
         assert!(d.contains("38.00") && d.contains("112.00"), "should report remaining and committed: {d}");
