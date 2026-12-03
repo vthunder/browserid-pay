@@ -188,11 +188,24 @@ impl Db {
         Ok(new)
     }
 
+    /// Where a warrant's cap windows are anchored: the earliest iat seen for
+    /// its key (status uri#idx), or `presented` if it is earlier or new. A
+    /// re-issued warrant under the same idx (a renewal, or the same grant
+    /// approved again) continues the same budget cycle instead of starting a
+    /// fresh one, so "150 per 30 days" holds across renewals (j5g7, option B).
+    pub fn window_anchor(c: &Connection, key: &str, presented: i64) -> Result<i64> {
+        let stored: Option<i64> = c
+            .query_row("SELECT iat FROM warrants WHERE key=?1", params![key], |r| r.get(0))
+            .optional()?;
+        Ok(stored.map_or(presented, |s| s.min(presented)))
+    }
+
     pub fn upsert_warrant(c: &Connection, w: &WarrantRow) -> Result<()> {
         c.execute(
             "INSERT INTO warrants(key, grantor, grantee, scope, cap_minor, currency, window_secs, iat, exp, first_seen, agreement_id, counterparties)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
              ON CONFLICT(key) DO UPDATE SET cap_minor=excluded.cap_minor, window_secs=excluded.window_secs, exp=excluded.exp,
+               iat=MIN(warrants.iat, excluded.iat),
                agreement_id=COALESCE(excluded.agreement_id, warrants.agreement_id), counterparties=COALESCE(excluded.counterparties, warrants.counterparties)",
             params![w.key, w.grantor, w.grantee, w.scope, w.cap_minor, w.currency, w.window_secs, w.iat, w.exp, w.first_seen, w.agreement_id, w.counterparties],
         )?;

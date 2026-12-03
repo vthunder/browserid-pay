@@ -158,7 +158,7 @@ when the received content hashes to the commitment, `ok: false` with
 ```json
 { "v": 1, "id": "agr_…", "outcome": "payee" | "payer" | "split",
   "split": { "payee": "30.00", "payer": "20.00" },   // outcome "split" only; sums to the price
-  "fee": "escrow",                                  // who bears the adjudicator fee: "escrow" (default, from the escrowed fee) | "payer" | "payee"
+  "fee": "escrow",                                  // who bears the adjudicator fee: "escrow" (default, from the escrowed fee, which the payer funded) | "payer" (same as "escrow") | "payee" (taken from the payee's share, refunded to the payer)
   "reasoning": "… (unverified prose)" }
 ```
 The custodian honors one ruling per contract, only from the named

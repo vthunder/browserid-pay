@@ -145,7 +145,10 @@ pub async fn pay(verify: &Verify, db: &Db, deployment_currency: &str, req: PayRe
                     counterparties: None,
                 },
             )?;
-            let since = db::window_start(iat, grant.window_secs, now);
+            // Anchored on the earliest iat seen for this warrant key, so a
+            // re-issued warrant does not restart the budget (j5g7).
+            let anchor = Db::window_anchor(c, &key, iat)?;
+            let since = db::window_start(anchor, grant.window_secs, now);
             let spent = Db::spent_since(c, &key, since)?;
             let remaining = grant.cap_minor - spent;
             if amount_minor > remaining {
@@ -243,6 +246,41 @@ mod tests {
         let warrant = crate::escrow::tests::pinned_warrant(grantor, grantee, holder, ORIGIN, scopes, Duration::days(30), &config_kp, idx);
         let assertion = Assertion::create(ORIGIN, Duration::minutes(5), &access_kp).unwrap();
         format!("{}~{}~{}~{}", access_cert.encoded(), assertion.encoded(), warrant.encoded(), config_cert.encoded())
+    }
+
+    /// A presentation whose warrant was issued at `iat` (status idx 7).
+    fn presentation_issued(issuer_kp: &KeyPair, grantor: &str, grantee: &str, scopes: Vec<ScopeEntry>, iat: i64) -> String {
+        let holder = "ag.k1";
+        let access_kp = KeyPair::generate();
+        let config_kp = KeyPair::generate();
+        let access_cert = AccessCert::create(ISSUER, grantee, Holder::new(holder).unwrap(), &access_kp.public_key(), Duration::hours(1), issuer_kp, None).unwrap();
+        let config_cert = DeviceCert::create(ISSUER, &config_kp.public_key(), Purpose::Authorization, Holder::new("br.main").unwrap(), vec![grantor.to_string()], Duration::days(90), issuer_kp, None).unwrap();
+        let warrant = crate::escrow::tests::warrant_issued_at(grantor, grantee, holder, ORIGIN, scopes, Duration::days(30), &config_kp, 7, iat);
+        let assertion = Assertion::create(ORIGIN, Duration::minutes(5), &access_kp).unwrap();
+        format!("{}~{}~{}~{}", access_cert.encoded(), assertion.encoded(), warrant.encoded(), config_cert.encoded())
+    }
+
+    #[tokio::test]
+    async fn a_reissued_warrant_continues_the_same_budget() {
+        // j5g7, option B: re-approving the same grant issues a new warrant on
+        // the same status idx with a later iat. It must not restart the cap
+        // window: 20.00 per 30 days stays 20.00 per 30 days across renewals.
+        let issuer_kp = KeyPair::generate();
+        let cfg = cfg(&issuer_kp);
+        let db = Db::open(":memory:").unwrap();
+        let verify = Verify::new(&cfg).unwrap();
+        db.with(|c| Db::adjust(c, "dan@x.test", "USD", 10_000, "credit", None)).unwrap();
+        let now = db::now();
+        let first = presentation_issued(&issuer_kp, "dan@x.test", "agent@x.test", vec![capped("pay:transfer", "20.00", Some("P30D"))], now - 5_000);
+        pay(&verify, &db, "USD", req(&first, "15.00", "shop@y.test")).await.unwrap();
+        // The spend happened before the re-issue.
+        db.with(|c| { c.execute("UPDATE spends SET at = ?1", rusqlite::params![now - 4_000])?; Ok(()) }).unwrap();
+        let renewed = presentation_issued(&issuer_kp, "dan@x.test", "agent@x.test", vec![capped("pay:transfer", "20.00", Some("P30D"))], now - 1_000);
+        let e = pay(&verify, &db, "USD", req(&renewed, "6.00", "shop@y.test")).await.err().unwrap();
+        assert_eq!(e.error, "cap_exceeded", "the renewal must not reset the window");
+        assert_eq!(e.remaining.as_deref(), Some("5.00"));
+        // And the dashboard's anchor (the stored iat) is the first issue.
+        assert_eq!(db.warrants_for("dan@x.test").unwrap()[0].iat, now - 5_000);
     }
 
     fn capped(scope: &str, amount: &str, window: Option<&str>) -> ScopeEntry {

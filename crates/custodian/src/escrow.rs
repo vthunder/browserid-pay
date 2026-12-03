@@ -463,7 +463,8 @@ pub async fn lock(
             // this one — otherwise a standing "$200 a month" would silently
             // mean "$200 per agreement". Inside the transaction, so two locks
             // racing cannot both read a stale total and both pass.
-            let window_from = db::window_start(pc.iat, grant.window_secs, now);
+            let anchor = Db::window_anchor(&tx, &warrant_key, pc.iat)?;
+            let window_from = db::window_start(anchor, grant.window_secs, now);
             let already = db::locked_since(&tx, &warrant_key, window_from)?;
             if already + total > grant.cap_minor {
                 let remaining = (grant.cap_minor - already).max(0);
@@ -756,15 +757,15 @@ pub async fn ruling(verify: &Verify, db: &Db, publisher: &dyn Publisher, origin:
             }
             _ => return Err(err("bad_request", "outcome")),
         };
-        // The adjudicator fee: from escrow by default; "payer"/"payee" shifts
-        // it onto that party's share (never beyond what is escrowed).
+        // The adjudicator fee: from escrow by default. The payer funded the
+        // escrowed fee at lock, so "payer" is the same as "escrow"; "payee"
+        // shifts it onto the payee's share (never beyond what is escrowed).
         // The escrowed fee is refunded to the other party only as far as it is
         // actually taken from the shifted party; a party with a zero share
         // pays nothing and the fee stays funded from escrow.
         let fee_minor = e.adjudicator_fee_minor;
         let (to_payee, to_payer, to_adjudicator) = match fee.as_str() {
             "payee" => { let x = fee_minor.min(to_payee); (to_payee - x, to_payer + x, fee_minor) }
-            "payer" => { let x = fee_minor.min(to_payer); (to_payee + x, to_payer - x, fee_minor) }
             _ => (to_payee, to_payer, fee_minor),
         };
         Ok(Settlement { to_payee, to_payer, to_adjudicator, outcome: format!("ruled:{outcome}") })
@@ -1000,9 +1001,15 @@ pub(crate) mod tests {
     /// `Warrant::create_v2`, re-signed with iat pinned to [`test_iat`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn pinned_warrant(grantor: &str, grantee: &str, holder: &str, audience: &str, scopes: Vec<ScopeEntry>, validity: Duration, config_kp: &KeyPair, idx: u64) -> Warrant {
+        warrant_issued_at(grantor, grantee, holder, audience, scopes, validity, config_kp, idx, test_iat())
+    }
+
+    /// The same, issued at an explicit `iat` (a re-issue under the same idx).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn warrant_issued_at(grantor: &str, grantee: &str, holder: &str, audience: &str, scopes: Vec<ScopeEntry>, validity: Duration, config_kp: &KeyPair, idx: u64, iat: i64) -> Warrant {
         let minted = Warrant::create_v2(grantor, grantee, Binding::Holder { matcher: HolderMatcher::new(holder).unwrap() }, audience, scopes, validity, config_kp, StatusRef { uri: "https://idp.test/status".into(), idx }).unwrap();
         let mut claims = minted.claims().clone();
-        claims.iat = test_iat();
+        claims.iat = iat;
         claims.exp = claims.iat + validity.num_seconds();
         Warrant::from_claims(claims, config_kp).unwrap()
     }
@@ -1667,7 +1674,10 @@ pub(crate) mod tests {
         // Regression: shifting the fee onto a party whose share is zero (outcome
         // "payer" with fee "payee", or the mirror) refunded the fee to the other
         // side without taking it from anyone, the settlement did not balance,
-        // and the ruling errored, leaving the dispute unsettleable.
+        // and the ruling errored, leaving the dispute unsettleable. And fee
+        // "payer" moved the fee from the payer's share to the payee, so the
+        // payer (who already funded the escrowed fee) paid it twice; it now
+        // settles exactly like "escrow".
         // Price 50.00, adjudicator fee 5.00; alice holds 44.00 after the lock.
         let cases: [(&str, Option<(&str, &str)>, &str, i64, i64); 9] = [
             ("payee", None, "escrow", 5_000, 4_400),
@@ -1675,10 +1685,10 @@ pub(crate) mod tests {
             ("payee", None, "payer", 5_000, 4_400),
             ("payer", None, "escrow", 0, 9_400),
             ("payer", None, "payee", 0, 9_400),
-            ("payer", None, "payer", 500, 8_900),
+            ("payer", None, "payer", 0, 9_400),
             ("split", Some(("30.00", "20.00")), "escrow", 3_000, 6_400),
             ("split", Some(("30.00", "20.00")), "payee", 2_500, 6_900),
-            ("split", Some(("30.00", "20.00")), "payer", 3_500, 5_900),
+            ("split", Some(("30.00", "20.00")), "payer", 3_000, 6_400),
         ];
         for (outcome, split, fee, bob, alice) in cases {
             let s = setup();
