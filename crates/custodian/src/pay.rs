@@ -193,10 +193,8 @@ pub(crate) fn random_id() -> String {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use browserid_core::device::{
-        AccessCert, Binding, Cap, DeviceCert, Holder, HolderMatcher, Purpose, ScopeParams, Warrant,
-    };
-    use browserid_core::{Assertion, KeyPair, StatusRef};
+    use browserid_core::device::{AccessCert, Cap, DeviceCert, Holder, Purpose, ScopeParams};
+    use browserid_core::{Assertion, KeyPair};
     use chrono::Duration;
 
     const ORIGIN: &str = "https://pay.test";
@@ -222,6 +220,12 @@ mod tests {
     /// A delegated presentation: `grantor` authorizes `grantee` (an agent) at
     /// the custodian with the given scope entries.
     fn presentation(issuer_kp: &KeyPair, grantor: &str, grantee: &str, scopes: Vec<ScopeEntry>) -> String {
+        presentation_at(issuer_kp, grantor, grantee, scopes, 7)
+    }
+
+    /// The same, on warrant status `idx`: the idx is what identifies the
+    /// warrant, so it is what keys the cap's spend counter.
+    fn presentation_at(issuer_kp: &KeyPair, grantor: &str, grantee: &str, scopes: Vec<ScopeEntry>, idx: u64) -> String {
         let holder = "ag.k1";
         let access_kp = KeyPair::generate();
         let config_kp = KeyPair::generate();
@@ -235,13 +239,8 @@ mod tests {
             vec![grantor.to_string()], Duration::days(90), issuer_kp, None,
         )
         .unwrap();
-        let warrant = Warrant::create_v2(
-            grantor, grantee,
-            Binding::Holder { matcher: HolderMatcher::new(holder).unwrap() },
-            ORIGIN, scopes, Duration::days(30), &config_kp,
-            StatusRef { uri: "https://idp.test/status".into(), idx: 7 },
-        )
-        .unwrap();
+        // iat pinned (see escrow's `test_iat`): the cap window starts there.
+        let warrant = crate::escrow::tests::pinned_warrant(grantor, grantee, holder, ORIGIN, scopes, Duration::days(30), &config_kp, idx);
         let assertion = Assertion::create(ORIGIN, Duration::minutes(5), &access_kp).unwrap();
         format!("{}~{}~{}~{}", access_cert.encoded(), assertion.encoded(), warrant.encoded(), config_cert.encoded())
     }
@@ -316,10 +315,15 @@ mod tests {
         let db = Db::open(":memory:").unwrap();
         let verify = Verify::new(&cfg).unwrap();
         db.with(|c| Db::adjust(c, "dan@x.test", "USD", 10_000, "credit", None)).unwrap();
-        let p = presentation(&issuer_kp, "dan@x.test", "agent@x.test", vec![capped("pay:transfer", "1.00", None)]);
+        let p = presentation_at(&issuer_kp, "dan@x.test", "agent@x.test", vec![capped("pay:transfer", "1.00", None)], 7);
+        let q = presentation_at(&issuer_kp, "dan@x.test", "agent@x.test", vec![capped("pay:transfer", "1.00", None)], 8);
         pay(&verify, &db, "USD", req(&p, "1.00", "shop@y.test")).await.unwrap();
         assert_eq!(pay(&verify, &db, "USD", req(&p, "1.00", "shop@y.test")).await.err().unwrap().error, "cap_exceeded");
-        assert_eq!(db.warrants_for("dan@x.test").unwrap().len(), 1);
+        // The first warrant is spent out; the second still has its whole cap.
+        pay(&verify, &db, "USD", req(&q, "1.00", "shop@y.test")).await.unwrap();
+        assert_eq!(pay(&verify, &db, "USD", req(&q, "1.00", "shop@y.test")).await.err().unwrap().error, "cap_exceeded");
+        assert_eq!(db.warrants_for("dan@x.test").unwrap().len(), 2, "one budget per warrant");
+        assert_eq!(db.account("dan@x.test").unwrap().unwrap().balance_minor, 10_000 - 200);
     }
 
     #[test]

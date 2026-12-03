@@ -5,7 +5,7 @@ status: todo
 type: bug
 priority: normal
 created_at: 2026-12-01T14:58:10Z
-updated_at: 2026-12-03T08:59:20Z
+updated_at: 2026-12-03T16:11:00Z
 ---
 
 escrow::tests::a_standing_grant_covers_many_agreements_until_its_cap_runs_out failed once in CI on 2026-12-01 (release run for 162fc64; passed on re-run and 6/6 locally).
@@ -19,3 +19,7 @@ Two questions:
 ## Test fixed (2026-12-03)
 
 The test now mints the warrant once and presents it for all three locks. Verified by forcing a 1.1s gap before the third lock: the old test fails deterministically, the new one passes. The semantics question stays open for Dan.
+
+## Helper-level determinism (2026-12-03, branch fix/flaky-tests)
+
+The custodian test helpers now pin every test warrant's iat (escrow::tests::pinned_warrant / test_iat, also used by pay.rs), so no test that does several cap-checked operations on one status idx can drift across a second boundary, whether it mints once or per call. Proved by temporarily inserting 1.1s sleeps with a fresh mint per operation in the cap-accumulating escrow and pay tests: 3/3 pass pinned, 3/3 fail unpinned. Production code and the window semantics are unchanged; the semantics item above stays open. See browserid-pay-bhry for the flaky-test sweep.

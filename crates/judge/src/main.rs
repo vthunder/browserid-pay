@@ -705,8 +705,11 @@ pub(crate) mod tests {
     }
 
     pub async fn app(issuer_kp: &KeyPair, chain: Arc<FakeChain>, ruler: Value) -> (App, seal::SealKey) {
-        let dir = std::env::temp_dir().join(format!("judge-test-{}-{}", std::process::id(), rand::random::<u32>()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // Never created: a test app persists nothing (cases in memory, seal
+        // from a fixed secret, identity set in memory below, never loaded or
+        // provisioned), so there is nothing to clean up. Anything that did
+        // start writing here would fail loudly rather than litter temp.
+        let dir = std::env::temp_dir().join(format!("judge-test-unused-{}", rand::random::<u64>()));
         let cfg = Config {
             port: 0, origin: ORIGIN.into(), data_dir: dir.to_string_lossy().into(), broker: "https://idp.test".into(),
             handle: "judge".into(), chain_audience: chain::DEFAULT_REPO.into(), daemon: "http://x".into(),
@@ -799,9 +802,12 @@ mod response_tests {
         // Bob reveals: matched, then the ruling follows.
         let r = api_respond(State(app.clone()), Path("agr_test".into()), Json(RespondBody { presentation: login_presentation(&issuer_kp, "b@y.test"), note: Some("all ten".into()), reveals: vec![Reveal { evidence_id: "ev_1".into(), content: content.clone() }] })).await;
         assert_eq!(r.status(), StatusCode::ACCEPTED);
-        for _ in 0..50 {
+        // The ruling is made by a spawned task: wait for it with a generous
+        // deadline (a loaded CI box can take well over a second), not a fixed
+        // count of short sleeps.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.cases.get("agr_test").unwrap().unwrap().ruling.is_none() && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            if app.cases.get("agr_test").unwrap().unwrap().ruling.is_some() { break; }
         }
         let c = app.cases.get("agr_test").unwrap().unwrap();
         assert_eq!(c.response.as_ref().unwrap()["reveals"][0]["matched"], true);

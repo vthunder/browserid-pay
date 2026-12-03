@@ -935,7 +935,7 @@ pub fn contribution_minor(c: &Value, price_minor: i64) -> Result<i64, EscrowErro
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn contrib(v: serde_json::Value, price: i64) -> Result<i64, EscrowError> {
@@ -985,13 +985,35 @@ mod tests {
         }
     }
 
+    /// The iat every test warrant carries, fixed once per test binary.
+    /// Enforcement anchors a warrant's cap window at the presented warrant's
+    /// iat, so minting with `now` let the window move whenever a second ticked
+    /// between two cap-checked operations on the same status idx, and spend
+    /// from before the tick silently dropped out of the total (j5g7). Pinned,
+    /// every presentation of an idx is the same warrant as far as the cap is
+    /// concerned, however long the test takes.
+    pub(crate) fn test_iat() -> i64 {
+        static IAT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        *IAT.get_or_init(|| chrono::Utc::now().timestamp())
+    }
+
+    /// `Warrant::create_v2`, re-signed with iat pinned to [`test_iat`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pinned_warrant(grantor: &str, grantee: &str, holder: &str, audience: &str, scopes: Vec<ScopeEntry>, validity: Duration, config_kp: &KeyPair, idx: u64) -> Warrant {
+        let minted = Warrant::create_v2(grantor, grantee, Binding::Holder { matcher: HolderMatcher::new(holder).unwrap() }, audience, scopes, validity, config_kp, StatusRef { uri: "https://idp.test/status".into(), idx }).unwrap();
+        let mut claims = minted.claims().clone();
+        claims.iat = test_iat();
+        claims.exp = claims.iat + validity.num_seconds();
+        Warrant::from_claims(claims, config_kp).unwrap()
+    }
+
     fn presentation(issuer_kp: &KeyPair, grantor: &str, grantee: &str, audience: &str, scopes: Vec<ScopeEntry>, idx: u64) -> String {
         let holder = "ag.k1";
         let access_kp = KeyPair::generate();
         let config_kp = KeyPair::generate();
         let access_cert = AccessCert::create(ISSUER, grantee, Holder::new(holder).unwrap(), &access_kp.public_key(), Duration::hours(1), issuer_kp, None).unwrap();
         let config_cert = DeviceCert::create(ISSUER, &config_kp.public_key(), Purpose::Authorization, Holder::new("br.main").unwrap(), vec![grantor.to_string()], Duration::days(90), issuer_kp, None).unwrap();
-        let warrant = Warrant::create_v2(grantor, grantee, Binding::Holder { matcher: HolderMatcher::new(holder).unwrap() }, audience, scopes, Duration::days(30), &config_kp, StatusRef { uri: "https://idp.test/status".into(), idx }).unwrap();
+        let warrant = pinned_warrant(grantor, grantee, holder, audience, scopes, Duration::days(30), &config_kp, idx);
         let assertion = Assertion::create(audience, Duration::minutes(5), &access_kp).unwrap();
         format!("{}~{}~{}~{}", access_cert.encoded(), assertion.encoded(), warrant.encoded(), config_cert.encoded())
     }
@@ -1061,9 +1083,15 @@ mod tests {
         let mut b = lock_req(&s, "agr_r3", "60.00", None);
         b.presentation = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience("agr_r3"), vec![contract_scope_rated("60.00", &bad, 10)], 3);
         assert_eq!(lock_t(&s, &rep, b).await.err().unwrap().error, "reputation_unavailable");
-        // An unreachable indexer is unavailable too.
+        // An unreachable indexer is unavailable too: a port the OS just handed
+        // out and that nothing listens on any more (not a guessed port, which
+        // something on the machine might be serving).
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
         let mut u = lock_req(&s, "agr_r4", "60.00", None);
-        u.presentation = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience("agr_r4"), vec![contract_scope_rated("60.00", "http://127.0.0.1:9", 10)], 4);
+        u.presentation = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience("agr_r4"), vec![contract_scope_rated("60.00", &dead, 10)], 4);
         assert_eq!(lock_t(&s, &rep, u).await.err().unwrap().error, "reputation_unavailable");
     }
 
@@ -1181,7 +1209,9 @@ mod tests {
         // Each agreement costs 56.00, so a 150.00 cap admits exactly two.
         // Mint it once and present the same one every time: the cap window
         // starts at the warrant's iat, so a fresh mint per lock would move the
-        // window whenever a second ticked between locks (j5g7).
+        // window whenever a second ticked between locks (j5g7). The helper
+        // now pins iat for every test warrant too; minting once is still what
+        // a real standing grant looks like.
         let grant = standing_lock_req(&s, "agr_s1", "150.00", Some("P30D")).presentation;
         let req = |id: &str| LockRequest { presentation: grant.clone(), ..standing_lock_req(&s, id, "150.00", Some("P30D")) };
         for id in ["agr_s1", "agr_s2"] {

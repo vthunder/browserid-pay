@@ -122,11 +122,19 @@ mod tests {
 
     #[test]
     fn persists_and_reloads() {
-        let dir = std::env::temp_dir().join(format!("judge-seal-{}", std::process::id()));
-        let p = dir.join("seal.json");
+        // Unique per run (a pid alone is reused across runs, so a dir left by
+        // a crashed run could be loaded instead of created), and removed on
+        // drop so a failing assert does not leave it behind.
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let dir = Cleanup(std::env::temp_dir().join(format!("judge-seal-{}-{}", std::process::id(), rand::random::<u64>())));
+        let p = dir.0.join("seal.json");
+        assert!(!p.exists());
         let a = SealKey::load_or_create(&p).unwrap();
+        assert!(p.exists(), "created on first load");
         let b = SealKey::load_or_create(&p).unwrap();
         assert_eq!(a.public_b64(), b.public_b64());
-        let _ = std::fs::remove_dir_all(dir);
     }
 }
