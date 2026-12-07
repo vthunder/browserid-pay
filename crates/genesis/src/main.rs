@@ -338,8 +338,8 @@ fn root_policy(sys: &SigningKey) -> serde_json::Value {
         "roles": { "admin": [{ "key": sys_pubkey }] },
         "grants": [
             // Name claims: first-come create, owner-only update.
-            { "to": "*", "can": ["create"], "on": "/sys/names/*" },
-            { "to": "owner", "can": ["update", "delete"], "on": "/sys/names/*" },
+            { "to": "*", "can": ["create"], "on": "/sys/names/" },
+            { "to": "owner", "can": ["update", "delete"], "on": "/sys/names/" },
             // Every signer owns its own top-level namespace: attestations live
             // at /<issuer>/attestations/<subject>/<type> (Attestation spec).
             { "to": "*", "can": ["post", "delete"], "on": "/$user/**" },

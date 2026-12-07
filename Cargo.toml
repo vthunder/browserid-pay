@@ -33,7 +33,7 @@ rand = "0.8"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 # The SBO reference implementation (vthunder/sbo), pinned by rev like mingo does.
-sbo-core = { git = "https://github.com/vthunder/sbo", rev = "e98e429c9651e1f0c48300eabae7fa4e45eec87e", default-features = false }
+sbo-core = { git = "https://github.com/vthunder/sbo", rev = "589e1629c88fbf9dd02c9425ac80523a6c78ef40", default-features = false }
 ml-kem = { version = "0.2", features = ["deterministic"] }
 hkdf = "0.12"
 chacha20poly1305 = "0.10"

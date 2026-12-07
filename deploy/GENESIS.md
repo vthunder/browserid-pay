@@ -269,6 +269,12 @@ ordinary writes by sys under the root policy, so each names `Owner: sys`.
 No `/sys/dnssec/<broker>` is seeded: the daemon posts it ahead of the first
 write that needs it.
 
+The daemon needs a name of its own to post that evidence (every write names
+an owner). On this self-signed ledger names are first-come: a daemon with a
+`[node] key_file` claims `node-<key id>` the first time it refreshes evidence.
+The root policy's grant for that is `create` on `/sys/names/` (the container;
+`/sys/names/*` matches nothing).
+
 Rehearse a genesis on a local chain before submitting it to Avail (sbo
 `docs/local-chain.md`). That is how the previous order (policy last, no
 owner on `/sys/contribution`) was found to be refused.
