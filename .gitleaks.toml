@@ -12,4 +12,8 @@ paths = [
     # generic-api-key matches a run of crate names in a dependency list
     # ("crypto_secretbox", "curve25519-dalek", ...). Reviewed 2026-11-07.
     '''^Cargo\.lock$''',
+    # The shared sealing test vector (agreement-v1 "Sealed copy"): a
+    # decapsulation key made for the vector, used by the JS and Rust tests
+    # and nowhere else. Reviewed 2026-12-07.
+    '''^sdk/agreements/test/fixtures/sealed-mlkem768-v1\.json$''',
 ]
