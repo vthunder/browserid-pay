@@ -22,7 +22,7 @@ pub struct Config {
     /// with no status checks, and private status hosts allowed. Never in
     /// production.
     pub dev: bool,
-    /// `domain=base64url-ed25519-key` pairs pinned as accepted fallbacks for
+    /// `domain=<typed key>` pairs (`mldsa44:<base64url>`) pinned as accepted fallbacks for
     /// the dev path (comma separated).
     pub trust_issuers: Vec<(String, String)>,
     /// Account currency (ISO 4217). One currency per deployment in v1.

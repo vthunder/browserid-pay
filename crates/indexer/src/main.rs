@@ -53,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
         std::path::Path::new(&db_path).parent().map(|p| p.to_path_buf()).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::PathBuf::from("."))
     });
     let signer = Arc::new(reputation::Signer::load_or_create(&data_dir.join("indexer-key.json"))?);
-    tracing::info!(key = %signer.public_key_b64(), "scorecard signing key");
+    tracing::info!(key_id = %signer.key_id(), "scorecard signing key");
 
     let chain = Arc::new(Daemon::new(&daemon, &repo));
     tokio::spawn(poll_loop(chain, index.clone(), interval));
@@ -302,14 +302,14 @@ async fn reputation(State(app): State<App>, Query(q): Query<SubjectQ>) -> Respon
     card["indexed_at"] = app.index.meta("indexed_at").ok().flatten().unwrap_or(Value::Null);
     card["state_root"] = root.unwrap_or(Value::Null);
     card["indexer"] = json!(app.origin);
-    card["key"] = json!({ "alg": "Ed25519", "public_key": app.signer.public_key_b64(), "url": format!("{}/v1/reputation/key", app.origin) });
+    card["key"] = json!({ "public_key": app.signer.public_key(), "url": format!("{}/v1/reputation/key", app.origin) });
     let sig = app.signer.sign(&card);
     card["signature"] = json!(sig);
     Json(card).into_response()
 }
 
 async fn reputation_key(State(app): State<App>) -> Response {
-    Json(json!({ "alg": "Ed25519", "public_key": app.signer.public_key_b64(), "formula": reputation::FORMULA, "indexer": app.origin })).into_response()
+    Json(json!({ "public_key": app.signer.public_key(), "formula": reputation::FORMULA, "indexer": app.origin })).into_response()
 }
 
 async fn page(State(app): State<App>) -> Html<String> {

@@ -1,11 +1,11 @@
-// Test doubles: a fake agent (ed25519 keys, self-made "presentations" that
+// Test doubles: a fake agent (ML-DSA keys, self-made "presentations" that
 // carry the identity in a parseable warrant), a fake verifier that reads
 // them back, and in-process custodian + judge HTTP servers.
 import { createServer } from "node:http";
 import { KeyPair } from "@browserid-ng/agent";
 
 const b64uJson = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
-const jwsLike = (claims) => `${b64uJson({ alg: "EdDSA" })}.${b64uJson(claims)}.sig`;
+const jwsLike = (claims) => `${b64uJson({ alg: "ML-DSA-44" })}.${b64uJson(claims)}.sig`;
 
 /** Looks like a DeviceAgent to the SDK. `grants` are recorded so tests can
  *  assert what the human would have been asked to sign. */

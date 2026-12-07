@@ -980,7 +980,7 @@ pub(crate) mod tests {
         Config {
             port: 0, origin: ORIGIN.into(), database_path: ":memory:".into(), admin_token: "t".into(),
             broker: "https://idp.test".into(), accepted_fallbacks: vec![ISSUER.into()], session_secret: "s".into(),
-            dev: true, trust_issuers: vec![(ISSUER.into(), issuer_kp.public_key().to_base64())], currency: "USD".into(),
+            dev: true, trust_issuers: vec![(ISSUER.into(), issuer_kp.public_key().to_typed())], currency: "USD".into(),
             data_dir: String::new(), chain_audience: String::new(), handle: String::new(), fee: "0.50".into(), daemon: String::new(), repo: String::new(), index_origin: String::new(), judge_origin: String::new(),
             test_credit: true, test_credit_max_minor: 50_000, test_credit_ceiling_minor: 100_000,
         }
@@ -1050,10 +1050,10 @@ pub(crate) mod tests {
         use axum::{routing::get, Router, extract::Query, Json};
         let key = KeyPair::generate();
         let signer = std::sync::Arc::new(if bad_sig { KeyPair::generate() } else { KeyPair::from_seed(&key_seed(&key)).unwrap() });
-        let pk = key.public_key().to_base64();
+        let pk = key.public_key().to_typed();
         let pk2 = pk.clone();
         let app = Router::new()
-            .route("/v1/reputation/key", get(move || { let pk = pk2.clone(); async move { Json(json!({ "alg": "Ed25519", "public_key": pk })) } }))
+            .route("/v1/reputation/key", get(move || { let pk = pk2.clone(); async move { Json(json!({ "public_key": pk })) } }))
             .route("/v1/reputation", get(move |Query(q): Query<std::collections::HashMap<String, String>>| {
                 let signer = signer.clone();
                 async move {

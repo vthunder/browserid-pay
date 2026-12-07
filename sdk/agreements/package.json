@@ -7,10 +7,10 @@
   "types": "./index.d.ts",
   "exports": { ".": { "types": "./index.d.ts", "import": "./index.mjs" } },
   "files": ["index.mjs", "index.d.ts", "src/", "README.md"],
-  "engines": { "node": ">=18" },
+  "engines": { "node": ">=24.7" },
   "scripts": { "test": "node --test" },
   "dependencies": {
-    "@browserid-ng/agent": "^0.6.1",
+    "@browserid-ng/agent": "^1.0.0",
     "@browserid-ng/verify": "^0.3.1"
   },
   "license": "MPL-2.0",

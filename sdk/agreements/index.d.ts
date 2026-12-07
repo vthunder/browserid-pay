@@ -52,7 +52,8 @@ export class MemoryChain implements Chain { get: Chain["get"]; list: Chain["list
 export const CHAIN_DEFAULTS: { daemon: string; repo: string; turbo: { endpoint: string; appId: number } };
 export function buildEnvelope(m: any): { wire: Buffer; headers: Record<string, string> };
 export function parseEnvelope(wire: Buffer | Uint8Array): { headers: Record<string, string>; payload: Buffer };
-export function pubkeyHex(raw32: Uint8Array): string;
+/** A typed key (`<algorithm>:<base64url>`) in its on-chain form (`<algorithm>:<hex>`). */
+export function chainKey(typedKey: string): string;
 export function canonicalize(v: any): string;
 export function commitment(v: any): string;
 export function seal(plaintext: string | Buffer, recipientPublicKeyB64: string): string;

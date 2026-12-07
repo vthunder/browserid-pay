@@ -7,6 +7,11 @@
 > the policy section in particular is the reference for what must now be applied
 > **on top of mingo**. Start with **"Layering on mingo"** below.
 
+> **Protocol v2 (2026-12).** Keys are typed (`mldsa44:`), evidence is
+> `dnssec.v2`, and a genesis pins `/sys/trust/dnssec-bar` and
+> `/sys/trust/attester` (`dsp-genesis build --attester-key …`). The record
+> below is the v1 chain as it was written, Ed25519 key and all.
+
 The browserid-pay SBO database: agreements, provider listings, attestations
 (design: `docs/plans/2026-09-15-agreements-design-draft.md`, "The chain").
 Tooling: `crates/genesis` (`dsp-genesis`), Makefile `genesis-*` targets. Modelled
@@ -406,17 +411,10 @@ pre-state root of a block. State DBs are per repo, but the checkpointer /
 prover paths were written for one database; if mingo's checkpoints or
 snapshots misbehave after 530 is added, that is where to look.
 
-## DNSSEC evidence upkeep (REQUIRED)
+## DNSSEC evidence upkeep
 
-`/sys/dnssec/browserid.me` carries RRSIG windows of days to weeks. Attribution
-of every write here is the intersection of the cert window and that proof
-window, so the proof must be refreshed before it lapses or every write starts
-failing L2 attribution. `make dnssec-refresh` asks the daemon whether the
-530 copy is fresh (`/v1/dnssec?repo=…`) and, if not, captures, signs with a
-throwaway key (self-authorizing object) and submits via TurboDA. Run it from
-cron (daily is plenty; it is a no-op when fresh). Note: at the time of writing
-the daemon reported mingo's own `/sys/dnssec/browserid.me` on 506 as
-**expired** (2026-09-02) — mingo's refresher, not ours, but worth telling Dan.
+Nothing to run. The daemon posts `/sys/dnssec/<issuer>` itself, ahead of any
+write whose attribution needs it (`/v1/submit`).
 
 ## Reproduce / regenesis
 
@@ -433,7 +431,7 @@ set -a; . ./.env; set +a                 # AVAIL_NETWORK=turing AVAIL_APP_ID=530
 make build-genesis
 ~/.cache/cargo-target/debug/dsp-genesis keygen      # once; refuses to overwrite
 
-# 1. build (captures a fresh browserid.me proof through the daemon)
+# 1. build (ATTESTER_KEY=<typed key> pins the attester)
 make genesis-build                        # → genesis.wire + genesis hash
 
 # 2. submit, then poll until "Finalized" (≈30–60 s)

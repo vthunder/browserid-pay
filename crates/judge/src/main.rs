@@ -179,7 +179,7 @@ fn listing(app: &App, me: &str) -> Value {
         "origin": app.cfg.origin,
         "price": { "amount": app.cfg.price_amount, "currency": app.cfg.price_currency },
         "sealing_key": app.seal.public_b64(),
-        "sealing_scheme": "sealed-x25519-v1",
+        "sealing_scheme": seal::SCHEME,
         "conformance": "browserid-pay-adjudicator-v1",
     })
 }
@@ -715,16 +715,16 @@ pub(crate) mod tests {
             handle: "judge".into(), chain_audience: chain::DEFAULT_REPO.into(), daemon: "http://x".into(),
             custodians: vec!["https://pay.test".into()], accepted_fallbacks: vec![ISSUER.into()],
             price_amount: "5.00".into(), price_currency: "USD".into(), anthropic_api_key: String::new(),
-            anthropic_model: "m".into(), dev: true, trust_issuers: vec![(ISSUER.into(), issuer_kp.public_key().to_base64())],
+            anthropic_model: "m".into(), dev: true, trust_issuers: vec![(ISSUER.into(), issuer_kp.public_key().to_typed())],
             response_window_blocks: 180,
         };
-        let seal = seal::SealKey::from_secret([3u8; 32]);
+        let seal = seal::SealKey::from_secret([3u8; 64]);
         let identity = Arc::new(Identity::new(dir.join("cred.json")));
         // Pretend provisioned as judge@dsp.fyi for the party/adjudicator checks.
         identity.state.lock().await.identity = Some("judge@dsp.fyi".into());
         let app = App {
             cfg: Arc::new(cfg.clone()), cases: Cases::open(":memory:").unwrap(), verify: Arc::new(verify::Verify::new(&cfg).unwrap()),
-            seal: Arc::new(seal::SealKey::from_secret([3u8; 32])), identity, reader: chain.clone(), writer: chain, ruler: Arc::new(FakeRuler(ruler)),
+            seal: Arc::new(seal::SealKey::from_secret([3u8; 64])), identity, reader: chain.clone(), writer: chain, ruler: Arc::new(FakeRuler(ruler)),
             http: reqwest::Client::new(),
         };
         (app, seal)

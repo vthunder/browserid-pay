@@ -101,10 +101,10 @@ fn urlencode(s: &str) -> String {
         .collect()
 }
 
-/// Verify a scorecard's compact JWS (EdDSA) against the indexer's key: the
+/// Verify a scorecard's compact JWS against the indexer's typed key: the
 /// payload must equal the canonical JSON of the card without `signature`.
 /// Mirrors `crates/indexer/src/reputation.rs`.
-pub fn verify(card: &Value, public_key_b64: &str) -> bool {
+pub fn verify(card: &Value, public_key: &str) -> bool {
     let Some(jws) = card.get("signature").and_then(|s| s.as_str()) else { return false };
     let mut parts = jws.split('.');
     let (Some(h), Some(p), Some(s)) = (parts.next(), parts.next(), parts.next()) else { return false };
@@ -117,7 +117,13 @@ pub fn verify(card: &Value, public_key_b64: &str) -> bool {
     if pb != canonical(&unsigned).as_bytes() {
         return false;
     }
-    let Ok(pk) = browserid_core::PublicKey::from_base64(public_key_b64) else { return false };
+    let Ok(pk) = browserid_core::PublicKey::parse(public_key) else { return false };
+    // The key fixes the algorithm; the header must agree with it and is
+    // never what selects it.
+    let header_alg = dec(h).and_then(|hb| serde_json::from_slice::<Value>(&hb).ok()).and_then(|v| v["alg"].as_str().map(str::to_string));
+    if header_alg.as_deref() != Some(pk.algorithm().jws_alg()) {
+        return false;
+    }
     pk.verify(format!("{h}.{p}").as_bytes(), &sb).is_ok()
 }
 
@@ -144,7 +150,7 @@ pub fn canonical(v: &Value) -> String {
 /// procedure over `card`.
 pub fn sign_for_tests(card: &Value, key: &browserid_core::KeyPair) -> String {
     let b64 = |b: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, b);
-    let header = b64(serde_json::json!({ "alg": "EdDSA", "typ": "browserid-pay-reputation-card", "kid": key.public_key().to_base64() }).to_string().as_bytes());
+    let header = b64(serde_json::json!({ "alg": key.public_key().algorithm().jws_alg(), "typ": "browserid-pay-reputation-card", "kid": key.public_key().key_id() }).to_string().as_bytes());
     let payload = b64(canonical(card).as_bytes());
     let signing_input = format!("{header}.{payload}");
     format!("{signing_input}.{}", b64(&key.sign(signing_input.as_bytes())))
@@ -160,10 +166,10 @@ mod tests {
         let key = browserid_core::KeyPair::generate();
         let mut card = json!({ "subject": "bob+agent@y.test", "score": 61, "components": { "tenure": 1.0 } });
         card["signature"] = json!(sign_for_tests(&card, &key));
-        assert!(verify(&card, &key.public_key().to_base64()));
+        assert!(verify(&card, &key.public_key().to_typed()));
         card["score"] = json!(99);
-        assert!(!verify(&card, &key.public_key().to_base64()));
+        assert!(!verify(&card, &key.public_key().to_typed()));
         let other = browserid_core::KeyPair::generate();
-        assert!(!verify(&card, &other.public_key().to_base64()));
+        assert!(!verify(&card, &other.public_key().to_typed()));
     }
 }

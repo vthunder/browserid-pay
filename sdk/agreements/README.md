@@ -63,7 +63,7 @@ in the constructor or per proposal.
 
 Objects are SBO envelopes attributed through the device-cert model: the
 envelope's `Auth-Cert` is the four-object presentation for the *database*
-audience, `Public-Key` is that presentation's access key (`ed25519:<hex>`),
+audience, `Public-Key` is that presentation's access key (`<algorithm>:<hex>`),
 and the signature is by the same key. Headers emitted, in canonical order:
 `SBO-Version, Action, Path, ID, Type, Content-Type, Content-Length,
 Content-Hash, Content-Schema, Auth-Cert, Public-Key, Signature`. Reads go

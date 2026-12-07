@@ -203,7 +203,7 @@ pub fn assemble_device_wire(access_seed: &[u8; 32], presentation: &str, spec: &W
         id: Id::new(&spec.id).map_err(|e| anyhow!("bad id '{}': {e}", spec.id))?,
         object_type: ObjectType::Object,
         signing_key: key.public_key(),
-        signature: Signature([0u8; 64]),
+        signature: Signature::unsigned(),
         content_type: Some("application/json".into()),
         content_hash: Some(ContentHash::sha256(&spec.payload)),
         payload: Some(spec.payload.clone()),
@@ -218,6 +218,7 @@ pub fn assemble_device_wire(access_seed: &[u8; 32], presentation: &str, spec: &W
         auth_cert: Some(presentation.to_string()),
         auth_evidence: None,
         auth_warrant: None,
+        extra_headers: Vec::new(),
     };
     msg.sign(&key);
     Ok(wire::serialize(&msg))

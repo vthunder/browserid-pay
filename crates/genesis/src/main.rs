@@ -15,7 +15,6 @@
 //!   submit   — submit a wire batch to TurboDA (AVAIL_TURBODA_KEY from env)
 //!   status   — TurboDA submission status (block number once included)
 //!   identity — canonical identity + `_sbo` record + daemon repos.json entry
-//!   dnssec-refresh — refresh `/sys/dnssec/<domain>` via the daemon's capture
 //!   policy-update — re-sign the current root policy with the sys key and
 //!                   submit it through the daemon (a governed update; no regenesis)
 
@@ -23,7 +22,7 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 use clap::{Parser, Subcommand};
 use sbo_core::crypto::SigningKey;
-use sbo_core::presets::{dnssec_self_auth_policy_entries, set_dnssec, set_trust_brokers, signed_object};
+use sbo_core::presets::{dnssec_self_auth_policy_entries, set_trust_attester, set_trust_brokers, set_trust_dnssec_bar, signed_object};
 use sbo_core::wire;
 use std::path::{Path, PathBuf};
 
@@ -59,13 +58,12 @@ enum Commands {
         /// Suggested contribution percentage published in /sys/contribution.
         #[arg(long, default_value = "0.5")]
         contribution_percentage: f64,
-        /// Daemon whose `/v1/dnssec` captures the broker's DNSSEC proof for
-        /// `/sys/dnssec/<broker>` at genesis (so broker-attributed writes work
-        /// from block one). `--no-dnssec` skips it.
-        #[arg(long, default_value = DEFAULT_DAEMON)]
-        daemon: String,
-        #[arg(long)]
-        no_dnssec: bool,
+        /// An attester key to pin at /sys/trust/attester, as a typed key
+        /// (`mldsa44:<base64url>`). Repeat for more than one. The broker's
+        /// evidence is not seeded here: the daemon posts `/sys/dnssec/<issuer>`
+        /// ahead of the first write that needs it.
+        #[arg(long = "attester-key")]
+        attester_keys: Vec<String>,
         #[arg(long, default_value = "genesis.wire")]
         out: String,
     },
@@ -93,9 +91,6 @@ enum Commands {
         #[arg(long, default_value = DEFAULT_DAEMON)]
         node: String,
     },
-    /// Refresh `/sys/dnssec/<domain>` on chain if the daemon reports it stale:
-    /// capture via the daemon, sign with a throwaway key (self-authorizing
-    /// object), submit to TurboDA. Cron-friendly; exits non-zero on failure.
     /// Re-sign `/sys/policies/root` (the policy this binary builds) with the sys
     /// key and submit it as an update through the daemon's per-repo submit
     /// (`POST /v1/submit?repo=`). Admin holds `govern` on `/**`, so this is an
@@ -174,15 +169,6 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    DnssecRefresh {
-        #[arg(long, default_value = DEFAULT_DAEMON)]
-        daemon: String,
-        /// Repo selector passed to the daemon (it follows several databases).
-        #[arg(long, default_value = "sbo+raw://avail:turing:506/")]
-        repo: String,
-        #[arg(default_values_t = vec!["browserid.me".to_string()])]
-        domains: Vec<String>,
-    },
 }
 
 fn expand(p: &str) -> PathBuf {
@@ -195,18 +181,21 @@ fn expand(p: &str) -> PathBuf {
 }
 
 /// Accepts either key-file form in use across these repos: JSON
-/// `{"secret_key": "<hex>"}` (what `keygen` writes) or the bare `ed25519:<hex>`
+/// `{"secret_key": "<hex>"}` (what `keygen` writes) or the bare `mldsa44:<hex>`
 /// export mingo uses. Needed because operating on the shared chain sometimes
 /// means signing with mingo's key, which is stored in the other form.
 fn load_key(path: &str) -> Result<SigningKey> {
     let path = expand(path);
     let s = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let s = s.trim();
-    let hexs: String = if let Some(h) = s.strip_prefix("ed25519:") {
+    if s.starts_with("ed25519:") {
+        bail!("{}: an Ed25519 key file; protocol v2 keys are `mldsa44:<hex seed>`", path.display());
+    }
+    let hexs: String = if let Some(h) = s.strip_prefix("mldsa44:") {
         h.trim().to_string()
     } else {
         let v: serde_json::Value = serde_json::from_str(s)
-            .context("key file is neither `ed25519:<hex>` nor JSON")?;
+            .context("key file is neither `mldsa44:<hex>` nor JSON")?;
         v["secret_key"].as_str().context("key file missing `secret_key`")?.to_string()
     };
     let raw = hex::decode(hexs.trim())?;
@@ -215,7 +204,7 @@ fn load_key(path: &str) -> Result<SigningKey> {
 }
 
 fn pubkey_str(k: &SigningKey) -> String {
-    format!("ed25519:{}", hex::encode(k.public_key().bytes))
+    k.public_key().to_string()
 }
 
 fn turbo_endpoint() -> String {
@@ -291,25 +280,6 @@ async fn turbo_status(id: &str) -> Result<serde_json::Value> {
         bail!("TurboDA status failed ({}): {}", resp.status(), resp.text().await.unwrap_or_default());
     }
     Ok(resp.json().await?)
-}
-
-/// Capture a fresh RFC 9102 proof for `_browserid.<domain>` through the
-/// daemon's `/v1/dnssec` (asking for validity far enough ahead that it always
-/// captures rather than reporting the on-chain copy fresh).
-async fn capture_proof(daemon: &str, domain: &str, repo: Option<&str>, force: bool) -> Result<Option<Vec<u8>>> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
-    let needed_by = if force { now + 365 * 24 * 3600 } else { now };
-    let mut url = format!("{}/v1/dnssec?domain={domain}&needed_by={needed_by}&margin=3600", daemon.trim_end_matches('/'));
-    if let Some(r) = repo {
-        // `+` in a query string decodes to a space; the repo selector carries one.
-        url.push_str(&format!("&repo={}", r.replace('+', "%2B")));
-    }
-    let v: serde_json::Value = reqwest::Client::new().get(&url).send().await?.error_for_status()?.json().await?;
-    if !v["needs_refresh"].as_bool().unwrap_or(true) {
-        return Ok(None);
-    }
-    let b64 = v["proof_b64"].as_str().context("daemon reported needs_refresh but returned no proof")?;
-    Ok(Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64)?))
 }
 
 /// The root policy (policy.v2) for this database. See deploy/GENESIS.md
@@ -444,16 +414,13 @@ fn contribution_payload(recipient: &str, pct: f64) -> Vec<u8> {
 
 /// Build the genesis batch, in dependency order (everything before the root
 /// policy is admitted in genesis mode):
-///   0. /sys/dnssec/<broker>     (optional; sys-signed; self-authenticating)
 ///   1. /sys/names/sys           (self-signed identity.v1 — Mode A)
-///   2. /sys/trust/brokers       (the attribution anchor)
+///   2. /sys/trust/brokers       (the attribution anchor), then the DNSSEC
+///      anchors: /sys/trust/dnssec-bar and, with keys, /sys/trust/attester
 ///   3. /sys/contribution        (suggested ecosystem contribution)
 ///   4. /sys/policies/root       (LAST)
-fn build_genesis(sys: &SigningKey, broker: &str, dnssec_proof: Option<&[u8]>, recipient: &str, pct: f64) -> Vec<u8> {
+fn build_genesis(sys: &SigningKey, broker: &str, attester_keys: &[sbo_core::browserid_core::PublicKey], recipient: &str, pct: f64) -> Result<Vec<u8>> {
     let mut batch = Vec::new();
-    if let Some(proof) = dnssec_proof {
-        batch.extend(set_dnssec(sys, broker, proof));
-    }
     // 1. sys identity (self-signed). Reuse the core preset's exact shape by
     // taking the first message of the Mode A preset batch.
     let preset = sbo_core::presets::genesis(sys);
@@ -461,13 +428,17 @@ fn build_genesis(sys: &SigningKey, broker: &str, dnssec_proof: Option<&[u8]>, re
     batch.extend(wire::serialize(&msgs[0]));
     // 2. brokers
     batch.extend(set_trust_brokers(sys, &[broker]));
+    batch.extend(set_trust_dnssec_bar(sys, sbo_core::attribution::PROTOCOL_BAR, 0));
+    if !attester_keys.is_empty() {
+        batch.extend(set_trust_attester(sys, attester_keys, 0).map_err(|e| anyhow::anyhow!(e))?);
+    }
     // 3. contribution suggestion
     let contribution = contribution_payload(recipient, pct);
     batch.extend(signed_object(sys, "/sys/", "contribution", "contribution.v1", "application/json", contribution, None, None, None));
     // 4. root policy
     let policy = serde_json::to_vec(&root_policy(sys)).unwrap();
     batch.extend(signed_object(sys, "/sys/policies/", "root", "policy.v2", "application/json", policy, None, None, None));
-    batch
+    Ok(batch)
 }
 
 fn repo_id(uri: &str) -> String {
@@ -497,19 +468,16 @@ async fn main() -> Result<()> {
             println!("✓ wrote sys key to {} (mode 600). pubkey {}", path.display(), pubkey_str(&key));
             println!("  BACK THIS FILE UP OUT OF BAND. Losing it means a regenesis (see deploy/GENESIS.md).");
         }
-        Commands::Build { key_file, broker, contribution_recipient, contribution_percentage, daemon, no_dnssec, out } => {
+        Commands::Build { key_file, broker, contribution_recipient, contribution_percentage, attester_keys, out } => {
             let sys = load_key(&key_file)?;
-            let proof = if no_dnssec {
-                None
-            } else {
-                let p = capture_proof(&daemon, &broker, None, true)
-                    .await
-                    .with_context(|| format!("capturing DNSSEC proof for {broker} via {daemon}"))?
-                    .context("daemon returned no proof")?;
-                println!("✓ captured RFC 9102 proof for _browserid.{broker}: {} bytes", p.len());
-                Some(p)
-            };
-            let batch = build_genesis(&sys, &broker, proof.as_deref(), &contribution_recipient, contribution_percentage);
+            let attester_keys = attester_keys
+                .iter()
+                .map(|k| sbo_core::browserid_core::PublicKey::parse(k).map_err(|e| anyhow::anyhow!("--attester-key: {e}")))
+                .collect::<Result<Vec<_>>>()?;
+            if attester_keys.is_empty() {
+                eprintln!("warning: no --attester-key; this genesis pins no attester");
+            }
+            let batch = build_genesis(&sys, &broker, &attester_keys, &contribution_recipient, contribution_percentage)?;
             std::fs::write(&out, &batch)?;
             let hash = sbo_core::genesis_hash_from_wire(&batch)?;
             let n = wire::parse_batch(&batch)?.len();
@@ -672,26 +640,6 @@ async fn main() -> Result<()> {
                     println!("✗ REFUSED — the floor is rejecting a COMPLIANT proposal:\n  {e}");
                     std::process::exit(1);
                 }
-            }
-        }
-        Commands::DnssecRefresh { daemon, repo, domains } => {
-            let mut failed = false;
-            for d in &domains {
-                match capture_proof(&daemon, d, Some(&repo), false).await {
-                    Ok(None) => println!("✓ /sys/dnssec/{d} is fresh"),
-                    Ok(Some(proof)) => {
-                        let throwaway = SigningKey::generate();
-                        let wire_bytes = set_dnssec(&throwaway, d, &proof);
-                        match turbo_submit(&wire_bytes).await {
-                            Ok(id) => println!("✓ refreshed /sys/dnssec/{d} (submission {id})"),
-                            Err(e) => { eprintln!("✗ {d}: submit failed: {e:#}"); failed = true; }
-                        }
-                    }
-                    Err(e) => { eprintln!("✗ {d}: {e:#}"); failed = true; }
-                }
-            }
-            if failed {
-                bail!("some domains failed to refresh");
             }
         }
     }

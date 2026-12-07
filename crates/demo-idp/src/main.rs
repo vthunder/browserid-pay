@@ -1,6 +1,6 @@
 //! demo-idp: the identity provider the local demo runs against.
 //!
-//! One in-memory Ed25519 issuer key. It speaks the one IdP endpoint the
+//! One in-memory issuer key (ML-DSA-44). It speaks the one IdP endpoint the
 //! agents need at runtime (`POST /access/mint`, the same contract as the
 //! broker) and a handful of `/demo/*` endpoints that stand in for the human
 //! consent ceremonies: issue a device credential, sign a warrant, verify a
@@ -52,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/access/mint", post(access_mint))
         .route("/status", get(|| async { "" }))
         .with_state(idp.clone());
-    tracing::info!(domain = %idp.domain, key = %idp.key.public_key().to_base64(), "demo-idp listening");
+    tracing::info!(domain = %idp.domain, key_id = %idp.key.public_key().key_id(), "demo-idp listening");
     axum::serve(tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await?, router).await?;
     Ok(())
 }
@@ -62,7 +62,7 @@ fn bad(msg: impl Into<String>) -> axum::response::Response {
 }
 
 async fn issuer(State(idp): State<App>) -> Json<Value> {
-    Json(json!({ "domain": idp.domain, "origin": idp.origin, "public_key": idp.key.public_key().to_base64() }))
+    Json(json!({ "domain": idp.domain, "origin": idp.origin, "public_key": idp.key.public_key().to_typed() }))
 }
 
 #[derive(Deserialize)]
@@ -84,7 +84,7 @@ async fn credential(State(idp): State<App>, Json(r): Json<CredentialReq>) -> axu
         Err(e) => return bad(e.to_string()),
     };
     Json(json!({
-        "device_key": base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, device_kp.secret_bytes()),
+        "device_key": format!("mldsa44:{}", base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, device_kp.secret_bytes())),
         "agent_device_cert": cert.encoded(),
         "idp": idp.origin,
         "identity": r.identity,

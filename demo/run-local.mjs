@@ -287,15 +287,14 @@ async function main() {
   assert.ok(Math.abs(ruled.share - 0.6) < 1e-6, `bob's share of the split is 0.6, got ${ruled.share}`);
   assert.equal(ruled.responded, true, "bob answered the dispute");
   assert.equal(ruled.reveals_matched, true, "his reveal matched");
-  // The signature verifies against the published key (Ed25519 over the canonical card).
-  const { createPublicKey, verify: edVerify } = await import("node:crypto");
+  // The signature verifies against the published key (a JWS over the canonical card).
+  const { PublicKey } = await import("@browserid-ng/agent");
   const key = await getJson(`${indexOrigin}/v1/reputation/key`);
-  const spki = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(key.public_key, "base64url")]);
   const [h, pl, sig] = rep.signature.split(".");
   const unsigned = { ...rep }; delete unsigned.signature;
   const canonical = (v) => Array.isArray(v) ? `[${v.map(canonical).join(",")}]` : v && typeof v === "object" ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`).join(",")}}` : JSON.stringify(v);
   assert.equal(Buffer.from(pl, "base64url").toString("utf8"), canonical(unsigned), "JWS payload is the canonical card");
-  assert.ok(edVerify(null, Buffer.from(`${h}.${pl}`), createPublicKey({ key: spki, format: "der", type: "spki" }), Buffer.from(sig, "base64url")), "signature verifies");
+  assert.ok(PublicKey.parse(key.public_key).verify(Buffer.from(`${h}.${pl}`), sig), "signature verifies");
   // Aggregated to the controlling account: same two agreements.
   const acct = await getJson(`${indexOrigin}/v1/reputation?subject=${encodeURIComponent(BOB)}`);
   assert.equal(acct.counts.counted, 2, "the account's card pools its agent's agreements");

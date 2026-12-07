@@ -8,8 +8,6 @@
 //! (registrar `request_pin_contradiction`).
 
 use anyhow::{anyhow, bail, Context, Result};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use base64::Engine;
 use browserid_agent::{DeviceCredential, GrantRequest};
 use browserid_core::KeyPair;
 use serde_json::{json, Value};
@@ -18,7 +16,7 @@ use serde_json::{json, Value};
 /// the grants, label/message, and `grantee: "*"` with no grantor pin.
 pub fn request_body(device_pub_b64: &str, handle: &str, grants: &[GrantRequest], label: &str, message: &str) -> Value {
     json!({
-        "provisioning_pubkey": { "algorithm": "Ed25519", "publicKey": device_pub_b64 },
+        "provisioning_pubkey": device_pub_b64,
         "requested_handles": { "names": [handle] },
         "namespace": "services",
         "grants": grants,
@@ -52,7 +50,7 @@ pub struct Provisioned {
 pub async fn request(broker: &str, handle: &str, grants: &[GrantRequest], label: &str, message: &str) -> Result<Pending> {
     let http = reqwest::Client::builder().no_proxy().build()?;
     let device_key = KeyPair::generate();
-    let body = request_body(&device_key.public_key().to_base64(), handle, grants, label, message);
+    let body = request_body(&device_key.public_key().to_typed(), handle, grants, label, message);
     let broker = broker.trim_end_matches('/').to_string();
     let resp = http.post(format!("{broker}/agent-provision/request")).json(&body).send().await?;
     let status = resp.status();
@@ -93,7 +91,7 @@ impl Pending {
                     let cred = &v["credential"];
                     let f = |k: &str| cred[k].as_str().map(String::from).with_context(|| format!("poll credential missing {k}"));
                     let credential = DeviceCredential {
-                        device_key: B64.encode(self.device_key.secret_bytes()),
+                        device_key: browserid_agent::stored_key(&self.device_key),
                         agent_device_cert: f("device_cert")?,
                         idp: f("idp")?,
                         access_mint: cred["access_mint"].as_str().map(String::from),
@@ -129,7 +127,7 @@ mod tests {
             GrantRequest { audience: crate::DEFAULT_REPO.into(), scopes: vec!["action:post".into()] },
             GrantRequest { audience: "https://pay.dsp.fyi".into(), scopes: vec!["ruling".into()] },
         ];
-        let b = request_body("PUB", "judge", &grants, "adjudicator", "why");
+        let b = request_body("mldsa44:PUB", "judge", &grants, "adjudicator", "why");
         // The approver mints/names the judge's own identity …
         assert_eq!(b["grantee"], "*");
         assert_eq!(b["requested_handles"]["names"][0], "judge");
@@ -141,6 +139,6 @@ mod tests {
         assert!(b.get("grantor").is_none());
         assert_eq!(b["grants"].as_array().unwrap().len(), 2);
         assert_eq!(b["grants"][1]["scopes"][0], "ruling");
-        assert_eq!(b["provisioning_pubkey"]["algorithm"], "Ed25519");
+        assert_eq!(b["provisioning_pubkey"], "mldsa44:PUB");
     }
 }

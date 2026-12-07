@@ -55,20 +55,19 @@ release-check:
 #   make genesis-verify     the daemon serves app 530's root policy
 #   make policy-update      publish the root policy (governed update, no regenesis)
 #   make policy-update-dry   print the policy without submitting
-#   make dnssec-refresh     refresh /sys/dnssec/browserid.me on 530 if stale
 # Secrets from ./.env (gitignored): AVAIL_NETWORK, AVAIL_APP_ID, AVAIL_TURBODA_KEY.
 GENESIS := $(HOME)/.cache/cargo-target/debug/dsp-genesis
 DAEMON  ?= https://da.sandmill.org
 APP_ID  ?= 530
 ENV     := set -a; . ./.env; set +a;
 
-.PHONY: build-genesis genesis-build genesis-submit genesis-status genesis-identity genesis-verify policy-update policy-update-dry dnssec-refresh
+.PHONY: build-genesis genesis-build genesis-submit genesis-status genesis-identity genesis-verify policy-update policy-update-dry
 
 build-genesis:
 	$(LT) cargo build -p dsp-genesis 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -E "^(error|warning)|-->|Finished"'
 
 genesis-build: build-genesis
-	$(GENESIS) build --daemon $(DAEMON)
+	$(GENESIS) build $(if $(ATTESTER_KEY),--attester-key $(ATTESTER_KEY))
 
 genesis-submit: build-genesis
 	$(ENV) $(GENESIS) submit --file genesis.wire
@@ -95,8 +94,6 @@ policy-update-dry: build-genesis
 policy-update: build-genesis
 	$(ENV) $(GENESIS) policy-update --daemon $(DAEMON)
 
-dnssec-refresh: build-genesis
-	$(ENV) $(GENESIS) dnssec-refresh --daemon $(DAEMON) browserid.me
 
 release-judge:
 	-$(SSH) $(HOST) git:from-image judge $(REG)/judge:$(SHA)

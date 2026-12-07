@@ -29,16 +29,16 @@ below. `<id>` is `agr_` + 16 base64url chars chosen by the proposer.
 ```
 
 Canonical JSON = RFC 8785 (JCS). `commitment = "sha256:" + hex(sha256(canonical_terms))`.
-Sealed copy — **`sealed-x25519-v1`** (defined by the SDK, 2026-09-15; the
-adjudicator's `sealing_key` is a raw X25519 public key, base64url):
-`epk` = fresh ephemeral X25519 public key (32 bytes); `shared` = X25519(esk,
-rpk); `key` = HKDF-SHA256(ikm = shared, salt = epk‖rpk, info =
-`"agreement.v1 seal"`, 32 bytes); `ct` = ChaCha20-Poly1305(key, nonce = 12
-zero bytes, aad = epk, plaintext = the canonical terms) ‖ 16-byte tag;
-`sealed` = base64url(epk ‖ ct). Single-use key ⇒ fixed nonce is safe;
+Sealed copy — **`sealed-mlkem768-v1`** (the adjudicator's `sealing_key` is a
+raw ML-KEM-768 encapsulation key, 1184 bytes, base64url):
+`(kct, shared)` = ML-KEM-768.Encaps(rpk), `kct` being 1088 bytes; `key` =
+HKDF-SHA256(ikm = shared, salt = kct‖rpk, info = `"agreement.v1 seal"`, 32
+bytes); `ct` = ChaCha20-Poly1305(key, nonce = 12 zero bytes, aad = kct,
+plaintext = the canonical terms) ‖ 16-byte tag; `sealed` = base64url(kct ‖
+ct). Single-use key ⇒ fixed nonce is safe;
 anonymous sender. Carried off-chain to the custodian at lock time and to
 the adjudicator on dispute. Reference: `sdk/agreements/src/seal.mjs` (seal) and `crates/judge/src/seal.rs`
-(unseal). The judge's listing also carries `sealing_scheme: "sealed-x25519-v1"`;
+(unseal). The judge's listing also carries `sealing_scheme: "sealed-mlkem768-v1"`;
 the listing lives at `/providers/adjudicators/<identity>/` with ID `listing`
 (root policy: `/providers/adjudicators/$user/**`, `$user` = the attributed
 email — grant patterns match paths, not ids).
@@ -232,6 +232,6 @@ prefix and keep objects whose id is `listing` and whose path segment equals
 the payload's `identity`:
 ```json
 { "v": 1, "identity": "judge@dsp.fyi", "origin": "https://judge.dsp.fyi",
-  "price": { "amount": "5.00", "currency": "USD" }, "sealing_key": "<x25519 base64url>",
+  "price": { "amount": "5.00", "currency": "USD" }, "sealing_key": "<ML-KEM-768 key, base64url>",
   "conformance": "browserid-pay-adjudicator-v1" }
 ```

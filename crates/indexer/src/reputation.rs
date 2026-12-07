@@ -58,15 +58,22 @@ pub struct Components {
     pub tenure: f64,
 }
 
+/// The `alg` a scorecard key file must carry.
+const KEY_FILE_ALG: &str = "mldsa44";
+
 pub struct Signer {
     key: KeyPair,
 }
 
 impl Signer {
-    /// Load (or generate) the indexer's Ed25519 key at `path`.
+    /// Load (or generate) the indexer's ML-DSA-44 key at `path`. A key file
+    /// from before protocol v2 holds an Ed25519 seed; it is replaced.
     pub fn load_or_create(path: &std::path::Path) -> Result<Self> {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            let v: Value = serde_json::from_str(&text)?;
+        let existing = std::fs::read_to_string(path).ok().map(|t| serde_json::from_str::<Value>(&t)).transpose()?;
+        if existing.as_ref().is_some_and(|v| v["alg"] != KEY_FILE_ALG) {
+            tracing::warn!(path = %path.display(), "scorecard key file is not {KEY_FILE_ALG}; generating a new key");
+        }
+        if let Some(v) = existing.filter(|v| v["alg"] == KEY_FILE_ALG) {
             let seed = base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .decode(v["seed"].as_str().unwrap_or(""))?;
             return Ok(Self { key: KeyPair::from_seed(&seed)? });
@@ -76,7 +83,7 @@ impl Signer {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, serde_json::to_string(&json!({ "alg": "Ed25519", "seed": seed }))?)?;
+        std::fs::write(path, serde_json::to_string(&json!({ "alg": KEY_FILE_ALG, "seed": seed }))?)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -89,14 +96,19 @@ impl Signer {
         Self { key }
     }
 
-    pub fn public_key_b64(&self) -> String {
-        self.key.public_key().to_base64()
+    /// The signing key as a typed key (`mldsa44:<base64url>`).
+    pub fn public_key(&self) -> String {
+        self.key.public_key().to_typed()
     }
 
-    /// Compact JWS (EdDSA) over the canonical JSON of `card`.
+    pub fn key_id(&self) -> String {
+        self.key.public_key().key_id()
+    }
+
+    /// Compact JWS over the canonical JSON of `card`.
     pub fn sign(&self, card: &Value) -> String {
         let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
-        let header = b64(json!({ "alg": "EdDSA", "typ": "browserid-pay-reputation-card", "kid": self.public_key_b64() }).to_string().as_bytes());
+        let header = b64(json!({ "alg": self.key.public_key().algorithm().jws_alg(), "typ": "browserid-pay-reputation-card", "kid": self.key.public_key().key_id() }).to_string().as_bytes());
         let payload = b64(canonical(card).as_bytes());
         let signing_input = format!("{header}.{payload}");
         let sig = self.key.sign(signing_input.as_bytes());
@@ -107,7 +119,7 @@ impl Signer {
 /// Verify a card's signature against the indexer's public key (for tests and
 /// consumers): the JWS payload must equal the canonical JSON of the card
 /// without its `signature`.
-pub fn verify(card: &Value, public_key_b64: &str) -> bool {
+pub fn verify(card: &Value, public_key: &str) -> bool {
     let Some(jws) = card.get("signature").and_then(|s| s.as_str()) else { return false };
     let mut parts = jws.split('.');
     let (Some(h), Some(p), Some(s)) = (parts.next(), parts.next(), parts.next()) else { return false };
@@ -118,7 +130,13 @@ pub fn verify(card: &Value, public_key_b64: &str) -> bool {
     if pb != canonical(&unsigned).as_bytes() {
         return false;
     }
-    let Ok(pk) = browserid_core::PublicKey::from_base64(public_key_b64) else { return false };
+    let Ok(pk) = browserid_core::PublicKey::parse(public_key) else { return false };
+    // The key fixes the algorithm; the header must agree with it and is
+    // never what selects it.
+    let header_alg = dec(h).and_then(|hb| serde_json::from_slice::<Value>(&hb).ok()).and_then(|v| v["alg"].as_str().map(str::to_string));
+    if header_alg.as_deref() != Some(pk.algorithm().jws_alg()) {
+        return false;
+    }
     pk.verify(format!("{h}.{p}").as_bytes(), &sb).is_ok()
 }
 
@@ -390,10 +408,10 @@ mod tests {
         let signer = Signer::from_key(KeyPair::generate());
         let mut card = json!({ "subject": "x@y", "score": 42.0, "nested": { "b": 1, "a": [1, 2] } });
         card["signature"] = json!(signer.sign(&card));
-        assert!(verify(&card, &signer.public_key_b64()));
+        assert!(verify(&card, &signer.public_key()));
         let mut tampered = card.clone();
         tampered["score"] = json!(99.0);
-        assert!(!verify(&tampered, &signer.public_key_b64()));
-        assert!(!verify(&card, &Signer::from_key(KeyPair::generate()).public_key_b64()));
+        assert!(!verify(&tampered, &signer.public_key()));
+        assert!(!verify(&card, &Signer::from_key(KeyPair::generate()).public_key()));
     }
 }

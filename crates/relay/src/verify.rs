@@ -29,7 +29,7 @@ impl Verify {
         let dns = if cfg.dev {
             v = v.without_status_checks().allow_private_status_hosts();
             for (domain, key) in &cfg.trust_issuers {
-                let pk = PublicKey::from_base64(key).map_err(|e| anyhow!("RELAY_TRUST_ISSUER {domain}: {e}"))?;
+                let pk = PublicKey::parse(key).map_err(|e| anyhow!("RELAY_TRUST_ISSUER {domain}: {e}"))?;
                 v = v.trust_issuer(domain.clone(), pk);
             }
             None

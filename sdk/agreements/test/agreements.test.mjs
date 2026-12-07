@@ -61,7 +61,7 @@ test("propose → accept → fund → deliver → settle", async () => {
     const onChain = await w.chain.get(`/agreements/${p.id}/`, "proposal");
     assert.equal(onChain.payload.parties.proposer, "alice@x.test");
     assert.equal(onChain.headers["Content-Schema"], "agreement.proposal.v1");
-    assert.match(onChain.headers["Public-Key"], /^ed25519:[0-9a-f]{64}$/);
+    assert.match(onChain.headers["Public-Key"], /^mldsa44:[0-9a-f]{2624}$/);
     assert.ok(onChain.headers["Auth-Cert"].split("~").length === 4);
     // Sealed terms open with the judge's key to the canonical terms.
     assert.equal(open(p.sealed_terms, w.judgeKey.secretKey).toString(), canonicalize(p.terms));

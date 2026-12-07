@@ -11,10 +11,10 @@ repository = "https://github.com/vthunder/browserid-pay"
 [workspace.dependencies]
 # browserid-ng crates, pinned by git rev (bump to adopt changes). During
 # development against a local checkout, use the [patch] section below.
-browserid-core = { git = "https://github.com/vthunder/browserid-ng", rev = "f7df6bb" }
-browserid-rp = { git = "https://github.com/vthunder/browserid-ng", rev = "f7df6bb" }
-browserid-dnssec = { git = "https://github.com/vthunder/browserid-ng", rev = "f7df6bb" }
-browserid-agent = { git = "https://github.com/vthunder/browserid-ng", rev = "f7df6bb" }
+browserid-core = { path = "../browserid-ng/browserid-core" }
+browserid-rp = { path = "../browserid-ng/browserid-rp" }
+browserid-dnssec = { path = "../browserid-ng/browserid-dnssec" }
+browserid-agent = { path = "../browserid-ng/browserid-agent" }
 tokio = { version = "1", features = ["full"] }
 axum = "0.7"
 serde = { version = "1", features = ["derive"] }
@@ -33,7 +33,7 @@ rand = "0.8"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 # The SBO reference implementation (vthunder/sbo), pinned by rev like mingo does.
-sbo-core = { git = "https://github.com/vthunder/sbo", rev = "fb19728", default-features = false }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+sbo-core = { path = "../sbo/crates/sbo-core", default-features = false }
+ml-kem = { version = "0.2", features = ["deterministic"] }
 hkdf = "0.12"
 chacha20poly1305 = "0.10"

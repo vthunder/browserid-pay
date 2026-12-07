@@ -74,7 +74,7 @@ accounts ≈ 60; a lost ruling early → 0.
 
 The card carries `inputs` (with `counted` / `why_not_counted` per
 agreement), `counts`, `constants`, the `state_root` the reads were taken
-against, and a `signature`: a compact EdDSA JWS over the canonical JSON
+against, and a `signature`: a compact JWS (`ML-DSA-44`) over the canonical JSON
 (sorted keys, no whitespace) of the card without `signature`, by the key at
 `/v1/reputation/key` (generated into `INDEX_DATA_DIR`, next to the
 database). Hold the indexer to its view by re-verifying and recomputing.

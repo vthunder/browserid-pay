@@ -1,6 +1,6 @@
-// SBO envelope builder (Wire Format spec v0.5, canonical header order), for
+// SBO envelope builder (Wire Format spec v0.6, canonical header order), for
 // device-model attributed writes: `Auth-Cert` carries the four-object
-// presentation, `Public-Key` is the ACCESS key that signed it (ed25519:<hex>),
+// presentation, `Public-Key` is the ACCESS key that signed it (`<algorithm>:<hex>`),
 // and the envelope signature is by that same key. The daemon's device-model
 // attribution (sbo-core device_attribution.rs) binds the two.
 import { createHash } from "node:crypto";
@@ -13,7 +13,14 @@ const ORDER = [
   "Auth-Warrant", "Public-Key", "Signature",
 ];
 
-export const pubkeyHex = (raw32) => "ed25519:" + Buffer.from(raw32).toString("hex");
+/** A typed key (`<algorithm>:<base64url>`) in its on-chain form, `<algorithm>:<hex>`. */
+export function chainKey(typedKey) {
+  const i = String(typedKey).indexOf(":");
+  if (i <= 0) throw new Error("public key must be a typed key");
+  const raw = Buffer.from(typedKey.slice(i + 1), "base64url");
+  if (!raw.length) throw new Error("public key must be a typed key");
+  return `${typedKey.slice(0, i)}:${raw.toString("hex")}`;
+}
 
 /**
  * Build the signed wire bytes of one message.
@@ -22,7 +29,7 @@ export const pubkeyHex = (raw32) => "ed25519:" + Buffer.from(raw32).toString("he
 export function buildEnvelope(m) {
   const payload = m.payload === undefined ? null : Buffer.from(m.payload);
   const h = {
-    "SBO-Version": "0.5",
+    "SBO-Version": "0.6",
     Action: m.action || "post",
     Path: m.path,
     ID: m.id,

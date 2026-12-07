@@ -1,7 +1,7 @@
 // The five verbs (plus fund and status). Wire shapes: docs/specs/agreement-v1.md.
 import { randomBytes } from "node:crypto";
 import { canonicalize, commitment, sha256hex } from "./jcs.mjs";
-import { buildEnvelope, pubkeyHex } from "./envelope.mjs";
+import { buildEnvelope, chainKey } from "./envelope.mjs";
 import { seal } from "./seal.mjs";
 import { scopeEntryEq } from "@browserid-ng/agent";
 import { DaemonChain, DEFAULTS } from "./chain.mjs";
@@ -216,7 +216,7 @@ export class Agreements {
     const { wire } = buildEnvelope({
       action: "post", path, id, payload: body, schema,
       owner: opts.owner, hlc: opts.hlc, related: opts.related,
-      authCert: presentation, publicKeyHex: pubkeyHex(accessKey.publicRaw),
+      authCert: presentation, publicKeyHex: chainKey(accessKey.publicKey),
       sign: (bytes) => accessKey.signRaw(bytes),
     });
     const submission = await this.chain.submit(wire);
