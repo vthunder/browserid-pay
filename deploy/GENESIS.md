@@ -254,20 +254,24 @@ warrant audience is always the `sbo+raw://` form).
 
 ## What the genesis contains (in block order)
 
-1. `/sys/dnssec/browserid.me` — `dnssec.v1`, the RFC 9102 proof for
-   `_browserid.browserid.me` captured at authoring time through the daemon's
-   `/v1/dnssec`. Sys-signed, but self-authenticating (any signer may refresh it
-   — see the policy). Present at genesis so broker-attributed writes work from
-   block one instead of failing L2 attribution (mingo's first-week lesson).
-2. `/sys/names/sys` — self-signed `identity.v1` (Mode A).
-3. `/sys/trust/brokers` — `["browserid.me"]`, the on-chain attribution anchor.
-4. `/sys/contribution` — `contribution.v1`
-   `{"recipient":"fund@dsp.fyi","suggested_percentage":1.0}`. A *suggestion*
-   SDKs read at discovery. The chain-enforced minimum from the design is NOT
-   here: it needs a payload-field policy restriction the Policy spec lacks
-   (bean `browserid-pay-er8j`); adding it later is a governance policy update.
-5. `/sys/policies/root` — `policy.v2`, written last so 1–4 are admitted in
-   genesis mode.
+The first two messages are the Mode A genesis itself, in the order the
+Genesis Specification fixes; the daemon refuses any other. The rest are
+ordinary writes by sys under the root policy, so each names `Owner: sys`.
+
+1. `/sys/names/sys` — self-signed `identity.v1` (Mode A).
+2. `/sys/policies/root` — `policy.v2`.
+3. `/sys/trust/brokers` — the fallback broker, the on-chain attribution anchor.
+4. `/sys/trust/dnssec-bar` — the DNSSEC algorithm bar.
+5. `/sys/trust/attester` — the attester keys, when `--attester-key` is given.
+6. `/sys/contribution` — `contribution.v1`: the suggested contribution and
+   the minimum the root policy enforces.
+
+No `/sys/dnssec/<broker>` is seeded: the daemon posts it ahead of the first
+write that needs it.
+
+Rehearse a genesis on a local chain before submitting it to Avail (sbo
+`docs/local-chain.md`). That is how the previous order (policy last, no
+owner on `/sys/contribution`) was found to be refused.
 
 ### Why Mode A (no `/sys/domains/dsp.fyi`)
 

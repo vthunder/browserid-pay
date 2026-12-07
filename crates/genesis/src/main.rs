@@ -412,13 +412,15 @@ fn contribution_payload(recipient: &str, pct: f64) -> Vec<u8> {
     .unwrap()
 }
 
-/// Build the genesis batch, in dependency order (everything before the root
-/// policy is admitted in genesis mode):
+/// Build the genesis batch. The first two messages are the Mode A genesis
+/// itself, in the order the Genesis Specification fixes; the daemon refuses
+/// any other. The rest are ordinary writes by sys, admitted under the root
+/// policy (admin holds `govern` on `/**`):
 ///   1. /sys/names/sys           (self-signed identity.v1 — Mode A)
-///   2. /sys/trust/brokers       (the attribution anchor), then the DNSSEC
+///   2. /sys/policies/root
+///   3. /sys/trust/brokers       (the attribution anchor), then the DNSSEC
 ///      anchors: /sys/trust/dnssec-bar and, with keys, /sys/trust/attester
-///   3. /sys/contribution        (suggested ecosystem contribution)
-///   4. /sys/policies/root       (LAST)
+///   4. /sys/contribution        (suggested ecosystem contribution)
 fn build_genesis(sys: &SigningKey, broker: &str, attester_keys: &[sbo_core::browserid_core::PublicKey], recipient: &str, pct: f64) -> Result<Vec<u8>> {
     let mut batch = Vec::new();
     // 1. sys identity (self-signed). Reuse the core preset's exact shape by
@@ -426,18 +428,18 @@ fn build_genesis(sys: &SigningKey, broker: &str, attester_keys: &[sbo_core::brow
     let preset = sbo_core::presets::genesis(sys);
     let msgs = wire::parse_batch(&preset).expect("preset genesis parses");
     batch.extend(wire::serialize(&msgs[0]));
-    // 2. brokers
+    // 2. root policy
+    let policy = serde_json::to_vec(&root_policy(sys)).unwrap();
+    batch.extend(signed_object(sys, "/sys/policies/", "root", "policy.v2", "application/json", policy, None, None, None));
+    // 3. brokers and the DNSSEC anchors
     batch.extend(set_trust_brokers(sys, &[broker]));
     batch.extend(set_trust_dnssec_bar(sys, sbo_core::attribution::PROTOCOL_BAR, 0));
     if !attester_keys.is_empty() {
         batch.extend(set_trust_attester(sys, attester_keys, 0).map_err(|e| anyhow::anyhow!(e))?);
     }
-    // 3. contribution suggestion
+    // 4. contribution suggestion
     let contribution = contribution_payload(recipient, pct);
-    batch.extend(signed_object(sys, "/sys/", "contribution", "contribution.v1", "application/json", contribution, None, None, None));
-    // 4. root policy
-    let policy = serde_json::to_vec(&root_policy(sys)).unwrap();
-    batch.extend(signed_object(sys, "/sys/policies/", "root", "policy.v2", "application/json", policy, None, None, None));
+    batch.extend(signed_object(sys, "/sys/", "contribution", "contribution.v1", "application/json", contribution, Some("sys"), None, None));
     Ok(batch)
 }
 
@@ -554,7 +556,7 @@ async fn main() -> Result<()> {
             let sys = load_key(&key_file)?;
             let policy = root_policy(&sys);
             let payload = serde_json::to_vec(&policy)?;
-            let wire_bytes = signed_object(&sys, "/sys/policies/", "root", "policy.v2", "application/json", payload.clone(), None, None, None);
+            let wire_bytes = signed_object(&sys, "/sys/policies/", "root", "policy.v2", "application/json", payload.clone(), Some("sys"), None, None);
             println!("{}", serde_json::to_string_pretty(&policy)?);
             println!("policy.v2 for /sys/policies/root: {} bytes payload, {} bytes wire, sys {}", payload.len(), wire_bytes.len(), pubkey_str(&sys));
             if dry_run {
@@ -609,7 +611,7 @@ async fn main() -> Result<()> {
             if dry_run {
                 return Ok(());
             }
-            let wire = signed_object(&sys, "/sys/", "contribution", "contribution.v1", "application/json", payload, None, None, None);
+            let wire = signed_object(&sys, "/sys/", "contribution", "contribution.v1", "application/json", payload, Some("sys"), None, None);
             let v = daemon_submit(&daemon, &repo, &wire).await?;
             println!("✓ daemon accepted: {}", serde_json::to_string(&v)?);
         }
@@ -644,4 +646,33 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The batch this tool builds is a genesis the daemon accepts: the Mode A
+    /// prefix (sys identity, then the root policy) in the order the Genesis
+    /// Specification fixes. Found broken by a local-chain rehearsal: the
+    /// policy used to come last, which the strict validator refuses.
+    #[test]
+    fn the_built_batch_is_a_valid_mode_a_genesis() {
+        let sys = SigningKey::generate();
+        let batch = build_genesis(&sys, "browserid.me", &[], "fund@example.com", 0.5).unwrap();
+        let messages = wire::parse_batch(&batch).unwrap();
+        let info = sbo_core::Genesis::validate_at(&messages, None, &sbo_core::attribution::TrustAnchors::default())
+            .expect("a valid genesis");
+        assert_eq!(info.prefix_len, 2);
+        assert_eq!(info.sys_key, sys.public_key());
+        let paths: Vec<String> = messages.iter().map(|m| format!("{}{}", m.path, m.id.as_str())).collect();
+        assert_eq!(&paths[..2], ["/sys/names/sys", "/sys/policies/root"]);
+        assert!(paths.contains(&"/sys/trust/brokers".to_string()));
+        assert!(paths.contains(&"/sys/trust/dnssec-bar".to_string()));
+        // Past the prefix the ordinary rules apply: a write with no Owner is
+        // unattributed and dropped (this lost /sys/contribution once).
+        for m in &messages[info.prefix_len..] {
+            assert_eq!(m.owner.as_ref().map(|o| o.as_str()), Some("sys"), "{}{}", m.path, m.id.as_str());
+        }
+    }
 }
