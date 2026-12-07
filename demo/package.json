@@ -7,7 +7,7 @@
     "local": "node run-local.mjs"
   },
   "dependencies": {
-    "@browserid-ng/agent": "^1.0.0",
+    "@browserid-ng/agent": "^2.0.0",
     "@browserid-ng/agreements": "file:../sdk/agreements"
   }
 }
