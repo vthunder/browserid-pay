@@ -170,8 +170,17 @@ jobs:
           push: false
           load: true
           tags: rc-${{ matrix.app }}
-          cache-from: type=gha,scope=rc-${{ matrix.app }}
-          cache-to: type=gha,scope=rc-${{ matrix.app }},mode=max
+          # One cache scope per image, shared with its deploy workflow, so
+          # the deploy's build is a cache hit and each image is compiled
+          # once per release. The other scopes are read for the dependency
+          # layer, which is the same in all four images.
+          cache-from: |
+            type=gha,scope=${{ matrix.app }}
+            type=gha,scope=pay
+            type=gha,scope=judge
+            type=gha,scope=index
+            type=gha,scope=relay
+          cache-to: type=gha,scope=${{ matrix.app }},mode=max
       - name: start and probe
         run: |
           docker run -d --name rc -p 18080:5000 ${{ matrix.env }} rc-${{ matrix.app }}

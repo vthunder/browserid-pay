@@ -59,8 +59,8 @@ jobs:
             echo "$1=$v" | tee -a "$GITHUB_OUTPUT"
           }
           app index            '^(crates/indexer/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/deploy\-index\.yml$)'
-          app judge            '^(crates/judge/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/deploy\-judge\.yml$)'
-          app pay              '^(crates/custodian/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/deploy\-pay\.yml$)'
+          app judge            '^(crates/judge/|crates/chain/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/deploy\-judge\.yml$)'
+          app pay              '^(crates/custodian/|crates/chain/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/deploy\-pay\.yml$)'
           app relay            '^(crates/relay/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/deploy\-relay\.yml$)'
 
   checks:

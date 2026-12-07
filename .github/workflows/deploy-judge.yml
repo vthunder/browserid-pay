@@ -47,8 +47,9 @@ jobs:
           tags: |
             ${{ env.IMAGE }}:${{ github.sha }}
             ${{ env.IMAGE }}:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # The release-candidate image job built this already; same scope.
+          cache-from: type=gha,scope=judge
+          cache-to: type=gha,mode=max,scope=judge
       - name: Join the tailnet (the host's SSH is not reachable from the internet)
         if: ${{ vars.DOKKU_HOST != '' }}
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
