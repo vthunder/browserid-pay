@@ -558,14 +558,17 @@ export class Agreements {
     const st = this.terms.get(id) || {};
     let list = reveals || [];
     if (reveal) list = Object.entries(st.deliveries || {}).map(([evidence_id, content]) => ({ evidence_id, content }));
+    // What I open goes to the adjudicator BEFORE the response entry: a
+    // confirmed response is what lets it rule, so everything it should
+    // consider must already be there.
+    const adjudicator = await this.#adjudicatorOf(id, p);
+    const material = [];
+    for (const r of list) material.push({ evidence_id: r.evidence_id, ...(await this.#sendMaterial(id, adjudicator, { content: r.content })) });
     // Safe to retry: a response of mine already on the record is reused.
     const existing = (await this.#evidenceOf(id, p)).find((o) => o.payload?.kind === "response" && o.author === this.email);
     const ev = existing
       ? { evidence: existing.payload, evidence_id: existing.id, submission: null, reused: true }
       : await this.#evidence(id, "response", { note });
-    const adjudicator = await this.#adjudicatorOf(id, p);
-    const material = [];
-    for (const r of list) material.push({ evidence_id: r.evidence_id, ...(await this.#sendMaterial(id, adjudicator, { content: r.content })) });
     const look = await this.#lookAdjudicator(id, adjudicator);
     await this.#noteLook(id, `rule:${adjudicator}`);
     return { ...ev, material, look };

@@ -44,10 +44,11 @@ test("dispute → material → opened → response → ruling → settled, with 
     assert.equal((await w.alice.sdk.status(p.id)).dispute.you_must_respond, false);
     assert.equal(stB.ruling, null, "no ruling before bob's response");
 
-    // Bob answers: the response entry, each opened delivery as material, then a look.
+    // Bob answers: each opened delivery as material, THEN the response entry
+    // (a confirmed response lets the adjudicator rule), then a look.
     const resp = await w.bob.sdk.respond(p.id, { note: "here are the five I delivered", reveal: true });
     assert.deepEqual(resp.evidence, { v: 1, id: p.id, kind: "response", by: "bob@y.test", note: "here are the five I delivered" }, "the response lists no reveals");
-    assert.deepEqual(resp.material, [{ evidence_id: d.evidence_id, matched: [d.evidence_id], state: "ruled" }]);
+    assert.deepEqual(resp.material, [{ evidence_id: d.evidence_id, matched: [d.evidence_id], state: "open" }], "the material arrived before there was a response to rule on");
     assert.deepEqual(resp.look, { state: "ruled" });
     const content = w.judge.calls.filter((c) => c.path === "/api/material")[1];
     assert.deepEqual(JSON.parse(open(content.body.sealed, w.judge.key.secretKey).toString()), { content: { summaries: ["five of ten"] } });

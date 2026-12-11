@@ -594,7 +594,7 @@ async fn accounts_setup(State(app): State<App>, Json(b): Json<PresentationBody>)
 }
 
 async fn accounts_status(State(app): State<App>, Json(b): Json<PresentationBody>) -> Response {
-    match accounts::status(&app.verify, &app.db, &b.presentation).await {
+    match accounts::status(&app.verify, &app.db, app.reader.as_ref(), &b.presentation).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => refused(e),
     }

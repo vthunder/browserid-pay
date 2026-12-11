@@ -132,17 +132,22 @@ pub async fn setup(verify: &Verify, db: &Db, origin: &str, presentation: &str) -
 /// `POST /api/accounts/status`: the account's two choices and, when the
 /// presentation carries `pay:commit`, that ceiling and how much of it this
 /// manager has used in the current window.
-pub async fn status(verify: &Verify, db: &Db, presentation: &str) -> Result<Value, Refusal> {
+pub async fn status(verify: &Verify, db: &Db, reader: &dyn chain::ChainReader, presentation: &str) -> Result<Value, Refusal> {
     let c = verified(verify, presentation).await?;
     if !c.has(SETUP_SCOPE) && !c.has(COMMIT_SCOPE) && !c.is_itself() {
         return Err(refuse("no_grant", "needs pay:setup or pay:commit from the account, or the account signed in as itself"));
     }
     let ceiling = c.ceiling().map_err(|e| refuse("no_grant", e))?;
+    // The ceiling's windows run on the record's clock.
+    let now = match &ceiling {
+        Some(_) => reader.now().await.map_err(|e| refuse("record_unavailable", format!("record time: {e}")))?,
+        None => 0,
+    };
     db.with(|conn| {
         let f = flags(conn, &c.account)?;
         let ceiling = match &ceiling {
             Some(cap) => {
-                let used = crate::agreements::ceiling_used(conn, &c.account, &c.actor, cap.window_secs, db::now())?;
+                let used = crate::agreements::ceiling_used(conn, &c.account, &c.actor, cap.window_secs, now)?;
                 json!({ "amount": crate::pay::fmt_minor(cap.cap_minor), "currency": cap.currency, "window": cap.window, "used": crate::pay::fmt_minor(used) })
             }
             None => Value::Null,
@@ -291,24 +296,24 @@ mod tests {
         let s = fixture();
         // With pay:setup only: the choices, no ceiling.
         let setup_only = presentation(&s.issuer, "alice@x.test", MANAGER, vec![ScopeEntry::Bare(SETUP_SCOPE.into())], 24);
-        assert_eq!(status(&s.verify, &s.db, &setup_only).await.unwrap(), json!({ "can_pay": true, "can_be_paid": false, "ceiling": null }));
+        assert_eq!(status(&s.verify, &s.db, s.chain.as_ref(), &setup_only).await.unwrap(), json!({ "can_pay": true, "can_be_paid": false, "ceiling": null }));
         // With pay:commit: the ceiling as granted, and nothing used yet.
         let grant = presentation(&s.issuer, "alice@x.test", MANAGER, vec![commit_scope("100.00", Some("P30D"))], 25);
         assert_eq!(
-            status(&s.verify, &s.db, &grant).await.unwrap(),
+            status(&s.verify, &s.db, s.chain.as_ref(), &grant).await.unwrap(),
             json!({ "can_pay": true, "can_be_paid": false, "ceiling": { "amount": "100.00", "currency": "USD", "window": "P30D", "used": "0.00" } })
         );
         // Someone with no account yet has made neither choice.
         let nobody = presentation(&s.issuer, "nobody@z.test", MANAGER, vec![ScopeEntry::Bare(SETUP_SCOPE.into())], 26);
-        assert_eq!(status(&s.verify, &s.db, &nobody).await.unwrap(), json!({ "can_pay": false, "can_be_paid": false, "ceiling": null }));
+        assert_eq!(status(&s.verify, &s.db, s.chain.as_ref(), &nobody).await.unwrap(), json!({ "can_pay": false, "can_be_paid": false, "ceiling": null }));
         // The account itself may ask; an unrelated grant may not.
         let own = presentation(&s.issuer, "judge@dsp.test", "judge@dsp.test", vec![ScopeEntry::Bare("login".into())], 27);
-        assert_eq!(status(&s.verify, &s.db, &own).await.unwrap()["can_be_paid"], true);
+        assert_eq!(status(&s.verify, &s.db, s.chain.as_ref(), &own).await.unwrap()["can_be_paid"], true);
         // An agent signing in sees its own (empty) account, not alice's.
         let other = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", vec![ScopeEntry::Bare("login".into())], 28);
-        assert_eq!(status(&s.verify, &s.db, &other).await.unwrap(), json!({ "can_pay": false, "can_be_paid": false, "ceiling": null }));
+        assert_eq!(status(&s.verify, &s.db, s.chain.as_ref(), &other).await.unwrap(), json!({ "can_pay": false, "can_be_paid": false, "ceiling": null }));
         let none = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", vec![ScopeEntry::Bare("other".into())], 30);
-        assert_eq!(status(&s.verify, &s.db, &none).await.err().unwrap().error, "no_grant");
+        assert_eq!(status(&s.verify, &s.db, s.chain.as_ref(), &none).await.err().unwrap().error, "no_grant");
     }
 
     #[test]

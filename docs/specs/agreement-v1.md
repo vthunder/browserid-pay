@@ -47,8 +47,9 @@ look. The paymaster pays and writes `settled` (`acknowledged`).
    holding).
 2. The adjudicator reads the agreement and writes `opened`. The response
    window runs from that entry's record time.
-3. The other party's agent writes `response`, sends each delivery it is
-   opening as material, and tells the adjudicator to look.
+3. The other party's agent sends each delivery it is opening as material,
+   then writes `response`, and tells the adjudicator to look. Material
+   goes first: a confirmed response lets the adjudicator rule.
 4. The adjudicator writes `ruling` when the response is confirmed or the
    window has passed, then tells the paymaster to look.
 5. The paymaster pays as ruled and writes `settled` (`ruled`).
@@ -330,7 +331,7 @@ read from the proposal's `terms`. Checks, in order; a refusal is
 | 4 | The person behind the paying agent's entry (its proposal if the payer proposed, else its acceptance) is the account. | `not_your_agent` |
 | 5 | The person behind the payee agent's entry has an account that can be paid; so has the adjudicator's identity; so has the contribution recipient when the contribution is above zero. | `payee_not_set_up`, `adjudicator_not_set_up`, `recipient_not_set_up` |
 | 6 | `money` and `rest_hash` hash to the proposal's commitment and agree with its clear `fees` and `contribution`; `fees.paymaster` is at least the listed fee; the currency is one it handles. | `terms_mismatch`, `fee_too_low`, `unsupported_currency` |
-| 7 | Price + fees + contribution fits under the cap minus what was committed in the current window for this (account, manager). Windows tile from the pair's first commit; a refund does not give the amount back; a re-issued grant does not reset it. | `over_ceiling` |
+| 7 | Price + fees + contribution fits under the cap minus what was committed in the current window for this (account, manager). Windows tile from the pair's first commit, on the record's clock; a refund does not give the amount back; a re-issued grant does not reset it. | `over_ceiling` |
 | 8 | The account can pay and the charge succeeds. | `payment_failed` |
 
 Then it writes `committed` and answers. A repeat call for the same agreement

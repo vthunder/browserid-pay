@@ -108,6 +108,10 @@ impl Default for FakeChain {
     }
 }
 impl FakeChain {
+    /// Put the record's clock at `secs` after its start.
+    fn set(&self, secs: i64) {
+        *self.clock.lock().unwrap() = T0 + secs;
+    }
     /// Let `secs` pass on the record.
     fn advance(&self, secs: i64) {
         *self.clock.lock().unwrap() += secs;
@@ -210,6 +214,12 @@ impl Publisher for OnRecord {
     async fn adjudicator_replaced(&self, id: &str, from: &str, to: &str) {
         self.chain.put(&record::writer_path(id, ME), "adjudicator", ME, json!({ "v": 1, "id": id, "from": from, "to": to }));
     }
+}
+
+/// [`commit`] with the record's clock `secs` after its start.
+async fn commit_at(s: &Setup, cx: &Ctx<'_>, req: CommitRequest, secs: i64) -> Result<Agreement, Refusal> {
+    s.chain.set(secs);
+    commit(cx, req).await
 }
 
 pub(crate) struct Setup {
@@ -787,9 +797,9 @@ async fn the_ceiling_holds_across_agreements_and_reissued_grants() {
     let issued = |idx: u64, iat: i64, cap: &str| presentation_to(&s.issuer, ALICE_PERSON, MANAGER, ORIGIN, vec![commit_scope(cap, Some("P30D"))], idx, iat);
     let grant = issued(1, test_iat() - 5_000, "150.00");
     let cx = s.cx();
-    commit_at(&cx, request(&grant, "s1"), t).await.unwrap();
-    commit_at(&cx, request(&grant, "s2"), t + 1000).await.unwrap();
-    let e = commit_at(&cx, request(&grant, "s3"), t + 2000).await.err().unwrap();
+    commit_at(&s, &cx, request(&grant, "s1"), t).await.unwrap();
+    commit_at(&s, &cx, request(&grant, "s2"), t + 1000).await.unwrap();
+    let e = commit_at(&s, &cx, request(&grant, "s3"), t + 2000).await.err().unwrap();
     assert_eq!(e.error, "over_ceiling");
     let d = e.detail.unwrap_or_default();
     assert!(d.contains("38.00") && d.contains("112.00"), "should say what is left and what is committed: {d}");
@@ -798,7 +808,7 @@ async fn the_ceiling_holds_across_agreements_and_reissued_grants() {
     // The same grant approved again is a new warrant, issued later. It does
     // not start a new budget.
     let reissued = issued(2, test_iat() - 1_000, "150.00");
-    assert_eq!(commit_at(&cx, request(&reissued, "s3"), t + 3000).await.err().unwrap().error, "over_ceiling");
+    assert_eq!(commit_at(&s, &cx, request(&reissued, "s3"), t + 3000).await.err().unwrap().error, "over_ceiling");
 
     // A refund does not give the amount back: s1 is ruled wholly for the
     // payer, and the ceiling is as full as before.
@@ -806,26 +816,26 @@ async fn the_ceiling_holds_across_agreements_and_reissued_grants() {
     s.evidence(&id1, "ev_d", ALICE, "dispute");
     s.ruling(&id1, JUDGE, json!({ "outcome": "payer", "fee": "escrow" }));
     assert_eq!(s.look(&id1).await.outcome.as_deref(), Some("ruled:payer"));
-    assert_eq!(commit_at(&cx, request(&grant, "s3"), t + 4000).await.err().unwrap().error, "over_ceiling");
+    assert_eq!(commit_at(&s, &cx, request(&grant, "s3"), t + 4000).await.err().unwrap().error, "over_ceiling");
 
     // What the manager is told about the ceiling says the same.
     assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, Some(month), t + 4000)?)).unwrap(), 11_200);
 
     // Another manager holding its own grant from Alice has its own budget.
     let other = presentation(&s.issuer, ALICE_PERSON, "other-manager@m.test", vec![commit_scope("150.00", Some("P30D"))], 3);
-    assert_eq!(commit_at(&cx, request(&other, "s4"), t + 5000).await.unwrap().manager, "other-manager@m.test");
+    assert_eq!(commit_at(&s, &cx, request(&other, "s4"), t + 5000).await.unwrap().manager, "other-manager@m.test");
 
     // The window runs from the pair's FIRST commit, not from the grant and
     // not from the latest commit: one second short of 30 days after s1 it
     // is still full, and at 30 days a new one starts.
-    assert_eq!(commit_at(&cx, request(&reissued, "s3"), t + month - 1).await.err().unwrap().error, "over_ceiling");
-    commit_at(&cx, request(&reissued, "s3"), t + month).await.unwrap();
-    assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, Some(month), t + month)?)).unwrap(), 5_600);
+    assert_eq!(commit_at(&s, &cx, request(&reissued, "s3"), t + month - 1).await.err().unwrap().error, "over_ceiling");
+    commit_at(&s, &cx, request(&reissued, "s3"), t + month).await.unwrap();
+    assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, Some(month), T0 + t + month)?)).unwrap(), 5_600);
     // A larger ceiling on a re-issued grant applies at once, to the same count.
     let larger = issued(4, test_iat() - 500, "170.00");
-    commit_at(&cx, request(&larger, "s5"), t + month + 10).await.unwrap();
-    commit_at(&cx, request(&larger, "s6"), t + month + 20).await.unwrap();
-    assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, Some(month), t + month + 30)?)).unwrap(), 3 * 5_600);
+    commit_at(&s, &cx, request(&larger, "s5"), t + month + 10).await.unwrap();
+    commit_at(&s, &cx, request(&larger, "s6"), t + month + 20).await.unwrap();
+    assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, Some(month), T0 + t + month + 30)?)).unwrap(), 3 * 5_600);
 }
 
 #[tokio::test]
@@ -836,11 +846,11 @@ async fn a_ceiling_with_no_window_is_for_ever() {
     }
     let grant = s.grant_with(vec![commit_scope("60.00", None)]);
     let cx = s.cx();
-    commit_at(&cx, request(&grant, "l1"), 1_000).await.unwrap();
-    assert_eq!(commit_at(&cx, request(&grant, "l2"), 1_000 + 400 * 86_400).await.err().unwrap().error, "over_ceiling");
+    commit_at(&s, &cx, request(&grant, "l1"), 1_000).await.unwrap();
+    assert_eq!(commit_at(&s, &cx, request(&grant, "l2"), 1_000 + 400 * 86_400).await.err().unwrap().error, "over_ceiling");
     // Exactly the ceiling fits.
     let exact = s.grant_with(vec![commit_scope("112.00", None)]);
-    commit_at(&cx, request(&exact, "l2"), 2_000).await.unwrap();
+    commit_at(&s, &cx, request(&exact, "l2"), 2_000).await.unwrap();
 }
 
 /// An id the paymaster has committed nothing to is refused without a read.

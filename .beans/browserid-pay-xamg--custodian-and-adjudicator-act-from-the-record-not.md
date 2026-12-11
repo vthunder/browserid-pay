@@ -5,7 +5,7 @@ status: in-progress
 type: feature
 priority: normal
 created_at: 2026-12-10T14:10:02Z
-updated_at: 2026-12-11T22:14:38Z
+updated_at: 2026-12-11T22:49:42Z
 ---
 
 Direction agreed with Dan 2026-12-10 (custodian: his pick of option 2 in the Dulybound walk-through; adjudicator: he called its public API a weird design, the same treatment was proposed and not objected to, confirm before building). Context: browserid-ng docs/plans/2026-11-13-managed-agents-design-draft.md, section 'Resources that read the record'; bean browserid-ng-kw2g.
@@ -110,5 +110,5 @@ Both designs are built in three commits' worth of work: deadlines as record time
 - SDK/MCP: commit via a manager, look, material; status from the record. demo/lib/manager.mjs is a reference manager standing in for Dulybound.
 - Workspace tests, 62 SDK tests and make demo-local pass.
 
-Not built: pointers for large material (URL, hash, sealed key); the real manager (Dulybound) and managed agents in browserid-ng (kw2g, still a draft); card processing. Open from the build: ceiling windows run on the paymaster's own clock; the reference manager does not verify scorecard signatures; a 15 s gap where a ruling can start between a confirmed response and its last material (send material before the response entry to close it).
+Not built: pointers for large material (URL, hash, sealed key); the real manager (Dulybound) and managed agents in browserid-ng (kw2g, still a draft); card processing. Closed 2026-12-11: ceiling windows run on the record's clock; the SDK sends opened deliveries before it writes the response entry, so a ruling cannot start without them. Left as is (Dan): the reference manager does not verify scorecard signatures; the real Dulybound service replaces it.
 Release: needs sbo b0be560 or later in the daemon (entry time, /v1/head, grantor), the record policy update, then SDK and services together.

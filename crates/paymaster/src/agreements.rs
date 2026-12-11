@@ -80,11 +80,10 @@ pub struct Agreement {
     pub contribution_minor: i64,
     pub contribution_recipient: Option<String>,
     pub currency: String,
-    /// This service's own clock at the commit: bookkeeping, and the clock the
-    /// ceiling's windows run on.
+    /// This service's own clock at the commit: bookkeeping only.
     pub committed_at: i64,
     /// The record's time at the commit. The agreement's length is measured
-    /// from here.
+    /// from here, and the ceiling's windows run on it.
     pub committed_time: i64,
     /// The latest obligation deadline in the terms: a time on the record's
     /// clock, from the money part both parties committed to.
@@ -137,7 +136,7 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
            ruling TEXT
          );
          CREATE INDEX IF NOT EXISTS agreements_accounts ON agreements(payer_account, payee_account);
-         CREATE INDEX IF NOT EXISTS agreements_ceiling ON agreements(payer_account, manager, committed_at);
+         CREATE INDEX IF NOT EXISTS agreements_ceiling_time ON agreements(payer_account, manager, committed_time);
          -- When each (account, manager) pair first committed: where that
          -- pair's ceiling windows start.
          CREATE TABLE IF NOT EXISTS ceilings (
@@ -197,7 +196,8 @@ pub fn public_view(e: &Agreement) -> Value {
 /// window. Windows tile from the first time the pair committed, so a
 /// re-issued grant does not start a new one. Everything committed in the
 /// window counts, settled or refunded alike: the ceiling limits what is
-/// committed, and a refund does not give the amount back.
+/// committed, and a refund does not give the amount back. `now` and the
+/// stored times are the record's clock, like every other window here.
 pub fn ceiling_used(c: &Connection, account: &str, manager: &str, window_secs: Option<i64>, now: i64) -> rusqlite::Result<i64> {
     let first: Option<i64> = c
         .query_row("SELECT first_commit_at FROM ceilings WHERE account=?1 AND manager=?2", params![account, manager], |r| r.get(0))
@@ -206,7 +206,7 @@ pub fn ceiling_used(c: &Connection, account: &str, manager: &str, window_secs: O
     let from = db::window_start(first, window_secs, now);
     c.query_row(
         "SELECT COALESCE(SUM(price_minor + paymaster_fee_minor + adjudicator_fee_minor + contribution_minor), 0)
-           FROM agreements WHERE payer_account=?1 AND manager=?2 AND committed_at >= ?3",
+           FROM agreements WHERE payer_account=?1 AND manager=?2 AND committed_time >= ?3",
         params![account, manager, from],
         |r| r.get(0),
     )
@@ -316,12 +316,6 @@ fn contribution_declared(c: &Value) -> bool {
 
 /// `POST /api/commit`: commit the payer's money to an agreement.
 pub async fn commit(cx: &Ctx<'_>, req: CommitRequest) -> Result<Agreement, Refusal> {
-    commit_at(cx, req, db::now()).await
-}
-
-/// [`commit`] at a given moment on this service's own clock (the clock the
-/// ceiling's windows run on).
-pub(crate) async fn commit_at(cx: &Ctx<'_>, req: CommitRequest, now: i64) -> Result<Agreement, Refusal> {
     let id = req.agreement.as_str();
     if !record::valid_id(id) {
         return Err(refuse("bad_request", "agreement"));
@@ -441,8 +435,8 @@ pub(crate) async fn commit_at(cx: &Ctx<'_>, req: CommitRequest, now: i64) -> Res
     let total = price + paymaster_fee + adjudicator_fee + contribution;
 
     // The record's time at the commit: the agreement's length, and so its
-    // backstop, is measured from here. A paymaster that cannot read it does
-    // not commit.
+    // backstop, is measured from here, and the ceiling's window is found
+    // with it. A paymaster that cannot read it does not commit.
     let committed_time = cx.reader.now().await.map_err(|e| record_unavailable(format!("record time: {e}")))?;
 
     let committed = cx
@@ -455,7 +449,7 @@ pub(crate) async fn commit_at(cx: &Ctx<'_>, req: CommitRequest, now: i64) -> Res
             }
             // 7. The ceiling, for this (account, manager) pair. Inside the
             //    transaction, so two commits cannot both read a stale total.
-            let used = ceiling_used(&tx, &account, &manager, ceiling.window_secs, now)?;
+            let used = ceiling_used(&tx, &account, &manager, ceiling.window_secs, committed_time)?;
             if used + total > ceiling.cap_minor {
                 let fm = crate::pay::fmt_minor;
                 return Ok(Err(refuse("over_ceiling", format!(
@@ -471,15 +465,15 @@ pub(crate) async fn commit_at(cx: &Ctx<'_>, req: CommitRequest, now: i64) -> Res
             if Db::adjust(&tx, &account, cx.currency, -total, "escrow_lock", Some(&reference)).is_err() {
                 return Ok(Err(refuse("payment_failed", "the account does not cover it")));
             }
-            tx.execute("INSERT OR IGNORE INTO ceilings(account, manager, first_commit_at) VALUES(?1, ?2, ?3)", params![account, manager, now])?;
+            tx.execute("INSERT OR IGNORE INTO ceilings(account, manager, first_commit_at) VALUES(?1, ?2, ?3)", params![account, manager, committed_time])?;
             tx.execute(
                 "INSERT INTO agreements(id, state, payer, payee, payer_account, payee_account, manager, adjudicator, price_minor, paymaster_fee_minor, adjudicator_fee_minor, contribution_minor, contribution_recipient, currency, committed_at, committed_time, latest_deadline_at)
                  VALUES(?1,'committed',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-                params![id, payer, payee, account, payee_account, manager, adjudicator, price, paymaster_fee, adjudicator_fee, contribution, contribution_recipient, cx.currency, now, committed_time, latest_deadline_at],
+                params![id, payer, payee, account, payee_account, manager, adjudicator, price, paymaster_fee, adjudicator_fee, contribution, contribution_recipient, cx.currency, db::now(), committed_time, latest_deadline_at],
             )?;
             Db::insert_receipt(
                 &tx,
-                &Receipt { id: reference, kind: "escrow:commit".into(), grantor: account.clone(), grantee: manager.clone(), warrant_key: None, amount_minor: total, currency: cx.currency.into(), payee: Some(payee_account.clone()), memo: Some(id.to_string()), at: now },
+                &Receipt { id: reference, kind: "escrow:commit".into(), grantor: account.clone(), grantee: manager.clone(), warrant_key: None, amount_minor: total, currency: cx.currency.into(), payee: Some(payee_account.clone()), memo: Some(id.to_string()), at: db::now() },
             )?;
             let e = get(&tx, id)?.expect("just inserted");
             tx.commit()?;
