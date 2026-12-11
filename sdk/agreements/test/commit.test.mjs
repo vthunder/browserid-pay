@@ -111,7 +111,7 @@ test("account setup: a manager holding pay:setup gets a one-time link, and the f
     assert.equal((await form()).status, 200);
     assert.equal((await form()).status, 404, "the link works once");
     const [, status] = await post("/api/accounts/status", { presentation: grant });
-    assert.deepEqual(status, { can_pay: true, can_be_paid: true, ceiling: { amount: "100.00", currency: "USD", window: "P30D", used: "0.00" } });
+    assert.deepEqual(status, { can_pay: true, can_be_paid: true, ceiling: { amount: "100.00", currency: "USD", window: "P30D", used: "0.00", resets_at: null } });
 
     assert.deepEqual(await erin.sdk.commit(p.id), { state: "committed" });
     assert.equal((await post("/api/accounts/status", { presentation: grant }))[1].ceiling.used, "56.00");

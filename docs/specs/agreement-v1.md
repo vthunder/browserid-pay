@@ -284,7 +284,11 @@ An ordinary warrant: grantor = the person, grantee = the manager's identity,
 audience = the paymaster's origin. Scopes:
 
 - `pay:setup`
-- `{ "scope": "pay:commit", "cap": { "amount": "100.00", "currency": "USD", "window": "P30D" } }` — the ceiling
+- `{ "scope": "pay:commit", "cap": { "amount": "100.00", "currency": "USD", "window": "P1M" } }` — the ceiling.
+  A window written only in years and months (`P1M`, `P3M`, `P1Y`) is a
+  calendar period: it starts again on the same day of the month and time of
+  day (UTC) as the first commit, or on the last day of a month too short to
+  have that day. Any other window (`P30D`) is a fixed length.
 
 Presented as any warrant presentation
 (`access_cert~assertion~warrant~config_cert`), assertion audience = the
@@ -312,10 +316,12 @@ record reference, scopes `action:post`, `path:/agreements/**`,
   (default `'none'`). `POST` with form fields `pay=on` and/or `payout=on`
   records them on the account and consumes the token.
 
-`POST /api/accounts/status { presentation }` → `200 { can_pay, can_be_paid, ceiling: { amount, currency, window, used } | null }`
+`POST /api/accounts/status { presentation }` → `200 { can_pay, can_be_paid, ceiling: { amount, currency, window, used, resets_at } | null }`
 - Same callers, or a presentation carrying `pay:commit`. `ceiling` comes
   from the presented `pay:commit` scope; `used` is what was committed in the
-  current window. `null` without that scope.
+  current window; `resets_at` is when the next window starts, on the
+  record's clock (`null` with no window, or before the first commit).
+  `null` without that scope.
 
 `POST /api/commit { presentation, agreement, terms: { money, rest_hash } }` → `200 { state: "committed" }`
 

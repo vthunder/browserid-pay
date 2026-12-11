@@ -252,7 +252,7 @@ export async function fakePaymaster(chain, { identity = PAYMASTER, fee = "0.50",
       const a = account(who.account);
       const cap = who.entry?.scope === "pay:commit" ? who.entry.cap : null;
       const spent = used.get(`${who.account}|${who.manager}`) || 0;
-      return [200, { can_pay: a.can_pay, can_be_paid: a.can_be_paid, ceiling: cap ? { ...cap, used: (spent / 100).toFixed(2) } : null }];
+      return [200, { can_pay: a.can_pay, can_be_paid: a.can_be_paid, ceiling: cap ? { ...cap, used: (spent / 100).toFixed(2), resets_at: null } : null }];
     }
     if (method === "POST" && path === "/api/commit") return commit(body || {});
     if (method === "POST" && (m = /^\/api\/agreements\/([^/]+)\/look$/.exec(path))) {
@@ -372,7 +372,7 @@ export async function fakeManager(chain, { identity = MANAGER, paymaster, reputa
   return {
     ...srv, identity, agents,
     /** A person gives this manager their grant at the paymaster: `pay:setup` and `pay:commit` up to `cap`. */
-    connect(person, cap = { amount: "1000.00", currency: "USD", window: "P30D" }) {
+    connect(person, cap = { amount: "1000.00", currency: "USD", window: "P1M" }) {
       people.set(person, fakePresentation({ grantor: person, grantee: identity, audience: paymaster, scopes: ["pay:setup", { scope: "pay:commit", cap }] }));
     },
     connectAgent(agent, person, limits = {}) { agents.set(agent, { person, limits }); },

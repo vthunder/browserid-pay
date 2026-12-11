@@ -198,18 +198,25 @@ pub fn public_view(e: &Agreement) -> Value {
 /// window counts, settled or refunded alike: the ceiling limits what is
 /// committed, and a refund does not give the amount back. `now` and the
 /// stored times are the record's clock, like every other window here.
-pub fn ceiling_used(c: &Connection, account: &str, manager: &str, window_secs: Option<i64>, now: i64) -> rusqlite::Result<i64> {
+pub fn ceiling_used(c: &Connection, account: &str, manager: &str, period: crate::grant::Period, now: i64) -> rusqlite::Result<i64> {
+    Ok(ceiling_window(c, account, manager, period, now)?.0)
+}
+
+/// The same, with when the count starts again (`None`: no window, or the
+/// pair has not committed yet, so no window has started).
+pub fn ceiling_window(c: &Connection, account: &str, manager: &str, period: crate::grant::Period, now: i64) -> rusqlite::Result<(i64, Option<i64>)> {
     let first: Option<i64> = c
         .query_row("SELECT first_commit_at FROM ceilings WHERE account=?1 AND manager=?2", params![account, manager], |r| r.get(0))
         .optional()?;
-    let Some(first) = first else { return Ok(0) };
-    let from = db::window_start(first, window_secs, now);
-    c.query_row(
+    let Some(first) = first else { return Ok((0, None)) };
+    let (from, next) = period.around(first, now);
+    let used = c.query_row(
         "SELECT COALESCE(SUM(price_minor + paymaster_fee_minor + adjudicator_fee_minor + contribution_minor), 0)
            FROM agreements WHERE payer_account=?1 AND manager=?2 AND committed_time >= ?3",
         params![account, manager, from],
         |r| r.get(0),
-    )
+    )?;
+    Ok((used, next))
 }
 
 /// A money field: a decimal string, or `{ "amount": "50.00", "currency": … }`
@@ -449,7 +456,7 @@ pub async fn commit(cx: &Ctx<'_>, req: CommitRequest) -> Result<Agreement, Refus
             }
             // 7. The ceiling, for this (account, manager) pair. Inside the
             //    transaction, so two commits cannot both read a stale total.
-            let used = ceiling_used(&tx, &account, &manager, ceiling.window_secs, committed_time)?;
+            let used = ceiling_used(&tx, &account, &manager, ceiling.period, committed_time)?;
             if used + total > ceiling.cap_minor {
                 let fm = crate::pay::fmt_minor;
                 return Ok(Err(refuse("over_ceiling", format!(

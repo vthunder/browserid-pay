@@ -448,7 +448,7 @@ async fn a_repeat_commit_returns_the_first_result_and_charges_nothing() {
     assert_eq!(s.bal(ALICE_PERSON), before, "nothing charged the second time");
     assert_eq!(s.chain.count(&record::writer_path(&id, ME), "committed"), 1, "and nothing written twice");
     // The ceiling counts it once.
-    assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, None, db::now())?)).unwrap(), 5_600);
+    assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, crate::grant::Period::Forever, db::now())?)).unwrap(), 5_600);
     // The repeat needs nothing from the record or from the opened terms.
     let bare = CommitRequest { presentation: s.grant(), agreement: id.clone(), terms: OpenedTerms::default() };
     assert_eq!(commit(&s.cx_reading(&NoClock(&s.chain)), bare).await.unwrap().state, "committed");
@@ -775,7 +775,7 @@ async fn payment_failed_when_the_account_cannot_or_does_not_pay() {
     assert!(s.db.with(|c| get(c, &aid("y1"))).unwrap().is_none(), "nothing was committed");
     assert!(s.my_entry(&aid("y1"), "committed").is_none(), "and nothing written");
     // A refused charge uses none of the ceiling.
-    assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, None, db::now())?)).unwrap(), 0);
+    assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, crate::grant::Period::Forever, db::now())?)).unwrap(), 0);
     // One cent more and it goes through.
     s.db.with(|c| Db::adjust(c, ALICE_PERSON, "USD", 1, "credit", None)).unwrap();
     assert_eq!(commit(&s.cx(), request(&s.grant(), "y1")).await.unwrap().state, "committed");
@@ -819,7 +819,7 @@ async fn the_ceiling_holds_across_agreements_and_reissued_grants() {
     assert_eq!(commit_at(&s, &cx, request(&grant, "s3"), t + 4000).await.err().unwrap().error, "over_ceiling");
 
     // What the manager is told about the ceiling says the same.
-    assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, Some(month), t + 4000)?)).unwrap(), 11_200);
+    assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, crate::grant::Period::Secs(month), t + 4000)?)).unwrap(), 11_200);
 
     // Another manager holding its own grant from Alice has its own budget.
     let other = presentation(&s.issuer, ALICE_PERSON, "other-manager@m.test", vec![commit_scope("150.00", Some("P30D"))], 3);
@@ -830,12 +830,12 @@ async fn the_ceiling_holds_across_agreements_and_reissued_grants() {
     // is still full, and at 30 days a new one starts.
     assert_eq!(commit_at(&s, &cx, request(&reissued, "s3"), t + month - 1).await.err().unwrap().error, "over_ceiling");
     commit_at(&s, &cx, request(&reissued, "s3"), t + month).await.unwrap();
-    assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, Some(month), T0 + t + month)?)).unwrap(), 5_600);
+    assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, crate::grant::Period::Secs(month), T0 + t + month)?)).unwrap(), 5_600);
     // A larger ceiling on a re-issued grant applies at once, to the same count.
     let larger = issued(4, test_iat() - 500, "170.00");
     commit_at(&s, &cx, request(&larger, "s5"), t + month + 10).await.unwrap();
     commit_at(&s, &cx, request(&larger, "s6"), t + month + 20).await.unwrap();
-    assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, Some(month), T0 + t + month + 30)?)).unwrap(), 3 * 5_600);
+    assert_eq!(s.db.with(|c| Ok(ceiling_used(c, ALICE_PERSON, MANAGER, crate::grant::Period::Secs(month), T0 + t + month + 30)?)).unwrap(), 3 * 5_600);
 }
 
 #[tokio::test]
@@ -851,6 +851,33 @@ async fn a_ceiling_with_no_window_is_for_ever() {
     // Exactly the ceiling fits.
     let exact = s.grant_with(vec![commit_scope("112.00", None)]);
     commit_at(&s, &cx, request(&exact, "l2"), 2_000).await.unwrap();
+}
+
+/// A ceiling "a month" is a calendar month from the first commit: it counts
+/// again on the same day of the next month, however long the month is.
+#[tokio::test]
+async fn a_monthly_ceiling_counts_again_on_the_same_day_next_month() {
+    let s = setup();
+    for tag in ["m1", "m2", "m3"] {
+        s.agree(tag);
+    }
+    // 56.00 each; 60.00 a month admits one.
+    let grant = s.grant_with(vec![commit_scope("60.00", Some("P1M"))]);
+    let cx = s.cx();
+    let day = 86_400;
+    // T0 is 15 January 2027, 08:00 UTC; January has 31 days.
+    assert_eq!(chrono::DateTime::from_timestamp(T0, 0).unwrap().to_rfc3339(), "2027-01-15T08:00:00+00:00");
+    commit_at(&s, &cx, request(&grant, "m1"), 0).await.unwrap();
+    // 30 days on (14 February) is still the first month.
+    assert_eq!(commit_at(&s, &cx, request(&grant, "m2"), 30 * day).await.err().unwrap().error, "over_ceiling");
+    // 15 February, the same time of day: a new month.
+    commit_at(&s, &cx, request(&grant, "m2"), 31 * day).await.unwrap();
+    let (used, next) = s.db.with(|c| Ok(ceiling_window(c, ALICE_PERSON, MANAGER, crate::grant::Period::Months(1), T0 + 31 * day)?)).unwrap();
+    assert_eq!(used, 5_600);
+    assert_eq!(chrono::DateTime::from_timestamp(next.unwrap(), 0).unwrap().to_rfc3339(), "2027-03-15T08:00:00+00:00");
+    // February has 28 days: 28 days later is 15 March, a third month.
+    assert_eq!(commit_at(&s, &cx, request(&grant, "m3"), 58 * day).await.err().unwrap().error, "over_ceiling");
+    commit_at(&s, &cx, request(&grant, "m3"), 59 * day).await.unwrap();
 }
 
 /// An id the paymaster has committed nothing to is refused without a read.

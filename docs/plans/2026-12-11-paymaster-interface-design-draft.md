@@ -29,7 +29,8 @@ approval screen.
   audience: the paymaster's origin
 - scope `pay:setup`
 - scope `pay:commit` with `cap: { amount, currency, window }`, enforced by
-  the audience. This is the ceiling ($100 a month to start).
+  the audience. This is the ceiling ($100 a month to start). A window in
+  months (`P1M`) is a calendar month from the first commit (2026-12-12).
 
 The manager presents it as any agent presents a warrant: the usual four
 objects, with the assertion addressed to the paymaster's origin. An account

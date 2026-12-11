@@ -188,7 +188,7 @@ async function main() {
   const alice = await mk(ALICE), bob = await mk(BOB);
   // 1. The person approves ONE grant on the manager's first screen: the
   //    manager may set the account up, and commit up to a ceiling.
-  const CEILING = { alice: { amount: "200.00", currency: "USD", window: "P30D" }, bob: { amount: "100.00", currency: "USD", window: "P30D" } };
+  const CEILING = { alice: { amount: "200.00", currency: "USD", window: "P1M" }, bob: { amount: "100.00", currency: "USD", window: "P1M" } };
   assert.equal(manager.connectPerson(ALICE, await alice.agent.grantToManager(manager, payOrigin, CEILING.alice)), payOrigin);
   manager.connectPerson(BOB, await bob.agent.grantToManager(manager, payOrigin, CEILING.bob));
   // 2. The manager asks for the one-time setup link and the person ticks the
@@ -201,7 +201,7 @@ async function main() {
   await manager.setUpAccount(BOB, payOrigin, { pay: true, payout: true });
   const acct0 = await manager.accountStatus(ALICE, payOrigin);
   assert.deepEqual([acct0.can_pay, acct0.can_be_paid], [true, true], "alice can pay and be paid");
-  assert.deepEqual([acct0.ceiling.amount, acct0.ceiling.currency, acct0.ceiling.window], [CEILING.alice.amount, "USD", "P30D"], "the ceiling is the one in her grant");
+  assert.deepEqual([acct0.ceiling.amount, acct0.ceiling.currency, acct0.ceiling.window], [CEILING.alice.amount, "USD", "P1M"], "the ceiling is the one in her grant");
   assert.equal(Number(acct0.ceiling.used), 0);
   const used = async () => Number((await manager.accountStatus(ALICE, payOrigin)).ceiling.used);
   // 3. The person connects an agent. No limits yet.

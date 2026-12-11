@@ -147,8 +147,8 @@ pub async fn status(verify: &Verify, db: &Db, reader: &dyn chain::ChainReader, p
         let f = flags(conn, &c.account)?;
         let ceiling = match &ceiling {
             Some(cap) => {
-                let used = crate::agreements::ceiling_used(conn, &c.account, &c.actor, cap.window_secs, now)?;
-                json!({ "amount": crate::pay::fmt_minor(cap.cap_minor), "currency": cap.currency, "window": cap.window, "used": crate::pay::fmt_minor(used) })
+                let (used, resets_at) = crate::agreements::ceiling_window(conn, &c.account, &c.actor, cap.period, now)?;
+                json!({ "amount": crate::pay::fmt_minor(cap.cap_minor), "currency": cap.currency, "window": cap.window, "used": crate::pay::fmt_minor(used), "resets_at": resets_at })
             }
             None => Value::Null,
         };
@@ -301,7 +301,7 @@ mod tests {
         let grant = presentation(&s.issuer, "alice@x.test", MANAGER, vec![commit_scope("100.00", Some("P30D"))], 25);
         assert_eq!(
             status(&s.verify, &s.db, s.chain.as_ref(), &grant).await.unwrap(),
-            json!({ "can_pay": true, "can_be_paid": false, "ceiling": { "amount": "100.00", "currency": "USD", "window": "P30D", "used": "0.00" } })
+            json!({ "can_pay": true, "can_be_paid": false, "ceiling": { "amount": "100.00", "currency": "USD", "window": "P30D", "used": "0.00", "resets_at": null } })
         );
         // Someone with no account yet has made neither choice.
         let nobody = presentation(&s.issuer, "nobody@z.test", MANAGER, vec![ScopeEntry::Bare(SETUP_SCOPE.into())], 26);

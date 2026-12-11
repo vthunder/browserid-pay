@@ -38,7 +38,78 @@ pub struct Ceiling {
     pub currency: String,
     /// The window as the grant wrote it (an ISO 8601 duration), if any.
     pub window: Option<String>,
-    pub window_secs: Option<i64>,
+    pub period: Period,
+}
+
+/// How a ceiling's window repeats, counted from the pair's first commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Period {
+    /// No window: one count for ever.
+    Forever,
+    /// A fixed length (`P30D`, `PT12H`).
+    Secs(i64),
+    /// Whole calendar months (`P1M`, `P3M`, `P1Y`): it starts again on the
+    /// same day of the month and time of day as the first commit, or on the
+    /// last day of a month too short to have that day.
+    Months(u32),
+}
+
+impl Period {
+    /// Read a cap's window. A window written only in years and months is a
+    /// calendar period; anything else is its length in seconds.
+    pub fn of(window: Option<&str>, secs: Option<i64>) -> Period {
+        match (window.and_then(calendar_months), secs) {
+            (Some(m), _) => Period::Months(m),
+            (None, Some(s)) if s > 0 => Period::Secs(s),
+            _ => Period::Forever,
+        }
+    }
+
+    /// The window `now` falls in, counted from `first`: its start, and when
+    /// the next one starts (`None` when there is no window). Before `first`
+    /// the answer is the first window.
+    pub fn around(&self, first: i64, now: i64) -> (i64, Option<i64>) {
+        match *self {
+            Period::Forever => (first, None),
+            Period::Secs(w) => {
+                let from = crate::db::window_start(first, Some(w), now);
+                (from, Some(from + w))
+            }
+            Period::Months(n) => {
+                // Every boundary is counted from the first commit, so a
+                // short month never shifts the ones after it.
+                let at = |k: u32| {
+                    chrono::DateTime::from_timestamp(first, 0)
+                        .and_then(|d| d.checked_add_months(chrono::Months::new(k.checked_mul(n)?)))
+                        .map(|d| d.timestamp())
+                };
+                let mut k = 0u32;
+                loop {
+                    match at(k + 1) {
+                        Some(next) if next <= now && k < 12_000 => k += 1,
+                        next => return (at(k).unwrap_or(first), next),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `P1M` → 1, `P1Y` → 12, `P1Y6M` → 18. `None` for anything with weeks,
+/// days or a time part, and for zero.
+fn calendar_months(w: &str) -> Option<u32> {
+    let rest = w.strip_prefix('P')?;
+    let (years, rest) = match rest.split_once('Y') {
+        Some((y, r)) => (y.parse::<u32>().ok()?, r),
+        None => (0, rest),
+    };
+    let months = match rest.strip_suffix('M') {
+        Some(m) => m.parse::<u32>().ok()?,
+        None if rest.is_empty() => 0,
+        None => return None,
+    };
+    let total = years.checked_mul(12)?.checked_add(months)?;
+    (total > 0).then_some(total)
 }
 
 pub struct Caller {
@@ -76,7 +147,7 @@ impl Caller {
                     let cap = p.cap.as_ref().ok_or("pay:commit without a cap")?;
                     let cap_minor = cap.amount_minor().ok_or("malformed cap amount")? as i64;
                     let window_secs = cap.window_secs().map_err(|_| "malformed cap window")?.map(|w| w as i64);
-                    return Ok(Some(Ceiling { cap_minor, currency: cap.currency.clone(), window: cap.window.clone(), window_secs }));
+                    return Ok(Some(Ceiling { cap_minor, currency: cap.currency.clone(), window: cap.window.clone(), period: Period::of(cap.window.as_deref(), window_secs) }));
                 }
                 _ => {}
             }
@@ -124,8 +195,41 @@ mod tests {
         // into the grantee's, or the reverse.
         let c = resolve("dan@x.test".into(), "manager@d.test".into(), vec![bare(LOGIN_SCOPE), bare(SETUP_SCOPE)]);
         assert_eq!((c.account.as_str(), c.is_itself()), ("dan@x.test", false));
+        // (see also `calendar_periods` below)
         // A grant with neither is nobody's account here.
         let c = resolve("dan@x.test".into(), "bot@x.test".into(), vec![bare("other")]);
         assert!(!c.is_itself() && !c.has(SETUP_SCOPE));
+    }
+
+    fn ts(s: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp()
+    }
+
+    #[test]
+    fn calendar_periods() {
+        assert_eq!(Period::of(Some("P1M"), Some(30 * 86_400)), Period::Months(1));
+        assert_eq!(Period::of(Some("P1Y6M"), Some(1)), Period::Months(18));
+        assert_eq!(Period::of(Some("P30D"), Some(30 * 86_400)), Period::Secs(30 * 86_400));
+        assert_eq!(Period::of(Some("P1M2D"), Some(32 * 86_400)), Period::Secs(32 * 86_400));
+        assert_eq!(Period::of(Some("PT1M"), Some(60)), Period::Secs(60), "a minute is not a month");
+        assert_eq!(Period::of(None, None), Period::Forever);
+
+        // First commit 20 October 09:12: it counts again on 20 November at
+        // 09:12, not 30 days later.
+        let first = ts("2026-10-20T09:12:00Z");
+        let m = Period::Months(1);
+        assert_eq!(m.around(first, first), (first, Some(ts("2026-11-20T09:12:00Z"))));
+        assert_eq!(m.around(first, ts("2026-11-20T09:11:59Z")).0, first);
+        assert_eq!(m.around(first, ts("2026-11-20T09:12:00Z")), (ts("2026-11-20T09:12:00Z"), Some(ts("2026-12-20T09:12:00Z"))));
+        assert_eq!(m.around(first, ts("2027-03-01T00:00:00Z")).0, ts("2027-02-20T09:12:00Z"));
+
+        // A first commit on the 31st: short months end on their last day,
+        // and the months after go back to the 31st.
+        let first = ts("2027-01-31T10:00:00Z");
+        assert_eq!(m.around(first, ts("2027-02-10T00:00:00Z")), (first, Some(ts("2027-02-28T10:00:00Z"))));
+        assert_eq!(m.around(first, ts("2027-03-05T00:00:00Z")), (ts("2027-02-28T10:00:00Z"), Some(ts("2027-03-31T10:00:00Z"))));
+
+        assert_eq!(Period::Secs(100).around(1000, 1250), (1200, Some(1300)));
+        assert_eq!(Period::Forever.around(1000, 99_999), (1000, None));
     }
 }
