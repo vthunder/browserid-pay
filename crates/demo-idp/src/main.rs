@@ -4,7 +4,7 @@
 //! agents need at runtime (`POST /access/mint`, the same contract as the
 //! broker) and a handful of `/demo/*` endpoints that stand in for the human
 //! consent ceremonies: issue a device credential, sign a warrant, verify a
-//! presentation. Everything it signs is accepted by the custodian and the
+//! presentation. Everything it signs is accepted by the paymaster and the
 //! judge only because they run in dev mode with this issuer pinned.
 
 use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::{get, post}, Json, Router};

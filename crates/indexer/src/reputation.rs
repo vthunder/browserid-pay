@@ -316,7 +316,7 @@ mod tests {
     }
     fn contract(id: &str, block: u64, payer: &str, payee: &str, pg: &str, ag: &str, ruling: Option<Value>) -> Vec<Obj> {
         let base = format!("/agreements/{id}/");
-        let mut v = vec![obj(&base, "proposal", block, "agreement.proposal.v1", json!({ "id": id, "parties": { "proposer": payer, "acceptor": payee }, "roles": { "payer": payer, "payee": payee }, "adjudicator": "judge@d", "custodian": "https://pay", "bundle": bundle(pg) }))];
+        let mut v = vec![obj(&base, "proposal", block, "agreement.proposal.v1", json!({ "id": id, "parties": { "proposer": payer, "acceptor": payee }, "roles": { "payer": payer, "payee": payee }, "adjudicator": "judge@d", "paymaster": "https://pay", "bundle": bundle(pg) }))];
         v.push(obj(&base, "acceptance", block + 1, "agreement.acceptance.v1", json!({ "id": id, "proposal_hash": format!("sha256:h-{base}proposal"), "bundle": bundle(ag) })));
         v.push(obj(&base, "lock", block + 2, "agreement.lock.v1", json!({ "id": id })));
         match ruling {

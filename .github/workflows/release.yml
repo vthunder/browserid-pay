@@ -63,7 +63,7 @@ jobs:
           }
           app index            '^(crates/indexer/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/deploy\-index\.yml$)'
           app judge            '^(crates/judge/|crates/chain/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/deploy\-judge\.yml$)'
-          app pay              '^(crates/custodian/|crates/chain/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/deploy\-pay\.yml$)'
+          app pay              '^(crates/paymaster/|crates/chain/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/deploy\-pay\.yml$)'
           app relay            '^(crates/relay/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/deploy\-relay\.yml$)'
 
   checks:

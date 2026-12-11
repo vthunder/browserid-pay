@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // Local end-to-end demo / test for browserid-pay.
 //
-// Starts: a stub daemon (in-process), demo-idp, the custodian (PAY_DEV) and
+// Starts: a stub daemon (in-process), demo-idp, the paymaster (PAY_DEV) and
 // the judge (JUDGE_DEV, canned ruling). Then two agents, alice and bob:
 //   contract 1: propose → accept → fund → handoff → receipt → deliver → settle
 //   contract 2: propose → accept → fund → deliver → dispute → judge rules
-//               (split 30/20) → custodian settles per ruling
-// Every step asserts state at the custodian and the chain; any failure exits
+//               (split 30/20) → paymaster settles per ruling
+// Every step asserts state at the paymaster and the chain; any failure exits
 // non-zero. Run with `make demo-local` (cargo binaries are built first).
 import { spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
@@ -63,45 +63,45 @@ const LocalChain = DaemonChain;
 
 async function main() {
   // ---- infrastructure -------------------------------------------------------
-  step("start the stub daemon, demo-idp, custodian, judge");
+  step("start the stub daemon, demo-idp, paymaster, judge");
   const daemon = new StubDaemon();
   const daemonOrigin = await daemon.listen();
   const payOrigin = `http://127.0.0.1:${PORTS.pay}`;
   const judgeOrigin = `http://127.0.0.1:${PORTS.judge}`;
   daemon.put("/sys/", "contribution", { recipient: FUND, suggested_percentage: 1.0 }, "sys", "contribution.v1");
-  daemon.put(`/providers/custodians/${ESCROW}/`, "listing", { v: 1, identity: ESCROW, origin: payOrigin, price: { amount: "0.50", currency: "USD" }, conformance: "browserid-pay-custodian-v1" }, ESCROW, "provider.v1");
+  daemon.put(`/providers/paymasters/${ESCROW}/`, "listing", { v: 1, identity: ESCROW, origin: payOrigin, price: { amount: "0.50", currency: "USD" }, conformance: "browserid-pay-paymaster-v1" }, ESCROW, "provider.v1");
 
   run("idp", BIN("demo-idp"), { DEMO_IDP_PORT: String(PORTS.idp) });
   const idp = await waitFor("demo-idp", () => getJson(`http://127.0.0.1:${PORTS.idp}/demo/issuer`));
   const trust = `${idp.domain}=${idp.public_key}`;
   log(`demo-idp ${idp.origin} (issuer ${idp.domain})`);
 
-  // The custodian's chain identity: what a human approval at the broker would
+  // The paymaster's chain identity: what a human approval at the broker would
   // have produced. Without it the publisher silently no-ops and the lock object
   // — which now carries both parties' controlling accounts — is never written.
   const ec = await postJson(`${idp.origin}/demo/credential`, { identity: ESCROW });
   const escrowChainGrant = await postJson(`${idp.origin}/demo/grant`, {
     grantor: ESCROW, grantee: ESCROW, audience: REPO, holder: ec.holder,
-    scopes: ["action:post", "path:/agreements/**", "path:/providers/custodians/**", `path:/${ESCROW}/**`],
+    scopes: ["action:post", "path:/agreements/**", "path:/providers/paymasters/**", `path:/${ESCROW}/**`],
   });
   const payDir = join(tmp, "pay");
   mkdirSync(payDir, { recursive: true });
-  writeFileSync(join(payDir, "custodian-credential.json"), JSON.stringify({
+  writeFileSync(join(payDir, "paymaster-credential.json"), JSON.stringify({
     credential: { device_key: ec.device_key, agent_device_cert: ec.agent_device_cert, idp: ec.idp, identity: ESCROW },
     grants: [{ audience: REPO, warrant: escrowChainGrant.warrant, config_cert: escrowChainGrant.config_cert }],
   }));
 
-  run("pay", BIN("custodian"), {
+  run("pay", BIN("paymaster"), {
     PAY_DATA_DIR: payDir,
     PAY_DEV: "1", PAY_PORT: String(PORTS.pay), PAY_ORIGIN: payOrigin, PAY_TRUST_ISSUER: trust, PAY_ACCEPTED_FALLBACKS: idp.domain,
-    ADMIN_TOKEN: "demo", DATABASE_PATH: join(tmp, "custodian.db"), BROKER: idp.origin, PAY_SESSION_SECRET: "demo",
-    // The custodian READS the ledger now — it verifies a lock against the
+    ADMIN_TOKEN: "demo", DATABASE_PATH: join(tmp, "paymaster.db"), BROKER: idp.origin, PAY_SESSION_SECRET: "demo",
+    // The paymaster READS the ledger now — it verifies a lock against the
     // proposal and acceptance objects, not against credentials it was handed.
     // Without this it would read production while the demo writes to the stub.
     DAEMON: daemonOrigin, PAY_REPO: REPO,
   });
-  await waitFor("custodian", () => fetch(`${payOrigin}/healthz`).then((r) => r.ok));
-  log(`custodian ${payOrigin}`);
+  await waitFor("paymaster", () => fetch(`${payOrigin}/healthz`).then((r) => r.ok));
+  log(`paymaster ${payOrigin}`);
 
   // The judge's identity: what a human approval at the broker would have produced.
   const jc = await postJson(`${idp.origin}/demo/credential`, { identity: JUDGE });
@@ -116,7 +116,7 @@ async function main() {
   }));
   run("judge", BIN("judge"), {
     JUDGE_DEV: "1", JUDGE_PORT: String(PORTS.judge), JUDGE_ORIGIN: judgeOrigin, JUDGE_DATA_DIR: judgeDir, JUDGE_TRUST_ISSUER: trust,
-    JUDGE_ACCEPTED_FALLBACKS: idp.domain, SBO_DAEMON: daemonOrigin, JUDGE_CHAIN_AUDIENCE: REPO, JUDGE_CUSTODIANS: payOrigin,
+    JUDGE_ACCEPTED_FALLBACKS: idp.domain, SBO_DAEMON: daemonOrigin, JUDGE_CHAIN_AUDIENCE: REPO, JUDGE_PAYMASTERS: payOrigin,
     JUDGE_SUBMIT_URL: `${daemonOrigin}/v1/submit`, BROKER: idp.origin, JUDGE_RESPONSE_WINDOW_BLOCKS: "15",
     JUDGE_FAKE_RULING: JSON.stringify({ outcome: "split", split: { payee: "30.00", payer: "20.00" }, fee: "escrow", reasoning: "Half the summaries were delivered; the rest were not. Price split accordingly." }),
   });
@@ -174,7 +174,7 @@ async function main() {
   // ---- contract 1: settle ---------------------------------------------------------
   step("contract 1 — propose, accept, fund, deliver, settle");
   const p1 = await alice.sdk.propose(TERMS, { acceptor: BOB_AGENT });
-  log(`proposed ${p1.id}: total ${p1.terms.fees.custodian} + ${p1.terms.fees.adjudicator} fees, 1% contribution`);
+  log(`proposed ${p1.id}: total ${p1.terms.fees.paymaster} + ${p1.terms.fees.adjudicator} fees, 1% contribution`);
   assert.equal(alice.agent.cards.length, 1, "one consent card for the whole agreement");
   const card = alice.agent.cards[0];
   assert.deepEqual(card.map((a) => a.audience), [`${REPO.replace(/\/+$/, "")}/agreements/${p1.id}`, REPO, judgeOrigin], "the card carries the contract, the standing ledger-write, and the judge's audience");
@@ -216,7 +216,7 @@ async function main() {
   assert.equal(a1.balance, "49.00", "alice got the unused adjudicator fee back");
   assert.equal(a1.escrows[0].state, "settled");
   assert.equal((await alice.sdk.status(p1.id)).stage, "settled");
-  log(`settled: bob 60.00, alice 49.00 (adjudicator fee returned); custodian fee 0.50, contribution 0.50 to ${FUND}`);
+  log(`settled: bob 60.00, alice 49.00 (adjudicator fee returned); paymaster fee 0.50, contribution 0.50 to ${FUND}`);
 
   // ---- contract 2: dispute --------------------------------------------------------
   step("contract 2 — propose, accept, fund, deliver, dispute, ruling");
@@ -231,7 +231,7 @@ async function main() {
   const disp = await alice.sdk.dispute(p2.id, { note: "only half delivered" });
   assert.equal(alice.agent.cards.length, cardsBefore, "a dispute asks the human for nothing: the judge's audience was on the agreement's card");
   assert.equal(disp.frozen.escrow.state, "disputed");
-  assert.ok(disp.frozen.sealed_terms, "custodian hands back the sealed terms");
+  assert.ok(disp.frozen.sealed_terms, "paymaster hands back the sealed terms");
   assert.equal(disp.filed.state, "open");
   assert.ok(disp.filed.respond_by_block > 0, "the judge opened a response window");
   log(`disputed ${p2.id}: escrow frozen, case filed with the judge, bob may respond until block ${disp.filed.respond_by_block}`);
@@ -311,7 +311,7 @@ async function main() {
   await bob.sdk.accept(p3.id, p3.terms);
   const lock3 = await alice.sdk.fund(p3.id);
   assert.equal(lock3.lock.state, "locked");
-  assert.equal(lock3.lock.reputation.payee.subject, BOB_AGENT, "the custodian stored the card it checked");
+  assert.equal(lock3.lock.reputation.payee.subject, BOB_AGENT, "the paymaster stored the card it checked");
   assert.equal(lock3.lock.reputation.payee.formula, "browserid-pay-reputation-v1");
   assert.ok(Math.round(lock3.lock.reputation.payee.score) >= threshold);
   log(`funded ${p3.id} under "any agent rated ≥ ${threshold}": bob is rated ${rep.score}, card stored on the escrow`);
@@ -319,7 +319,7 @@ async function main() {
   const p4 = await alice.sdk.propose(TERMS, { acceptor: BOB_AGENT, min_reputation: { score: 99 } });
   await assert.rejects(bob.sdk.accept(p4.id, p4.terms), (e) => e.code === "reputation_below_minimum", "accept is refused early: rated below 99");
   assert.equal(daemon.get(`/agreements/${p4.id}/`, "acceptance"), null, "nothing was posted for the refused agreement");
-  log(`refused ${p4.id} under "rated ≥ 99": reputation_below_minimum (the custodian would refuse the lock the same way)`);
+  log(`refused ${p4.id} under "rated ≥ 99": reputation_below_minimum (the paymaster would refuse the lock the same way)`);
 
   console.log("\nOK — three contracts: settled by acknowledgement, settled by ruling, and one locked under a reputation-gated grant (plus one refused).");
 }

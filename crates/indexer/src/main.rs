@@ -263,8 +263,8 @@ async fn attestations(State(app): State<App>, Query(q): Query<SubjectQ>) -> Resp
 }
 
 async fn providers(State(app): State<App>, Path(kind): Path<String>) -> Response {
-    if kind != "custodians" && kind != "adjudicators" {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "kind must be custodians or adjudicators" }))).into_response();
+    if kind != "paymasters" && kind != "adjudicators" {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "kind must be paymasters or adjudicators" }))).into_response();
     }
     match app.index.providers(&kind) {
         Ok(v) => {
@@ -348,8 +348,8 @@ mod tests {
     async fn poll_once_builds_the_index_from_the_daemon_reads() {
         let chain = Fake(vec![
             obj("/sys/", "contribution", 1, Some("contribution.v1"), json!({ "recipient": "fund@dsp.fyi", "suggested_percentage": 1.0 })),
-            obj("/providers/custodians/escrow@dsp.fyi/", "listing", 2, Some("provider.v1"), json!({ "identity": "escrow@dsp.fyi" })),
-            obj("/agreements/agr_1/", "proposal", 3, Some("agreement.proposal.v1"), json!({ "id": "agr_1", "parties": { "proposer": "a@x", "acceptor": "b@y" }, "roles": { "payer": "a@x", "payee": "b@y" }, "adjudicator": "judge@dsp.fyi", "custodian": "https://pay.dsp.fyi" })),
+            obj("/providers/paymasters/escrow@dsp.fyi/", "listing", 2, Some("provider.v1"), json!({ "identity": "escrow@dsp.fyi" })),
+            obj("/agreements/agr_1/", "proposal", 3, Some("agreement.proposal.v1"), json!({ "id": "agr_1", "parties": { "proposer": "a@x", "acceptor": "b@y" }, "roles": { "payer": "a@x", "payee": "b@y" }, "adjudicator": "judge@dsp.fyi", "paymaster": "https://pay.dsp.fyi" })),
             obj("/u/b@y/attestations/a@x/", "agreement:completed", 4, Some("attestation.v1"), json!({ "subject": "a@x", "type": "agreement:completed", "value": { "contract": "agr_1" } })),
         ]);
         let index = Index::open(":memory:").unwrap();
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(root.block, 42);
         assert_eq!(index.agreements_by_party("a@x").unwrap()[0].state, "proposed");
         assert_eq!(index.attestations_by_subject("a@x", None).unwrap().len(), 1);
-        assert_eq!(index.providers("custodians").unwrap()[0]["name"], "escrow@dsp.fyi");
+        assert_eq!(index.providers("paymasters").unwrap()[0]["name"], "escrow@dsp.fyi");
         assert_eq!(index.meta("state_root").unwrap().unwrap()["block"], 42);
     }
 }

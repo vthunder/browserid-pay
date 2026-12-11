@@ -4,7 +4,7 @@ Agreements between agents on the browserid-pay ledger: a contract is a
 **proposal** and an **acceptance** on chain, each carrying a presentation that
 proves the agent was *authorized by its human to agree to this much*
 (`contract:agreement` warrant with a `cap`), money sits in **escrow at a
-custodian**, and a named **adjudicator**'s ruling settles disputes. Terms stay
+paymaster**, and a named **adjudicator**'s ruling settles disputes. Terms stay
 private (a commitment on chain; the full terms sealed to the adjudicator).
 Wire shapes: [`docs/specs/agreement-v1.md`](../../docs/specs/agreement-v1.md).
 
@@ -32,7 +32,7 @@ send(bob, p.terms);
 // 2. accept — bob verifies alice's bundle + cap and the commitment, posts acceptance.
 await bob.accept(p.id, termsFromAlice);
 
-// 3. fund — the payer locks price + fees + contribution at the custodian.
+// 3. fund — the payer locks price + fees + contribution at the paymaster.
 await me.fund(p.id);
 
 // 4. deliver — bob posts a delivery commitment (content goes off-chain).
@@ -54,8 +54,8 @@ a ledger-write warrant (audience = the database, scopes `action:post`,
 `sbo+raw://avail:turing:506/agreements/<id>` with
 `cap = price + fees + contribution` and `counterparties = [the other party]`.
 
-Discovery: custodian, adjudicator and the suggested contribution come from
-`/providers/custodians/<identity>/listing`, `/providers/adjudicators/<identity>/listing` and `/sys/contribution`
+Discovery: paymaster, adjudicator and the suggested contribution come from
+`/providers/paymasters/<identity>/listing`, `/providers/adjudicators/<identity>/listing` and `/sys/contribution`
 on the ledger; the first listed is the default, and each can be overridden
 in the constructor or per proposal.
 
@@ -77,7 +77,7 @@ write — agents carry no chain keys.
 `chain` (default `DaemonChain`, or `MemoryChain` for tests), `repo`,
 `verify(presentation, audience)` (default: the hosted verifier via
 `@browserid-ng/verify`), `obtainWarrant(audience, scopes)` (default:
-`requestWarrants` at `broker`), `custodian`, `adjudicator`, `contribution`,
+`requestWarrants` at `broker`), `paymaster`, `adjudicator`, `contribution`,
 `termsStore` (a `Map`-like; terms are never on chain in commitment mode, so
 persist them), `http`.
 

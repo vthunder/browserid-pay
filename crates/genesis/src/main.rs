@@ -310,7 +310,7 @@ fn fmt_minor_str(minor: i64) -> String {
 fn pay_policy_layer() -> serde_json::Value {
     serde_json::json!({
         "grants": [
-            { "to": "*", "can": ["post"], "on": "/providers/custodians/$user/**" },
+            { "to": "*", "can": ["post"], "on": "/providers/paymasters/$user/**" },
             { "to": "*", "can": ["post"], "on": "/providers/adjudicators/$user/**" },
             { "to": "*", "can": ["create"], "on": "/agreements/**" }
         ],
@@ -348,7 +348,7 @@ fn root_policy(sys: &SigningKey) -> serde_json::Value {
             // match an object's PATH, never path+id, so the identity is a path
             // segment (sbo-core policy/path.rs; bean browserid-pay-iovq: listing
             // layout fix, 2026-09-15).
-            { "to": "*", "can": ["post"], "on": "/providers/custodians/$user/**" },
+            { "to": "*", "can": ["post"], "on": "/providers/paymasters/$user/**" },
             { "to": "*", "can": ["post"], "on": "/providers/adjudicators/$user/**" },
             // Agreements: append-only. Any attributed identity may CREATE any
             // object under an agreement; nothing is ever updated (a second
@@ -376,7 +376,7 @@ fn root_policy(sys: &SigningKey) -> serde_json::Value {
             // `fn` is pinned because without it a proposer picks `min` and pays
             // the smaller operand. Flooring both operands is conservative for a
             // floor on max() — stricter than strictly necessary, and sound. The
-            // custodian does the exact arithmetic at lock (it has the price,
+            // paymaster does the exact arithmetic at lock (it has the price,
             // which is sealed on chain in commitment mode).
             {
                 "on": "/agreements/*/",

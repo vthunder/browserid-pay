@@ -17,8 +17,8 @@ pub struct Config {
     pub chain_audience: String,
     /// Daemon for reads (`/v1/*`).
     pub daemon: String,
-    /// Custodians the judge may deliver rulings to (warrant audiences requested at provisioning).
-    pub custodians: Vec<String>,
+    /// Paymasters the judge may deliver rulings to (warrant audiences requested at provisioning).
+    pub paymasters: Vec<String>,
     pub accepted_fallbacks: Vec<String>,
     /// Published price per ruling (decimal, ISO 4217).
     pub price_amount: String,
@@ -54,7 +54,7 @@ impl Config {
             handle: get("JUDGE_HANDLE", "judge"),
             chain_audience: get("JUDGE_CHAIN_AUDIENCE", chain::DEFAULT_REPO),
             daemon: get("SBO_DAEMON", "https://da.sandmill.org"),
-            custodians: list("JUDGE_CUSTODIANS", "https://pay.dsp.fyi"),
+            paymasters: list("JUDGE_PAYMASTERS", "https://pay.dsp.fyi"),
             accepted_fallbacks: list("JUDGE_ACCEPTED_FALLBACKS", "browserid.me"),
             price_amount: get("JUDGE_PRICE", "5.00"),
             price_currency: get("JUDGE_CURRENCY", "USD"),

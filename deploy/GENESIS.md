@@ -46,7 +46,7 @@ No regenesis is needed for any of it — the sys key holds `govern` on `/**`.
 
 **Grants**
 ```
-*   post     /providers/custodians/$user/**
+*   post     /providers/paymasters/$user/**
 *   post     /providers/adjudicators/$user/**
 *   create   /agreements/**
 ```
@@ -63,7 +63,7 @@ No regenesis is needed for any of it — the sys key holds `govern` on `/**`.
 
 **Objects**
 - `/sys/contribution` (what agents should offer + the floor actually enforced)
-- the custodian and adjudicator provider listings
+- the paymaster and adjudicator provider listings
 
 The exact shapes are in `crates/genesis/src/main.rs` — see **Policy** below,
 which remains the authoritative expression even though the crate no longer
@@ -150,12 +150,12 @@ form — these must all change with it. They are compared against each other and
 | | |
 |---|---|
 | `chain::DEFAULT_REPO` (`crates/chain/src/lib.rs`) | the one definition every service defaults to |
-| `COLLECTION_AUDIENCE` (`crates/custodian/src/escrow.rs`) | `<repo>agreements` — the **standing-consent warrant audience** |
+| `COLLECTION_AUDIENCE` (`crates/paymaster/src/escrow.rs`) | `<repo>agreements` — the **standing-consent warrant audience** |
 | `collectionAudience()` / `DEFAULTS.repo` (`sdk/agreements`) | the SDK's computed form of the same string |
 | the daemon's `repos.json` entry | `mingo/deploy/sbo-daemon/entrypoint.sh` |
 
 **Why it is silent:** a standing grant is *issued* for the SDK's audience and
-*checked* against the custodian's const. If they differ by one character, no
+*checked* against the paymaster's const. If they differ by one character, no
 grant ever matches and **every standing lock is refused** — with no error that
 says why, because an audience miss is indistinguishable from "no such grant".
 This is deliberately not a revocation path, so nothing logs it as unusual.
@@ -178,7 +178,7 @@ re-approved after a repoint, and the humans should be told.
    Check the deployed rev before publishing it, not after.
 2. Install grants and restrictions.
 3. Post `/sys/contribution` and the provider listings.
-4. Repoint the custodian, judge, indexer and SDK/MCP config at the repo.
+4. Repoint the paymaster, judge, indexer and SDK/MCP config at the repo.
 5. Reindex from genesis.
 6. Re-run `demo/run-local.mjs` end to end — it is the only thing that exercises
    the whole path.
@@ -301,7 +301,7 @@ grants:
                                                  // `owner: * on /u/$owner/**`, and
                                                  // attestations moved with it to
                                                  //   /u/<issuer>/attestations/<subject>/<type>
-  *       post              /providers/custodians/$user/**   // exactly its own listing:
+  *       post              /providers/paymasters/$user/**   // exactly its own listing:
   *       post              /providers/adjudicators/$user/** //   /providers/<kind>/<identity>/listing
                                                  // (patterns match PATHS, not ids — v1 genesis had
                                                  //   `/providers/<kind>/$user`, which could never match;
@@ -343,7 +343,7 @@ Three things make this work, each load-bearing:
 - **Flooring both operands.** Conservative for a floor on `max()` — stricter
   than strictly necessary, and sound. The chain cannot do better: the exact
   arithmetic needs the *price*, which is sealed in commitment mode. **The
-  custodian does that arithmetic at lock**, so enforcement is two-layered.
+  paymaster does that arithmetic at lock**, so enforcement is two-layered.
 
 **Requires daemon support.** Object-id matching and payload-field conditions
 arrived in sbo `1eb6d21` (bean `sbo-pu34`). A daemon older than that **ignores
@@ -374,12 +374,12 @@ a passing probe leaves nothing behind — but a probe run against a lagging
 daemon reports a false failure *and* leaves a junk proposal on chain.
 
 **The gap, stated plainly.** The design says "evidence by the two parties,
-`ruling` by the named adjudicator, `lock` by the named custodian". The policy
+`ruling` by the named adjudicator, `lock` by the named paymaster". The policy
 language cannot read the proposal object to learn who those are, so on chain
 `/agreements/**` is merely *append-only by any attributed identity*: nothing
 under an agreement can be updated (first valid write at a `(path,id)` slot is
 final), and every object is signed and attributed. **Who may accept, rule, or
-lock is enforced by consumers** — the custodian, the indexer, the SDK — by
+lock is enforced by consumers** — the paymaster, the indexer, the SDK — by
 checking each object's attributed author against the parties the proposal
 names, exactly as attestation *weight* is a consumer judgment in the
 Attestation spec. A stranger's "acceptance" is valid paper nobody honours. If
@@ -412,7 +412,7 @@ Reads for 530 pass `repo=sbo+raw://avail:turing:530/` to every `/v1/*` call
 (the daemon defaults to "the sole repo", which will no longer be sole).
 
 **Writes** for 530 do **not** go through the daemon: its `[turbo_da]` block is
-single-app (506). Every 530 writer — custodian, adjudicator, SDK, this tool —
+single-app (506). Every 530 writer — paymaster, adjudicator, SDK, this tool —
 submits to TurboDA directly with the app-scoped key (`.env` →
 `AVAIL_TURBODA_KEY`). Bean `browserid-pay-lyir` tracks making the daemon per-repo.
 
@@ -459,7 +459,7 @@ make genesis-identity BLOCK=<B>
 #    entry AND `rm -rf /data/.sbo/repos/avail_turing_530 /data/repos/dsp` +
 #    remove the old entry from /data/repos.json (dokku enter sbo-daemon web).
 # 5. update this file (table + DNS record) and ask Dan to update _sbo.dsp.fyi.
-# 6. every consumer that pins the genesis (custodian, SDK discovery) gets the new
+# 6. every consumer that pins the genesis (paymaster, SDK discovery) gets the new
 #    canonical identity; the old chain stays on app 530 below B and is invisible.
 ```
 

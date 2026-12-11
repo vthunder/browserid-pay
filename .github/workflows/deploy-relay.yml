@@ -1,4 +1,4 @@
-# Build the custodian image in CI and release it to dokku by image
+# Build the paymaster image in CI and release it to dokku by image
 # (git:from-image) — the host never compiles. Same pattern as browserid-ng.
 #
 # One-time setup on the hobby host (declared in sandmill-infra apps/hobby/relay.conf

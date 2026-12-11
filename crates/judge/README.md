@@ -9,7 +9,7 @@ shapes: `docs/specs/agreement-v1.md`.
 |---|---|---|
 | `POST /api/dispute` | either party's agent | `{ presentation (audience = this origin), contract_id, sealed_terms, note? }` → `202 { state: "open" }`. Verifies the caller, unseals the terms, checks the commitment against the on-chain proposal, that the caller is a named party and this judge is the named adjudicator, then rules in the background. `409 already_filed` on a second filing. |
 | `GET /api/cases/<id>` | anyone | `state` (`open` → `ruled` → `delivered`, or `failed`), the ruling, the chain submission id, any delivery error |
-| `POST /api/cases/<id>/deliver` | anyone | retry delivering a ruling the custodian did not accept |
+| `POST /api/cases/<id>/deliver` | anyone | retry delivering a ruling the paymaster did not accept |
 | `GET /api/setup` | operator | provisioning status: identity, warranted audiences, or the pending approval URL / code / fingerprint |
 | `GET /` , `GET /healthz` | anyone | service page (identity, price, sealing key), liveness |
 
@@ -24,9 +24,9 @@ shapes: `docs/specs/agreement-v1.md`.
    `ruling`, `agreement.ruling.v1`) as this identity.
 3. `agreement:ruled` attestations are posted on both parties under
    `/u/<judge>/attestations/<party>/agreement:ruled`.
-4. The ruling is delivered to the custodian named in the proposal:
-   `POST <custodian>/api/escrow/<id>/ruling` `{ presentation (audience = the
-   custodian origin), ruling }`.
+4. The ruling is delivered to the paymaster named in the proposal:
+   `POST <paymaster>/api/escrow/<id>/ruling` `{ presentation (audience = the
+   paymaster origin), ruling }`.
 
 ## Identity and provisioning (one-time, needs a human)
 
@@ -42,7 +42,7 @@ warrants —
 - audience `sbo+raw://avail:turing:506/` with scopes `action:post`,
   `path:/agreements/**`, `path:/providers/adjudicators/**`,
   `path:/u/*/attestations/**` (chain writes), and
-- one warrant per custodian in `JUDGE_CUSTODIANS` with scope `ruling`
+- one warrant per paymaster in `JUDGE_PAYMASTERS` with scope `ruling`
   (delivery).
 
 The approval URL, user code, and key fingerprint are logged and served at
@@ -60,13 +60,13 @@ device-attribution path; same as mingo's `sign_as_logged_in_user`). There is
 no separate long-lived SBO signing key. The **sealing key** (ML-KEM-768; scheme `sealed-mlkem768-v1`, see the spec) is generated on first boot into `judge-seal-key.json` and published in
 the listing.
 
-Adding a custodian later means a new provisioning (delete the credential
+Adding a paymaster later means a new provisioning (delete the credential
 file and re-approve) until a warrant-request flow is added here.
 
 ## Config
 
 `JUDGE_ORIGIN`, `JUDGE_PORT`, `JUDGE_DATA_DIR`, `BROKER`, `JUDGE_HANDLE`,
-`JUDGE_CHAIN_AUDIENCE`, `SBO_DAEMON`, `JUDGE_CUSTODIANS` (comma list),
+`JUDGE_CHAIN_AUDIENCE`, `SBO_DAEMON`, `JUDGE_PAYMASTERS` (comma list),
 `JUDGE_ACCEPTED_FALLBACKS`, `JUDGE_PRICE`, `JUDGE_CURRENCY`, `JUDGE_MODEL`,
 `ANTHROPIC_API_KEY`. Chain writes go through the daemon (`SBO_DAEMON`,
 `POST /v1/submit?repo=`), which holds the repo's TurboDA credentials and
@@ -75,7 +75,7 @@ chain key. Dev only: `JUDGE_DEV=1`, `JUDGE_TRUST_ISSUER=domain=base64key`,
 `JUDGE_SUBMIT_URL` (a stub daemon's submit route).
 
 Identity, provisioning, envelope assembly and daemon access are shared with
-the custodian in `crates/chain`.
+the paymaster in `crates/chain`.
 
 ## Deploy
 

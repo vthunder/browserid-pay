@@ -2,7 +2,7 @@
 //!
 //! An AI judge with its own browserid identity. Parties file a dispute with
 //! the sealed terms; the judge reads the on-chain record, rules with Claude,
-//! posts the ruling to the chain, delivers it to the custodian named in the
+//! posts the ruling to the chain, delivers it to the paymaster named in the
 //! proposal, and attests the outcome on both parties.
 
 mod cases;
@@ -144,7 +144,7 @@ async fn main() -> anyhow::Result<()> {
 
 /// What the judge asks the approver for: its own delegated identity (handle
 /// `judge`), a chain warrant for its listing, rulings and attestations, and a
-/// `ruling` warrant per custodian it delivers to.
+/// `ruling` warrant per paymaster it delivers to.
 fn provision_spec(cfg: &Config) -> ProvisionSpec {
     let mut grants = vec![browserid_agent::GrantRequest {
         audience: cfg.chain_audience.clone(),
@@ -155,13 +155,13 @@ fn provision_spec(cfg: &Config) -> ProvisionSpec {
             "path:/u/*/attestations/**".into(),
         ],
     }];
-    for c in &cfg.custodians {
+    for c in &cfg.paymasters {
         grants.push(browserid_agent::GrantRequest { audience: c.clone(), scopes: vec!["ruling".into()] });
     }
     ProvisionSpec {
         handle: cfg.handle.clone(),
         label: "browserid-pay adjudicator".into(),
-        message: "The AI adjudicator for browserid-pay agreements: it posts rulings to the dsp.fyi database and delivers them to the escrow custodian. Name it (the handle it asks for is `judge`) and pick which of your identities delegates; it acts as its own identity, attributed to you.".into(),
+        message: "The AI adjudicator for browserid-pay agreements: it posts rulings to the dsp.fyi database and delivers them to the escrow paymaster. Name it (the handle it asks for is `judge`) and pick which of your identities delegates; it acts as its own identity, attributed to you.".into(),
         grants,
     }
 }
@@ -295,13 +295,13 @@ async fn api_dispute(State(app): State<App>, Json(body): Json<DisputeBody>) -> R
         Ok(h) => h,
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("chain head: {e}")),
     };
-    let custodian = proposal.value["custodian"].as_str().unwrap_or("").to_string();
+    let paymaster = proposal.value["paymaster"].as_str().unwrap_or("").to_string();
     let case = Case {
         contract_id: id.clone(),
         state: "open".into(),
         disputed_by: who.clone(),
         dispute_note: body.note.map(|n| n.chars().take(2000).collect()),
-        custodian,
+        paymaster,
         parties,
         terms,
         proposal: proposal.value.clone(),
@@ -578,27 +578,27 @@ async fn rule_and_deliver(app: &App, id: &str) -> anyhow::Result<()> {
         }
     }
 
-    // 3. Deliver to the custodian.
+    // 3. Deliver to the paymaster.
     deliver(app, id).await
 }
 
 async fn deliver(app: &App, id: &str) -> anyhow::Result<()> {
     let case = app.cases.get(id)?.ok_or_else(|| anyhow::anyhow!("case vanished"))?;
     let ruling = case.ruling.clone().ok_or_else(|| anyhow::anyhow!("no ruling yet"))?;
-    let custodian = case.custodian.trim_end_matches('/').to_string();
-    anyhow::ensure!(!custodian.is_empty(), "proposal names no custodian");
-    let presentation = app.identity.presentation_for(&custodian).await?;
+    let paymaster = case.paymaster.trim_end_matches('/').to_string();
+    anyhow::ensure!(!paymaster.is_empty(), "proposal names no paymaster");
+    let presentation = app.identity.presentation_for(&paymaster).await?;
     let resp = app
         .http
-        .post(format!("{custodian}/api/escrow/{id}/ruling"))
+        .post(format!("{paymaster}/api/escrow/{id}/ruling"))
         .json(&json!({ "presentation": presentation, "ruling": ruling }))
         .send()
         .await?;
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        app.cases.update(id, "ruled", None, None, Some(&format!("custodian {status}: {body}")))?;
-        anyhow::bail!("custodian {status}: {body}");
+        app.cases.update(id, "ruled", None, None, Some(&format!("paymaster {status}: {body}")))?;
+        anyhow::bail!("paymaster {status}: {body}");
     }
     app.cases.update(id, "delivered", None, None, None)?;
     Ok(())
@@ -608,7 +608,7 @@ async fn api_case(State(app): State<App>, Path(id): Path<String>) -> Response {
     match app.cases.get(&id) {
         Ok(Some(c)) => Json(json!({
             "contract_id": c.contract_id, "state": c.state, "disputed_by": c.disputed_by, "dispute_note": c.dispute_note,
-            "custodian": c.custodian, "parties": c.parties, "ruling": c.ruling,
+            "paymaster": c.paymaster, "parties": c.parties, "ruling": c.ruling,
             "respond_by_block": c.respond_by_block, "response": c.response.as_ref().map(|r| json!({
                 "by": r["by"], "note": r["note"], "at": r["at"],
                 "reveals": r["reveals"].as_array().map(|a| a.iter().map(|x| json!({ "evidence_id": x["evidence_id"], "matched": x["matched"] })).collect::<Vec<_>>()),
@@ -622,7 +622,7 @@ async fn api_case(State(app): State<App>, Path(id): Path<String>) -> Response {
     }
 }
 
-/// Retry delivery of a ruling the custodian did not accept.
+/// Retry delivery of a ruling the paymaster did not accept.
 async fn api_deliver(State(app): State<App>, Path(id): Path<String>) -> Response {
     match deliver(&app, &id).await {
         Ok(()) => Json(json!({ "state": "delivered" })).into_response(),
@@ -713,7 +713,7 @@ pub(crate) mod tests {
         let cfg = Config {
             port: 0, origin: ORIGIN.into(), data_dir: dir.to_string_lossy().into(), broker: "https://idp.test".into(),
             handle: "judge".into(), chain_audience: chain::DEFAULT_REPO.into(), daemon: "http://x".into(),
-            custodians: vec!["https://pay.test".into()], accepted_fallbacks: vec![ISSUER.into()],
+            paymasters: vec!["https://pay.test".into()], accepted_fallbacks: vec![ISSUER.into()],
             price_amount: "5.00".into(), price_currency: "USD".into(), anthropic_api_key: String::new(),
             anthropic_model: "m".into(), dev: true, trust_issuers: vec![(ISSUER.into(), issuer_kp.public_key().to_typed())],
             response_window_blocks: 180,
@@ -731,7 +731,7 @@ pub(crate) mod tests {
     }
 
     pub fn terms() -> Value {
-        json!({ "v": 1, "id": "agr_test", "salt": "s", "price": { "amount": "50.00", "currency": "USD" }, "obligations": [], "fees": { "custodian": "0.50", "adjudicator": "5.00" } })
+        json!({ "v": 1, "id": "agr_test", "salt": "s", "price": { "amount": "50.00", "currency": "USD" }, "obligations": [], "fees": { "paymaster": "0.50", "adjudicator": "5.00" } })
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -741,7 +741,7 @@ pub(crate) mod tests {
         let t = terms();
         let proposal = json!({ "v": 1, "id": "agr_test", "mode": "commitment", "commitment": commitment(&t),
             "parties": { "proposer": "a@x.test", "acceptor": "b@y.test" }, "roles": { "payer": "a@x.test", "payee": "b@y.test" },
-            "adjudicator": "judge@dsp.fyi", "custodian": "https://pay.test", "expires": 0 });
+            "adjudicator": "judge@dsp.fyi", "paymaster": "https://pay.test", "expires": 0 });
         chain.objects.lock().unwrap().insert(("/agreements/agr_test/".into(), "proposal".into()),
             chain::ObjectView { path: "/agreements/agr_test/".into(), id: "proposal".into(), creator: "a@x.test".into(), value: proposal, confirmed: true, block: Some(100) });
         chain.objects.lock().unwrap().insert(("/agreements/agr_test/".into(), "acceptance".into()),
@@ -916,7 +916,7 @@ mod tests_support {
         let t = super::tests::terms();
         let proposal = json!({ "v": 1, "id": "agr_test", "mode": "commitment", "commitment": commitment(&t),
             "parties": { "proposer": "a@x.test", "acceptor": "b@y.test" }, "roles": { "payer": "a@x.test", "payee": "b@y.test" },
-            "adjudicator": "judge@dsp.fyi", "custodian": "https://pay.test", "expires": 0 });
+            "adjudicator": "judge@dsp.fyi", "paymaster": "https://pay.test", "expires": 0 });
         chain.put("/agreements/agr_test/", "proposal", "a@x.test", proposal);
         chain.put("/agreements/agr_test/", "acceptance", "b@y.test", json!({ "v": 1 }));
         let (app, seal) = super::tests::app(&issuer_kp, chain.clone(), ruling).await;

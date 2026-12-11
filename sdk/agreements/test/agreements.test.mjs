@@ -9,7 +9,7 @@ function world(servers) {
   const chain = new MemoryChain();
   const judgeKey = generateSealingKey();
   chain.put("/sys/", "contribution", { recipient: "fund@dsp.fyi", suggested_percentage: 1.0 });
-  chain.put("/providers/custodians/escrow@dsp.fyi/", "listing", { v: 1, identity: "escrow@dsp.fyi", origin: servers.origin, price: { amount: "0.50", currency: "USD" } });
+  chain.put("/providers/paymasters/escrow@dsp.fyi/", "listing", { v: 1, identity: "escrow@dsp.fyi", origin: servers.origin, price: { amount: "0.50", currency: "USD" } });
   chain.put("/providers/adjudicators/judge@dsp.fyi/", "listing", { v: 1, identity: "judge@dsp.fyi", origin: servers.origin, price: { amount: "5.00", currency: "USD" }, sealing_key: judgeKey.publicKey });
   const mk = (email) => {
     const agent = new FakeAgent(email);
@@ -31,7 +31,7 @@ test("propose → accept → fund → deliver → settle", async () => {
     const w = world(servers);
     const p = await w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test" });
     assert.match(p.id, /^agr_/);
-    assert.equal(p.terms.fees.custodian, "0.50");
+    assert.equal(p.terms.fees.paymaster, "0.50");
     assert.equal(p.terms.fees.adjudicator, "5.00");
     assert.equal(p.terms.contribution.percentage, 1);
     assert.equal(totalOf(p.terms), 5000 + 50 + 500 + 50);
@@ -71,7 +71,7 @@ test("propose → accept → fund → deliver → settle", async () => {
     assert.match(a.acceptance.proposal_hash, /^sha256:/);
     assert.equal((await w.bob.sdk.status(p.id)).stage, "binding");
 
-    // Alice (payer) funds → custodian lock.
+    // Alice (payer) funds → paymaster lock.
     const lock = await w.alice.sdk.fund(p.id);
     assert.equal(lock.state, "locked");
     const lockCall = servers.calls.find((c) => c.url === "/api/escrow/lock");
@@ -126,7 +126,7 @@ test("accept refuses a bad commitment, a wrong party, an undersized cap", async 
     // A proposer whose cap is too small is no longer caught at accept: the
     // proposal carries no credential to inspect (browserid-pay-3a8p), so the
     // acceptor cannot pre-flight it. The cap is enforced where the money moves
-    // — the custodian refuses the LOCK — so the worst case is a wasted
+    // — the paymaster refuses the LOCK — so the worst case is a wasted
     // acceptance, never work done for a payer who cannot pay.
     const p2 = await w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test" });
     const acc = await w.bob.sdk.accept(p2.id, p2.terms);

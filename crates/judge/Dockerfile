@@ -19,7 +19,7 @@ RUN cargo chef prepare --recipe-path recipe.json
 # images, so a source change rebuilds only this workspace's crates.
 FROM builder AS build
 COPY --from=planner /build/recipe.json recipe.json
-RUN cargo chef cook --release --locked -p custodian -p judge -p indexer -p relay --recipe-path recipe.json
+RUN cargo chef cook --release --locked -p paymaster -p judge -p indexer -p relay --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 # Only this crate's binary; other workspace members are built on their own.

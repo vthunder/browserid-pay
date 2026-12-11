@@ -4,7 +4,7 @@
 # does not run is a failure, never a pass by absence.
 #
 # Jobs: the Rust workspace tests, the local end-to-end story (demo/
-# run-local.mjs: custodian, judge, indexer, demo-idp and a stub daemon), the
+# run-local.mjs: paymaster, judge, indexer, demo-idp and a stub daemon), the
 # JS SDK tests, the supply-chain audit, and every production image the
 # deploy workflows build, built the same way and started with a throwaway
 # config. Tests run in a network namespace with loopback only
@@ -76,7 +76,7 @@ jobs:
         run: rm .cargo/config.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: build the services
-        run: cargo build --locked -p custodian -p judge -p demo-idp -p indexer
+        run: cargo build --locked -p paymaster -p judge -p demo-idp -p indexer
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -147,11 +147,11 @@ jobs:
       matrix:
         include:
           - app: pay
-            file: crates/custodian/Dockerfile
+            file: crates/paymaster/Dockerfile
             env: "-e PAY_ORIGIN=http://localhost:18080 -e ADMIN_TOKEN=rc -e PAY_SESSION_SECRET=rc -e BROKER=http://127.0.0.1:9 -e DAEMON=http://127.0.0.1:9 -e PAY_INDEX_ORIGIN=http://127.0.0.1:9 -e PAY_JUDGE_ORIGIN=http://127.0.0.1:9"
           - app: judge
             file: crates/judge/Dockerfile
-            env: "-e JUDGE_ORIGIN=http://localhost:18080 -e BROKER=http://127.0.0.1:9 -e SBO_DAEMON=http://127.0.0.1:9 -e JUDGE_CUSTODIANS=http://127.0.0.1:9"
+            env: "-e JUDGE_ORIGIN=http://localhost:18080 -e BROKER=http://127.0.0.1:9 -e SBO_DAEMON=http://127.0.0.1:9 -e JUDGE_PAYMASTERS=http://127.0.0.1:9"
           - app: index
             file: crates/indexer/Dockerfile
             env: "-e INDEX_ORIGIN=http://localhost:18080 -e DAEMON=http://127.0.0.1:9"

@@ -1,5 +1,5 @@
 //! The judge's sealing key: parties seal the private terms to it so the
-//! custodian can hold a copy nobody but the adjudicator can read.
+//! paymaster can hold a copy nobody but the adjudicator can read.
 //!
 //! Scheme **`sealed-mlkem768-v1`** (docs/specs/agreement-v1.md, "Sealed copy";
 //! sealer reference: `sdk/agreements/src/seal.mjs`):

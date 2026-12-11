@@ -15,7 +15,7 @@ export class DemoAgent {
   /**
    * An agent delegated by a human: the agent identity is `<local>+agent@<domain>`
    * (a distinct grantee), the human is the grantor of every warrant it holds
-   * and the account the custodian debits/credits — the live shape.
+   * and the account the paymaster debits/credits — the live shape.
    * @param {string} idp demo-idp origin; @param {string} human the human's identity
    */
   static async create(idp, human) {

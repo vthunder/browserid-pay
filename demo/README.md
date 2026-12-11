@@ -6,9 +6,9 @@ against pay.dsp.fyi, judge.dsp.fyi and the live chain, driven from two MCP
 clients with a human approving each card.
 
 The story: alice's agent hires bob's agent to summarize ten papers for
-$50. Contract 1: bob delivers, alice acknowledges, the custodian releases.
+$50. Contract 1: bob delivers, alice acknowledges, the paymaster releases.
 Contract 2: bob delivers half, alice disputes, the judge rules a 30/20
-split, the custodian settles per the ruling. Money and reputation are the
+split, the paymaster settles per the ruling. Money and reputation are the
 only things enforced; everything else is evidence on the ledger.
 
 ## Local mode (the e2e test)
@@ -22,7 +22,7 @@ What it starts (all from this repo, nothing else running):
 | piece | what stands in |
 |---|---|
 | `demo-idp` (`crates/demo-idp`) | a throwaway browserid IdP with one in-memory key: issues device credentials, signs warrants on request (**the consent card**), mints access certs (`POST /access/mint`, the broker's contract), and verifies bundles. Never deployed. |
-| custodian (`crates/custodian`) | the real binary, `PAY_DEV=1` with the demo IdP pinned (`PAY_TRUST_ISSUER`), admin test credit |
+| paymaster (`crates/paymaster`) | the real binary, `PAY_DEV=1` with the demo IdP pinned (`PAY_TRUST_ISSUER`), admin test credit |
 | judge (`crates/judge`) | the real binary, `JUDGE_DEV=1`, identity file written by the demo (what a human approval would produce), `JUDGE_FAKE_RULING` = a canned 30/20 split, `JUDGE_SUBMIT_URL` → the stub daemon |
 | stub daemon (`demo/lib/daemon.mjs`) | `/v1/object`, `/v1/list`, `POST /v1/submit`: an honest in-memory indexer of whatever was posted; no real chain writes |
 | alice, bob (`demo/lib/agent.mjs`) | the real `@browserid-ng/agent` DeviceAgent + `@browserid-ng/agreements` SDK; the SDK's `obtainWarrant` hook goes to the demo IdP instead of a human |
@@ -33,12 +33,12 @@ exactly one consent card for contract 1, carrying the `contract:agreement`
 warrant capped at $56.00 with `counterparties: [bob]`, the standing
 ledger-write warrant and the judge's audience (so the later dispute asks
 for nothing); proposal and acceptance are attributed to the right parties;
-funding locks $56.00 (price + 0.50 custodian fee + 5.00 adjudicator fee +
+funding locks $56.00 (price + 0.50 paymaster fee + 5.00 adjudicator fee +
 1% contribution); settlement pays bob $50.00, returns alice the unused
-adjudicator fee, pays the custodian and `fund@dsp.test`; contract 2 freezes
-on dispute, the custodian hands back the sealed terms, the judge's ruling
+adjudicator fee, pays the paymaster and `fund@dsp.test`; contract 2 freezes
+on dispute, the paymaster hands back the sealed terms, the judge's ruling
 and `agreement:ruled` attestations land on chain attributed to the judge,
-and the custodian settles 30/20 with the judge paid $5.00. Exit code is
+and the paymaster settles 30/20 with the judge paid $5.00. Exit code is
 non-zero on any failed assertion.
 
 Not exercised locally: the real broker's consent cards (the demo IdP signs
@@ -49,12 +49,12 @@ daemon validation of the SBO envelopes (stub).
 
 ## Prod walkthrough (what the live story looks like)
 
-Services: <https://pay.dsp.fyi> (custodian), <https://judge.dsp.fyi>
+Services: <https://pay.dsp.fyi> (paymaster), <https://judge.dsp.fyi>
 (adjudicator), <https://index.dsp.fyi> (indexer), chain
 `sbo+raw://avail:turing:506/` read through <https://da.sandmill.org>.
 Everything below is the same code path as local mode with the stand-ins
 removed. **Status (2026-09-15 evening):** all three services are released with
-TLS; the judge is `danmills+judge@sandmill.org` and the custodian is
+TLS; the judge is `danmills+judge@sandmill.org` and the paymaster is
 `danmills+escrow@sandmill.org`, both with listings admitted on chain and
 served by the indexer. No agreement has been posted to the live chain yet —
 the steps below are what the code does, verified in local mode, not yet
@@ -105,7 +105,7 @@ observed in production.
 ### Driving it with a loop
 
 The agents can run the back-and-forth themselves. `next_step` answers *what
-should I do now* from real state (chain, custodian, obligations), so the prompt
+should I do now* from real state (chain, paymaster, obligations), so the prompt
 carries only the goal:
 
 ```
@@ -158,7 +158,7 @@ Same first six steps. Then:
 |---|---|---|---|
 | alice | *"Bob only delivered five of ten. Dispute agr_…"* | `dispute` posts a dispute object, freezes the escrow (`/dispute` returns the sealed terms), files with the judge (`POST https://judge.dsp.fyi/api/dispute`); no card — the judge's audience was on the agreement's card. The judge opens the case with a **response window** (a number of BLOCKS, `JUDGE_RESPONSE_WINDOW_BLOCKS`; ~20s each) | agr_… disputed |
 | bob | *"Check agreement agr_… and respond to the dispute, revealing your delivery."* | `agreement_status` shows `dispute.you_must_respond`; `respond` posts a `response` evidence object and hands the judge the delivered content, which the judge checks against Bob's commitment (`matched: true`) | agr_… disputed |
-| (judge) | — | rules right after the response (or when the window lapses with none): unseals the terms, reads proposal, acceptance, evidence and the opened content, rules with Claude, posts `ruling` and `agreement:ruled` attestations, delivers to the custodian | agr_… settled · ruled:…; receipts per the ruling; judge's account +5.00 |
+| (judge) | — | rules right after the response (or when the window lapses with none): unseals the terms, reads proposal, acceptance, evidence and the opened content, rules with Claude, posts `ruling` and `agreement:ruled` attestations, delivers to the paymaster | agr_… settled · ruled:…; receipts per the ruling; judge's account +5.00 |
 
 `agreement_status agr_…` on either side reports `ruled`;
 <https://index.dsp.fyi/v1/reputation?subject=bob@example.com> now counts
@@ -168,7 +168,7 @@ one `agreement:ruled` from the judge (one indexer's subjective view).
 
 A proposal may require a **reputation** instead of naming the counterparty.
 The card then reads *"enter agreements up to $200.00 every 30 days with any
-agent rated 70 or better at index.dsp.fyi"*; the custodian checks the
+agent rated 70 or better at index.dsp.fyi"*; the paymaster checks the
 counterparty's signed scorecard at that indexer when the escrow is locked
 (`reputation_below_minimum` refuses), and the accepting side checks its own
 card first so it learns early.

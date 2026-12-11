@@ -1,6 +1,6 @@
 // Test doubles: a fake agent (ML-DSA keys, self-made "presentations" that
 // carry the identity in a parseable warrant), a fake verifier that reads
-// them back, and in-process custodian + judge HTTP servers.
+// them back, and in-process paymaster + judge HTTP servers.
 import { createServer } from "node:http";
 import { KeyPair } from "@browserid-ng/agent";
 
@@ -57,7 +57,7 @@ export async function fakeVerify(presentation, audience) {
   } catch (e) { return { ok: false, reason: String(e) }; }
 }
 
-/** Minimal custodian + judge in one process; records calls. */
+/** Minimal paymaster + judge in one process; records calls. */
 export async function fakeServers() {
   const view = {};
   const calls = [];
@@ -70,7 +70,7 @@ export async function fakeServers() {
     const json = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
     let m;
     // The acceptor registers which account its earnings belong to; the real
-    // custodian keeps the mapping so it can pay a payee who is offline.
+    // paymaster keeps the mapping so it can pay a payee who is offline.
     if (req.url === "/api/escrow/register") return json(200, { registered: true });
     if (req.url === "/api/escrow/lock") {
       const id = body.proposal.id;
@@ -84,14 +84,14 @@ export async function fakeServers() {
       return json(200, { state: e.state, sealed_terms: e.sealed_terms });
     }
     if ((m = /^\/api\/escrow\/([^/]+)\/adjudicator$/.exec(req.url))) {
-      // The real custodian refuses until both parties have nominated the same
+      // The real paymaster refuses until both parties have nominated the same
       // identity; the stub just accepts, since the agreement rule is tested in
-      // the custodian, not here.
+      // the paymaster, not here.
       return json(200, { escrow: escrows.get(m[1]) ?? null });
     }
     if ((m = /^\/api\/escrow\/([^/]+)$/.exec(req.url))) {
       const e = escrows.get(m[1]);
-      // `view.escrowPatch` lets a test set fields the real custodian computes
+      // `view.escrowPatch` lets a test set fields the real paymaster computes
       // server-side (e.g. when an adjudicator may be replaced).
       return e ? json(200, { ...e, ...(view.escrowPatch || {}) }) : json(404, { error: "unknown_escrow" });
     }

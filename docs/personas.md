@@ -125,7 +125,7 @@ operators.
 
 ## 6. Infrastructure operators
 
-**Who:** whoever runs a custodian or an adjudicator. Today, us
+**Who:** whoever runs a paymaster or an adjudicator. Today, us
 (`pay.dsp.fyi`, `judge.dsp.fyi`), and the provider listing machinery already
 exists for others.
 

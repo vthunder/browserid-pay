@@ -45,7 +45,7 @@ pub fn fmt_minor(minor: i64) -> String {
     format!("{sign}{}.{:02}", m / 100, m % 100)
 }
 
-/// The `pay:<rail>` entry this custodian will honor, with its cap.
+/// The `pay:<rail>` entry this paymaster will honor, with its cap.
 pub struct PayGrant {
     pub scope: String,
     pub rail: String,
@@ -55,7 +55,7 @@ pub struct PayGrant {
 }
 
 /// Pick the entry for `rail`. Fail closed on anything odd: a `pay:` scope
-/// with no cap is a grant this custodian will not honor (an uncapped budget
+/// with no cap is a grant this paymaster will not honor (an uncapped budget
 /// is never what a consent card said), and a malformed window rejects.
 pub fn pay_grant(scopes: &[ScopeEntry], rail: &str) -> Result<PayGrant, PayError> {
     let want = format!("pay:{rail}");
@@ -221,7 +221,7 @@ mod tests {
     }
 
     /// A delegated presentation: `grantor` authorizes `grantee` (an agent) at
-    /// the custodian with the given scope entries.
+    /// the paymaster with the given scope entries.
     fn presentation(issuer_kp: &KeyPair, grantor: &str, grantee: &str, scopes: Vec<ScopeEntry>) -> String {
         presentation_at(issuer_kp, grantor, grantee, scopes, 7)
     }

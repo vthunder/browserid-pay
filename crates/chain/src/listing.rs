@@ -13,7 +13,7 @@ pub fn listing_path(kind: &str, identity: &str) -> String {
     format!("/providers/{kind}/{identity}/")
 }
 
-/// Ensure this identity's listing under `kind` (`custodians` | `adjudicators`)
+/// Ensure this identity's listing under `kind` (`paymasters` | `adjudicators`)
 /// is on chain and equals `want`. No-op until the identity is provisioned.
 pub async fn ensure_listing(
     identity: &Identity,

@@ -40,7 +40,7 @@ pub struct Agreement {
     pub payer: String,
     pub payee: String,
     pub adjudicator: String,
-    pub custodian: String,
+    pub paymaster: String,
     pub mode: String,
     /// The proposal's offer expiry, as a BLOCK HEIGHT.
     pub expires_block: Option<i64>,
@@ -99,7 +99,7 @@ pub fn provider_ref(path: &str, id: &str) -> Option<(String, String)> {
     }
     let rest = path.strip_prefix("/providers/")?.strip_suffix('/')?;
     let (kind, name) = rest.split_once('/')?;
-    if (kind != "custodians" && kind != "adjudicators") || name.is_empty() || name.contains('/') {
+    if (kind != "paymasters" && kind != "adjudicators") || name.is_empty() || name.contains('/') {
         return None;
     }
     Some((kind.to_string(), name.to_string()))
@@ -120,7 +120,7 @@ impl Index {
              CREATE TABLE IF NOT EXISTS agreements (
                id TEXT PRIMARY KEY, state TEXT NOT NULL,
                proposer TEXT NOT NULL, acceptor TEXT NOT NULL, payer TEXT NOT NULL, payee TEXT NOT NULL,
-               adjudicator TEXT NOT NULL, custodian TEXT NOT NULL, mode TEXT NOT NULL, expires_block INTEGER,
+               adjudicator TEXT NOT NULL, paymaster TEXT NOT NULL, mode TEXT NOT NULL, expires_block INTEGER,
                proposal_block INTEGER NOT NULL, acceptance_block INTEGER, lock_block INTEGER, ruling_block INTEGER,
                proposer_grantor TEXT, acceptor_grantor TEXT, ruling TEXT,
                evidence TEXT NOT NULL, refs TEXT NOT NULL
@@ -250,9 +250,9 @@ impl Index {
             tx.execute_batch("DELETE FROM agreements; DELETE FROM attestations; DELETE FROM providers; DELETE FROM refs;")?;
             for a in &derived {
                 tx.execute(
-                    "INSERT INTO agreements(id,state,proposer,acceptor,payer,payee,adjudicator,custodian,mode,expires_block,proposal_block,acceptance_block,lock_block,ruling_block,proposer_grantor,acceptor_grantor,ruling,evidence,refs)
+                    "INSERT INTO agreements(id,state,proposer,acceptor,payer,payee,adjudicator,paymaster,mode,expires_block,proposal_block,acceptance_block,lock_block,ruling_block,proposer_grantor,acceptor_grantor,ruling,evidence,refs)
                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
-                    params![a.id, a.state, a.proposer, a.acceptor, a.payer, a.payee, a.adjudicator, a.custodian, a.mode, a.expires_block,
+                    params![a.id, a.state, a.proposer, a.acceptor, a.payer, a.payee, a.adjudicator, a.paymaster, a.mode, a.expires_block,
                             a.proposal_block as i64, a.acceptance_block.map(|b| b as i64), a.lock_block.map(|b| b as i64), a.ruling_block.map(|b| b as i64),
                             a.proposer_grantor, a.acceptor_grantor, a.ruling.as_ref().map(|r| r.to_string()),
                             serde_json::to_string(&a.evidence)?, serde_json::to_string(&a.references)?],
@@ -321,7 +321,7 @@ impl Index {
         let p = norm(party);
         self.with(|c| {
             let mut st = c.prepare(&format!(
-                "SELECT {AG_COLS} FROM agreements WHERE proposer=?1 OR acceptor=?1 OR payer=?1 OR payee=?1 OR adjudicator=?1 OR custodian=?1 OR proposer_grantor=?1 OR acceptor_grantor=?1 ORDER BY proposal_block DESC"
+                "SELECT {AG_COLS} FROM agreements WHERE proposer=?1 OR acceptor=?1 OR payer=?1 OR payee=?1 OR adjudicator=?1 OR paymaster=?1 OR proposer_grantor=?1 OR acceptor_grantor=?1 ORDER BY proposal_block DESC"
             ))?;
             let v = st.query_map(params![p], ag_row)?.collect::<Result<Vec<_>, _>>()?;
             Ok(v)
@@ -492,7 +492,7 @@ impl Index {
     }
 }
 
-const AG_COLS: &str = "id,state,proposer,acceptor,payer,payee,adjudicator,custodian,mode,expires_block,proposal_block,acceptance_block,lock_block,ruling_block,evidence,refs,proposer_grantor,acceptor_grantor,ruling";
+const AG_COLS: &str = "id,state,proposer,acceptor,payer,payee,adjudicator,paymaster,mode,expires_block,proposal_block,acceptance_block,lock_block,ruling_block,evidence,refs,proposer_grantor,acceptor_grantor,ruling";
 
 fn ag_row(r: &rusqlite::Row) -> rusqlite::Result<Agreement> {
     Ok(Agreement {
@@ -503,7 +503,7 @@ fn ag_row(r: &rusqlite::Row) -> rusqlite::Result<Agreement> {
         payer: r.get(4)?,
         payee: r.get(5)?,
         adjudicator: r.get(6)?,
-        custodian: r.get(7)?,
+        paymaster: r.get(7)?,
         mode: r.get(8)?,
         expires_block: r.get(9)?,
         proposal_block: r.get::<_, i64>(10)? as u64,
@@ -715,8 +715,8 @@ pub fn derive_agreements(agreements: &[Obj], attestations: &[Obj], head: u64) ->
         // reputation then aggregates per identity rather than per human, which
         // is a weaker grouping, not a wrong one. Tracked as a follow-up.
         let grantor_of = |o: Option<&Obj>| o.and_then(|o| o.json().get("bundle").and_then(|b| b.as_str()).and_then(grantor_of_bundle));
-        // Preferred source: the custodian's LOCK object, which names the
-        // controlling account behind each party. The custodian verified both,
+        // Preferred source: the paymaster's LOCK object, which names the
+        // controlling account behind each party. The paymaster verified both,
         // so this is attested rather than self-declared. Older agreements
         // instead carried a presentation inside the proposal/acceptance; those
         // are still read, so history keeps working.
@@ -740,7 +740,7 @@ pub fn derive_agreements(agreements: &[Obj], attestations: &[Obj], head: u64) ->
             payer: s(&["roles", "payer"]),
             payee: s(&["roles", "payee"]),
             adjudicator: s(&["adjudicator"]),
-            custodian: p.get("custodian").and_then(|c| c.as_str()).unwrap_or("").to_string(),
+            paymaster: p.get("paymaster").and_then(|c| c.as_str()).unwrap_or("").to_string(),
             mode: p.get("mode").and_then(|m| m.as_str()).unwrap_or("commitment").to_string(),
             expires_block,
             proposal_block: proposal.block,
@@ -943,7 +943,7 @@ mod tests {
             "v": 1, "id": id, "mode": "commitment", "commitment": "sha256:00",
             "parties": { "proposer": "alice@X.test", "acceptor": "bob@y.test" },
             "roles": { "payer": "alice@x.test", "payee": "bob@y.test" },
-            "adjudicator": "judge@dsp.fyi", "custodian": "https://pay.dsp.fyi", "expires": 4_000_000_000i64 }))
+            "adjudicator": "judge@dsp.fyi", "paymaster": "https://pay.dsp.fyi", "expires": 4_000_000_000i64 }))
     }
     fn acceptance(id: &str, block: u64, hash: &str) -> Obj {
         obj(&format!("/agreements/{id}/"), "acceptance", block, json!({ "v": 1, "id": id, "proposal_hash": format!("sha256:{hash}") }))
@@ -980,7 +980,7 @@ mod tests {
         assert_eq!(a.state, "ruled");
         assert_eq!(a.references.len(), 5);
         assert_eq!(a.proposer, "alice@x.test", "domain part lowercased");
-        // settled via the custodian's attestation
+        // settled via the paymaster's attestation
         let att = obj("/u/escrow@dsp.fyi/attestations/alice@x.test/", "agreement:settled", 16, json!({ "subject": "alice@x.test", "type": "agreement:settled", "value": { "contract": "agr_1" }, "issued_at": 1 }));
         assert_eq!(derive_agreements(&[p.clone(), acc, lock], &[att], HEAD)[0].state, "settled");
         // expired offer
@@ -1013,7 +1013,7 @@ mod tests {
         assert_eq!(ix.attestations_by_subject("alice", None).unwrap().len(), 0, "no name resolution");
         assert_eq!(ix.providers("adjudicators").unwrap()[0]["name"], "judge@dsp.fyi");
         assert_eq!(ix.providers("adjudicators").unwrap().len(), 1, "the flat-layout object is not a listing");
-        assert!(ix.providers("custodians").unwrap().is_empty());
+        assert!(ix.providers("paymasters").unwrap().is_empty());
         assert_eq!(ix.meta("contribution").unwrap().unwrap()["value"]["recipient"], "fund@dsp.fyi");
         let rep = ix.counts("alice@x.test").unwrap();
         assert_eq!(rep["attestations"]["agreement:completed"]["distinct_issuers"], 1);

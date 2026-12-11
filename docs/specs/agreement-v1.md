@@ -23,7 +23,7 @@ below. `<id>` is `agr_` + 16 base64url chars chosen by the proposer.
   "obligations": [ { "by": "a@x", "what": "hand over the ten papers", "deadline_block": 3891000, "kind": "input" },
                    { "by": "b@y", "what": "deliver the summaries", "deadline_block": 3921000, "kind": "deliverable", "depends_on": 0 } ],
   "price": { "amount": "50.00", "currency": "USD" },
-  "fees": { "custodian": "0.50", "adjudicator": "5.00" },
+  "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
   "evidence": "what counts as delivered, in words",
   "contribution": { "recipient": "fund@dsp.fyi", "percentage": 1.0 } }
 ```
@@ -36,7 +36,7 @@ HKDF-SHA256(ikm = shared, salt = kct‖rpk, info = `"agreement.v1 seal"`, 32
 bytes); `ct` = ChaCha20-Poly1305(key, nonce = 12 zero bytes, aad = kct,
 plaintext = the canonical terms) ‖ 16-byte tag; `sealed` = base64url(kct ‖
 ct). Single-use key ⇒ fixed nonce is safe;
-anonymous sender. Carried off-chain to the custodian at lock time and to
+anonymous sender. Carried off-chain to the paymaster at lock time and to
 the adjudicator on dispute. Reference: `sdk/agreements/src/seal.mjs` (seal) and `crates/judge/src/seal.rs`
 (unseal). The judge's listing also carries `sealing_scheme: "sealed-mlkem768-v1"`;
 the listing lives at `/providers/adjudicators/<identity>/` with ID `listing`
@@ -49,7 +49,7 @@ reference (`sbo+raw://avail:turing:530/`), so on-chain writes use a
 ledger-write warrant at that audience (scopes `action:post`,
 `path:/agreements/**`, `path:/<me>/**`); the `contract:agreement` warrant at
 the contract audience is what the proposal/acceptance `bundle` fields carry
-and is verified by the counterparty and the custodian, never by the chain.
+and is verified by the counterparty and the paymaster, never by the chain.
 
 ## Proposal — `Path: /agreements/<id>/`, `ID: proposal`, `Content-Schema: agreement.proposal.v1` (by the proposer)
 
@@ -60,7 +60,7 @@ and is verified by the counterparty and the custodian, never by the chain.
   "parties": { "proposer": "a@x", "acceptor": "b@y" },
   "roles":   { "payer": "a@x", "payee": "b@y" },
   "adjudicator": "judge@dsp.fyi",
-  "custodian": "https://pay.dsp.fyi",
+  "paymaster": "https://pay.dsp.fyi",
   "contribution": { "recipient": "fund@dsp.fyi", "percentage": 1.0 },   // clear field (chain may enforce a minimum)
   "expires_block": 3891000,              // offer expiry, a BLOCK HEIGHT
   "bundle": "<proposer's presentation for the contract audience>" }
@@ -76,12 +76,12 @@ and is verified by the counterparty and the custodian, never by the chain.
 A contract exists iff `proposal` precedes `acceptance` in chain order and
 `proposal_hash` matches. Binding at acceptance; active at lock.
 
-## Lock — `ID: lock`, `Content-Schema: agreement.lock.v1` (by the custodian named in the proposal)
+## Lock — `ID: lock`, `Content-Schema: agreement.lock.v1` (by the paymaster named in the proposal)
 
 ```json
 { "v": 1, "id": "agr_…", "locked_at": 1760000000 }
 ```
-No amount. The custodian holds price + fees + contribution against the
+No amount. The paymaster holds price + fees + contribution against the
 payer's account and keeps the sealed terms.
 
 ## Evidence — `Path: /agreements/<id>/evidence/`, `ID: <random>` (by either party)
@@ -161,25 +161,25 @@ when the received content hashes to the commitment, `ok: false` with
   "fee": "escrow",                                  // who bears the adjudicator fee: "escrow" (default, from the escrowed fee, which the payer funded) | "payer" (same as "escrow") | "payee" (taken from the payee's share, refunded to the payer)
   "reasoning": "… (unverified prose)" }
 ```
-The custodian honors one ruling per contract, only from the named
+The paymaster honors one ruling per contract, only from the named
 adjudicator, delivered to it by that adjudicator's own presentation
-(audience = the custodian). A ruling is issued only after the dispute
+(audience = the paymaster). A ruling is issued only after the dispute
 response phase (above): on the counterparty's response, or when the
 window lapses.
 
-## Custodian escrow API
+## Paymaster escrow API
 
 | route | who | body |
 |---|---|---|
 | `POST /api/escrow/lock` | payer's agent | `{ presentation (contract audience), acceptance_bundle (the payee's presentation for the contract: the acceptance's `bundle`, or the proposal's when the proposer is the payee), proposal: <proposal payload>, price, fees, contribution, sealed_terms }` → `{ lock }` — money fields are decimal strings or `{ amount, currency }` (the terms' shape) |
 | `POST /api/escrow/<id>/acknowledge` | payer's agent | `{ presentation (contract audience) }` → releases to payee, pays fees + contribution, returns adjudicator fee |
 | `POST /api/escrow/<id>/dispute` | either party's agent | `{ presentation (contract audience) }` → freezes; returns `{ sealed_terms }` for the adjudicator |
-| `POST /api/escrow/<id>/ruling` | the adjudicator | `{ presentation (custodian audience, identity = named adjudicator), ruling }` → settles per ruling |
+| `POST /api/escrow/<id>/ruling` | the adjudicator | `{ presentation (paymaster audience, identity = named adjudicator), ruling }` → settles per ruling |
 | `GET /api/escrow/<id>` | any party | state: `binding` / `locked` / `released` / `disputed` / `ruled` |
 
 **Parties are acting identities; accounts are their grantors.** Every
 identity in `parties`/`roles`/`adjudicator` is the agent that presents —
-the warrant grantee — and the custodian matches it against the caller's
+the warrant grantee — and the paymaster matches it against the caller's
 grantee. Money never touches an agent: the payer's grantor (from the lock
 presentation) is debited and refunded, the payee's grantor (from
 `acceptance_bundle`) is credited, and the escrow view exposes both as
@@ -188,7 +188,7 @@ presentation) is debited and refunded, the payee's grantor (from
 The `contract:agreement` scope's `cap` bounds `price + fees + contribution`;
 `counterparties` (if present) must cover the other party; `max_duration`
 (if present) must cover the latest obligation deadline, which the SDK sends to
-the custodian at lock as `latest_deadline_block` alongside the height the lock
+the paymaster at lock as `latest_deadline_block` alongside the height the lock
 landed at. Those two also size the abandonment backstop. That deadline is a
 BLOCK HEIGHT and the warrant expiry is wall-clock, so the conversion is
 **pessimistic**: estimate at ~20s a block and add margin. Blocks can only run
@@ -199,14 +199,14 @@ before the deadline it was meant to cover.
 ## Attestations (Attestation spec layout)
 
 After settlement each party MAY post `/u/<issuer>/attestations/<subject>/agreement:completed`
-(value `{ "contract": "agr_…" }`) and the custodian posts
+(value `{ "contract": "agr_…" }`) and the paymaster posts
 `agreement:settled`; on a ruling the adjudicator posts `agreement:ruled` on
-both parties and the custodian `agreement:disputed`.
+both parties and the paymaster `agreement:disputed`.
 
 Reputation-bearing fields (2026-09-16, `docs/plans/2026-09-16-reputation-design-draft.md`;
 all additive, never the amount):
 
-- custodian `agreement:settled` / `agreement:disputed` value:
+- paymaster `agreement:settled` / `agreement:disputed` value:
   `{ "contract", "outcome", "role": "payer"|"payee", "value_band": "lt10"|"10-100"|"100-1k"|"1k-10k"|"gte10k", "currency" }`.
 - adjudicator `agreement:ruled` value: `{ "contract", "outcome", "role",
   "share": "<0..1, 4 decimals>" (this subject's share of the price),
@@ -223,7 +223,7 @@ Scores are never on chain: an indexer computes a scorecard from these
 
 ## Providers (discovery)
 
-`Path: /providers/custodians/<identity>/` and `/providers/adjudicators/<identity>/`,
+`Path: /providers/paymasters/<identity>/` and `/providers/adjudicators/<identity>/`,
 `ID: listing`, `Content-Schema: provider.v1`, posted by `<identity>` (its
 attributed email — the root policy grants `post` on
 `/providers/<kind>/$user/**`; the identity is a path segment because grant

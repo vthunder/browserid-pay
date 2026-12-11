@@ -1,4 +1,4 @@
-//! Bundle verification: the custodian is a relying party for its own origin.
+//! Bundle verification: the paymaster is a relying party for its own origin.
 //!
 //! Production verifies the conformant way (DNSSEC-resolved issuer keys,
 //! fail-closed status checks). Dev mode pins issuer keys and skips status —
@@ -16,7 +16,7 @@ pub struct Verify {
     cfg: Config,
 }
 
-/// What a verified payment presentation tells the custodian.
+/// What a verified payment presentation tells the paymaster.
 pub struct Verified {
     pub identity: VerifiedIdentity,
     /// The warrant's scope entries, parameters included.
@@ -30,7 +30,7 @@ impl Verify {
         Self::for_audience(cfg, &cfg.origin)
     }
 
-    /// A verifier for one audience (the custodian's origin, or a contract).
+    /// A verifier for one audience (the paymaster's origin, or a contract).
     pub fn for_audience(cfg: &Config, audience: &str) -> Result<Self> {
         let mut v = Verifier::new(audience.to_string());
         for d in &cfg.accepted_fallbacks {

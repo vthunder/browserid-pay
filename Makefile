@@ -2,10 +2,10 @@
 #
 #   make build / test        cargo, always through `ssh localtest` (Gatekeeper
 #                            stalls test binaries launched from a normal shell)
-#   make release-pay         release HEAD's custodian image to dokku by image
+#   make release-pay         release HEAD's paymaster image to dokku by image
 #                            (CI builds it; this is the manual release until the
 #                            browserid-pay-ci deploy key is authorized on the host)
-#   make dev-pay             run the custodian locally in dev mode on :3300
+#   make dev-pay             run the paymaster locally in dev mode on :3300
 #   make release-check       the local equivalent of the release-candidate CI
 #                            workflow, on the committed HEAD (scripts/release-check.sh)
 
@@ -27,21 +27,21 @@ watch:
 	gh run watch -R vthunder/browserid-pay --exit-status $$(gh run list -R vthunder/browserid-pay -L1 --json databaseId -q '.[0].databaseId')
 
 release-pay:
-	-$(SSH) $(HOST) git:from-image pay $(REG)/custodian:$(SHA)
+	-$(SSH) $(HOST) git:from-image pay $(REG)/paymaster:$(SHA)
 
 release-index:
 	-$(SSH) $(HOST) git:from-image index $(REG)/indexer:$(SHA)
 
-# Local end-to-end demo / test (demo/README.md): builds the custodian, judge
+# Local end-to-end demo / test (demo/README.md): builds the paymaster, judge
 # and demo-idp, then runs two contracts (settle; dispute + ruling) against
 # them with a stub daemon. Exits non-zero on any failed assertion.
 demo-local:
-	$(LT) cargo build -p custodian -p judge -p demo-idp -p indexer 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -E "^error" -A5; test $${PIPESTATUS[0]} -eq 0'
+	$(LT) cargo build -p paymaster -p judge -p demo-idp -p indexer 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -E "^error" -A5; test $${PIPESTATUS[0]} -eq 0'
 	$(LT) cd demo && (test -d node_modules || npm install --silent) && node run-local.mjs'
 
 dev-pay:
-	PAY_DEV=1 PAY_PORT=3300 ADMIN_TOKEN=dev DATABASE_PATH=/tmp/custodian-dev.db \
-	  $(LT) cargo run -p custodian'
+	PAY_DEV=1 PAY_PORT=3300 ADMIN_TOKEN=dev DATABASE_PATH=/tmp/paymaster-dev.db \
+	  $(LT) cargo run -p paymaster'
 
 # Through ssh localtest (Gatekeeper), from this checkout wherever it is.
 release-check:

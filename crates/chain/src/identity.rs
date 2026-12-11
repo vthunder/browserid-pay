@@ -156,7 +156,7 @@ impl Identity {
         Ok(())
     }
 
-    /// A presentation for `audience` (a custodian origin), for delivering a ruling.
+    /// A presentation for `audience` (a paymaster origin), for delivering a ruling.
     pub async fn presentation_for(&self, audience: &str) -> Result<String> {
         let mut g = self.agent.lock().await;
         let agent = g.as_mut().context("identity not provisioned")?;

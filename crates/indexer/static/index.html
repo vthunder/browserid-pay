@@ -16,10 +16,10 @@
   <h1>index.dsp.fyi</h1>
   <p class="mute">A reverse index over the browserid-pay database <code>{{REPO}}</code>, read from <code>{{DAEMON}}</code>. An acceleration, never an authority: every answer carries the object references, so re-fetch them from the daemon and verify yourself.</p>
   <div class="card"><table>
-    <tr><td><code>GET /v1/agreements?party=&lt;identity&gt;</code></td><td>agreements where the identity is proposer, acceptor, payer, payee, adjudicator or custodian; state derived from chain order</td></tr>
+    <tr><td><code>GET /v1/agreements?party=&lt;identity&gt;</code></td><td>agreements where the identity is proposer, acceptor, payer, payee, adjudicator or paymaster; state derived from chain order</td></tr>
     <tr><td><code>GET /v1/agreements/&lt;id&gt;</code></td><td>one agreement</td></tr>
     <tr><td><code>GET /v1/attestations?subject=&lt;identity&gt;[&amp;type=…]</code></td><td>attestations about a subject (issuer-namespace storage, reversed here)</td></tr>
-    <tr><td><code>GET /v1/providers/custodians</code> · <code>/adjudicators</code></td><td>provider listings (discovery)</td></tr>
+    <tr><td><code>GET /v1/providers/paymasters</code> · <code>/adjudicators</code></td><td>provider listings (discovery)</td></tr>
     <tr><td><code>GET /v1/contribution</code></td><td>the chain's suggested ecosystem contribution</td></tr>
     <tr><td><code>GET /v1/reputation?subject=&lt;identity&gt;</code></td><td>non-normative: this indexer's subjective counts</td></tr>
   </table></div>

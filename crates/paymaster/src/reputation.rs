@@ -1,7 +1,7 @@
 //! Reputation-gated grants (reputation draft, "Plugging it back in").
 //!
 //! A `contract:agreement` entry may carry `min_reputation { indexer, score }`.
-//! The custodian is the audience, so it enforces it at lock: fetch the
+//! The paymaster is the audience, so it enforces it at lock: fetch the
 //! counterparty's signed scorecard from the indexer the GRANTOR named, verify
 //! the card's signature against that indexer's published key, and refuse
 //! below the threshold. The card seen is stored with the escrow so the

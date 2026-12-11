@@ -1,11 +1,11 @@
 # browserid-pay
 
-Agent payments on browserid-ng: a stateful **custodian** holds the human's
+Agent payments on browserid-ng: a stateful **paymaster** holds the human's
 funds, enforces per-warrant spend caps, and settles onward (x402 first).
 The agent never holds funds; the payee never learns about browserid.
 
 Design:
-- [Payments](docs/plans/2026-09-11-agent-payments-design-draft.md) — custodian-enforced budgets over x402
+- [Payments](docs/plans/2026-09-11-agent-payments-design-draft.md) — paymaster-enforced budgets over x402
 - [Agreements](docs/plans/2026-09-15-agreements-design-draft.md) — contracts, escrow, adjudication
 
 The [browserid principles](https://github.com/vthunder/browserid-ng/blob/main/docs/principles.md) apply here unchanged.
@@ -16,7 +16,7 @@ Depends on [browserid-ng](https://github.com/vthunder/browserid-ng).
 
 | crate / dir | what |
 |---|---|
-| `crates/custodian` | the custodian service (pay.dsp.fyi): accounts, bundle verification, per-warrant caps, ledger UI |
+| `crates/paymaster` | the paymaster service (pay.dsp.fyi): accounts, bundle verification, per-warrant caps, ledger UI |
 | `crates/genesis` | genesis / regenesis tooling for the browserid-pay SBO database |
 | `deploy/` | runbooks (GENESIS.md) |
 | `docs/plans/` | design drafts |
@@ -25,11 +25,11 @@ Build and test always through `ssh localtest` (see `Makefile`); the browserid-ng
 crates come from the sibling checkout during development (`.cargo/config.toml`
 patch) and from the pinned git source in Docker/CI.
 
-## Custodian API (v1)
+## Paymaster API (v1)
 
-The custodian is a relying party for its own origin. Every payment is a
+The paymaster is a relying party for its own origin. Every payment is a
 warrant presentation (`access_cert~assertion~warrant~config_cert`) whose
-audience is the custodian and whose warrant carries a `pay:<rail>` scope
+audience is the paymaster and whose warrant carries a `pay:<rail>` scope
 entry with a `cap` parameter — the budget the human signed.
 
 | route | who | what |
@@ -58,9 +58,9 @@ funding; off removes the button and `POST /api/deposit`),
 `PAY_TRUST_ISSUER=domain=base64key[,…]` (pinned issuers, no status checks),
 `PAY_SUBMIT_URL` (stub daemon), `PAY_PROVISION=1` (provision even in dev).
 
-The custodian has its own chain identity, provisioned once like the judge
+The paymaster has its own chain identity, provisioned once like the judge
 (`GET /api/setup` shows the approval link on first boot). It posts its
-listing at `/providers/custodians/<identity>/listing`, an escrow `lock`
+listing at `/providers/paymasters/<identity>/listing`, an escrow `lock`
 object per funded agreement, and `agreement:settled` / `agreement:disputed`
 attestations on both parties at settlement — all through the daemon
 (`crates/chain`).
@@ -77,7 +77,7 @@ indexer** instead of (or as well as) a counterparty:
 ```
 
 Card: *enter agreements up to $200.00 every 30 days with any agent rated 70
-or better at index.dsp.fyi*. The custodian enforces it at lock — it fetches
+or better at index.dsp.fyi*. The paymaster enforces it at lock — it fetches
 the counterparty's signed scorecard from the indexer the grantor named,
 verifies the signature against that indexer's published key, refuses with
 `reputation_below_minimum` (403) below the threshold or

@@ -4,10 +4,10 @@ export interface Terms {
   title?: string; description?: string;
   obligations: { by: string; what: string; deadline?: number }[];
   price: { amount: string; currency: string };
-  fees?: { custodian?: string; adjudicator?: string };
+  fees?: { paymaster?: string; adjudicator?: string };
   evidence?: string;
 }
-export interface FullTerms extends Terms { v: 1; id: string; salt: string; fees: { custodian: string; adjudicator: string }; contribution: { recipient: string | null; percentage: number } }
+export interface FullTerms extends Terms { v: 1; id: string; salt: string; fees: { paymaster: string; adjudicator: string }; contribution: { recipient: string | null; percentage: number } }
 
 export interface Chain {
   get(path: string, id: string): Promise<{ path: string; id: string; payload: any; author: string | null; block: number | null } | null>;
@@ -22,7 +22,7 @@ export interface AgreementsOptions {
   obtainWarrant?: (audience: string, scopes: ScopeEntry[]) => Promise<void>;
   onApproveUrl?: (url: string) => void;
   broker?: string;
-  custodian?: { origin: string; price?: { amount: string; currency: string } };
+  paymaster?: { origin: string; price?: { amount: string; currency: string } };
   adjudicator?: { identity: string; origin?: string; sealing_key?: string; price?: { amount: string; currency: string } };
   contribution?: { recipient: string; percentage: number };
   http?: typeof fetch;
@@ -33,8 +33,8 @@ export class AgreementError extends Error { code: string }
 export class Agreements {
   constructor(o: AgreementsOptions);
   readonly email: string;
-  discover(): Promise<{ custodians: any[]; adjudicators: any[]; contribution: { recipient: string; percentage: number } | null }>;
-  propose(terms: Terms, o: { acceptor: string; payer?: string; adjudicator?: any; custodian?: any; contribution?: any; expires?: number; mode?: "commitment" | "public" }): Promise<{ id: string; terms: FullTerms; salt: string; commitment: string; proposal: any; sealed_terms: string | null; submission: string }>;
+  discover(): Promise<{ paymasters: any[]; adjudicators: any[]; contribution: { recipient: string; percentage: number } | null }>;
+  propose(terms: Terms, o: { acceptor: string; payer?: string; adjudicator?: any; paymaster?: any; contribution?: any; expires?: number; mode?: "commitment" | "public" }): Promise<{ id: string; terms: FullTerms; salt: string; commitment: string; proposal: any; sealed_terms: string | null; submission: string }>;
   accept(id: string, terms?: FullTerms): Promise<{ id: string; acceptance: any; submission: string }>;
   fund(id: string): Promise<any>;
   deliver(id: string, o?: { content?: any; commitment?: string; note?: string; public?: boolean }): Promise<any>;

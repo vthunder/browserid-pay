@@ -1,6 +1,6 @@
 [package]
-name = "custodian"
-description = "browserid-pay custodian: holds the human's funds, enforces per-warrant spend caps, settles onward"
+name = "paymaster"
+description = "browserid-pay paymaster: holds the human's funds, enforces per-warrant spend caps, settles onward"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

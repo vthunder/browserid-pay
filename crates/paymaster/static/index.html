@@ -228,7 +228,7 @@
   </div>
 
   <div id="signedout" class="signin" hidden>
-    <p>A custodian for agent spending. Your agents pay and enter agreements from this
+    <p>A paymaster for agent spending. Your agents pay and enter agreements from this
       account, within the budgets you signed. Balances are test credit for now.</p>
     <p id="state" class="dim" style="font-size:12.5px"></p>
     <button id="login">Sign in</button>
@@ -335,7 +335,7 @@ function ledgerWords(row, a) {
       return isFee ? 'Adjudicator fee returned' : `Refunded — ruled ${esc(how)}, payer share`;
     }
     case 'adjudicator_fee': return 'Adjudicator fee';
-    case 'custodian_fee': return 'Custodian fee';
+    case 'paymaster_fee': return 'Paymaster fee';
     case 'contribution': return 'Ecosystem contribution';
     default: return esc(row.kind);
   }
@@ -457,7 +457,7 @@ function agentsFootHtml() {
 function moneyRows(a) {
   const m = a.money || {};
   const adjFee = n(a.fees && a.fees.adjudicator);
-  const custFee = n(a.fees && a.fees.custodian);
+  const custFee = n(a.fees && a.fees.paymaster);
   const adjReturned = a.state === 'settled' && n(m.fees_paid) + 0.005 < custFee + adjFee ? adjFee : 0;
   const refundNet = Math.max(0, n(m.refunded_to_payer) - adjReturned);
   const payee = nick(a.role === 'payee' ? a.my_agent : a.their_agent);
@@ -468,7 +468,7 @@ function moneyRows(a) {
     if (refundNet > 0) rows.push({ lab: `refunded to ${payer}`, v: '+' + refundNet.toFixed(2), cls: 'pos' });
     if (adjReturned > 0) rows.push({ lab: 'adjudicator fee returned', v: '+' + adjReturned.toFixed(2), cls: 'pos' });
     else if (adjFee > 0) rows.push({ lab: 'adjudicator fee', v: adjFee.toFixed(2), cls: '' });
-    rows.push({ lab: 'custodian fee', v: custFee.toFixed(2), cls: '' });
+    rows.push({ lab: 'paymaster fee', v: custFee.toFixed(2), cls: '' });
     rows.push({ lab: 'contribution', v: plain(m.contribution_paid), cls: '' });
   }
   return { rows, payee, payer, adjReturned, refundNet, adjFee, custFee };
@@ -681,7 +681,7 @@ function timelinePanel(a) {
       <div style="margin-top:10px">
         <div class="barhead">Where the ${esc(money(a.money && a.money.locked))} went</div>
         <div class="flow">${flowBar(a)}</div>
-        <div class="barnote">${m.adjReturned ? esc(plain(m.adjReturned)) + ' unused adjudicator fee returned · ' : ''}${esc(m.custFee.toFixed(2))} custodian fee · ${esc(plain(a.contribution && a.contribution.amount))} contribution${a.contribution && a.contribution.recipient ? ' to ' + esc(a.contribution.recipient) : ''}</div>
+        <div class="barnote">${m.adjReturned ? esc(plain(m.adjReturned)) + ' unused adjudicator fee returned · ' : ''}${esc(m.custFee.toFixed(2))} paymaster fee · ${esc(plain(a.contribution && a.contribution.amount))} contribution${a.contribution && a.contribution.recipient ? ' to ' + esc(a.contribution.recipient) : ''}</div>
       </div>
       ${ruled ? `<div class="ruling">
         <div class="rh"><span>Ruling — ${esc(ruled.outcome)}</span>
@@ -751,7 +751,7 @@ function fundPanel() {
   const sources = (me.funding && me.funding.sources) || [];
   // `available` is what this source can still add right now (the ceiling less
   // the balance). Absent → say nothing rather than "$0.00"; zero → say why,
-  // and turn the controls off instead of letting the custodian refuse.
+  // and turn the controls off instead of letting the paymaster refuse.
   const depositable = sources.filter(x => x.mode === 'deposit');
   const headroom = depositable.reduce((m, x) => Math.max(m, x.available == null ? Infinity : n(x.available)), 0);
   const atCeiling = depositable.length > 0 && headroom === 0;
@@ -785,7 +785,7 @@ async function addFunds() {
   try {
     const r = await fetch('/api/deposit', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ amount: fundState.amount }) });
     j = await r.json().catch(() => ({})); ok = r.ok;
-  } catch { j = { detail: 'the custodian did not answer' }; }
+  } catch { j = { detail: 'the paymaster did not answer' }; }
   fundState.busy = false;
   if (ok) { fundState.ok = `Added ${money(fundState.amount)}. Balance ${money(j.balance)}.`; await refresh(); }
   else fundState.err = j.detail || j.error || 'could not add funds';

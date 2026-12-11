@@ -4,7 +4,7 @@ import { totalOf, contributionOf, normalizeContribution } from "../src/agreement
 
 const terms = (contribution) => ({
   price: { amount: "100.00", currency: "USD" },
-  fees: { custodian: "1.00", adjudicator: "2.00" },
+  fees: { paymaster: "1.00", adjudicator: "2.00" },
   contribution,
 });
 

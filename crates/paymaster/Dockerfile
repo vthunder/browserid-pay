@@ -19,17 +19,17 @@ RUN cargo chef prepare --recipe-path recipe.json
 # images, so a source change rebuilds only this workspace's crates.
 FROM builder AS build
 COPY --from=planner /build/recipe.json recipe.json
-RUN cargo chef cook --release --locked -p custodian -p judge -p indexer -p relay --recipe-path recipe.json
+RUN cargo chef cook --release --locked -p paymaster -p judge -p indexer -p relay --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 # Only this crate's binary; other workspace members are built on their own.
-RUN cargo build --release --locked -p custodian
+RUN cargo build --release --locked -p paymaster
 
 FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY --from=build /build/target/release/custodian /app/custodian
+COPY --from=build /build/target/release/paymaster /app/paymaster
 RUN mkdir -p /data
-ENV PAY_PORT=5000 DATABASE_PATH=/data/custodian.db PAY_DATA_DIR=/data
+ENV PAY_PORT=5000 DATABASE_PATH=/data/paymaster.db PAY_DATA_DIR=/data
 EXPOSE 5000
-CMD ["/app/custodian"]
+CMD ["/app/paymaster"]

@@ -1,4 +1,4 @@
-# Build the custodian image in CI and release it to dokku by image
+# Build the paymaster image in CI and release it to dokku by image
 # (git:from-image) — the host never compiles. Same pattern as browserid-ng.
 #
 # One-time setup on the hobby host (declared in sandmill-infra apps/hobby/pay.conf
@@ -23,7 +23,7 @@ permissions:
   packages: write
 
 env:
-  IMAGE: ghcr.io/vthunder/browserid-pay/custodian
+  IMAGE: ghcr.io/vthunder/browserid-pay/paymaster
 
 jobs:
   build-and-deploy:
@@ -41,7 +41,7 @@ jobs:
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
-          file: crates/custodian/Dockerfile
+          file: crates/paymaster/Dockerfile
           platforms: linux/amd64
           push: true
           tags: |

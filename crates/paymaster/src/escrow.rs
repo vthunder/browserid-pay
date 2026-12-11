@@ -2,7 +2,7 @@
 //! `docs/specs/agreement-v1.md`). The payer's agent locks price + fees +
 //! contribution against a contract; release happens on the payer's
 //! acknowledgement, on the named adjudicator's ruling, or (later) on a
-//! deadline. The custodian never parses the private terms; it holds the
+//! deadline. The paymaster never parses the private terms; it holds the
 //! sealed copy for the adjudicator.
 
 use crate::db::{self, Db, Receipt, WarrantRow};
@@ -25,7 +25,7 @@ fn err(error: &'static str, d: impl Into<String>) -> EscrowError {
 }
 
 /// Where lock objects and attestations go: the chain writer signing as the
-/// custodian's identity (`crate::publish::ChainPublisher`); `Log` for
+/// paymaster's identity (`crate::publish::ChainPublisher`); `Log` for
 /// dev/tests. Publication is best-effort and never fails the money move.
 #[async_trait::async_trait]
 pub trait Publisher: Send + Sync {
@@ -33,7 +33,7 @@ pub trait Publisher: Send + Sync {
     /// `price_minor`/`currency` feed the attestation's value band (never the
     /// amount); `parties` = (payer, payee), the acting identities.
     async fn settled(&self, contract_id: &str, parties: (&str, &str), outcome: &str, price_minor: i64, currency: &str);
-    /// The custodian's own record that it accepted a replacement adjudicator.
+    /// The paymaster's own record that it accepted a replacement adjudicator.
     /// The parties' nominations are already on chain; this says the swap was
     /// honoured, so a ruling by someone the proposal never named is explicable
     /// from the ledger alone.
@@ -65,12 +65,12 @@ pub struct Escrow {
     /// Whose money: the grantor behind each party's contract warrant.
     pub payer_account: String,
     pub payee_account: String,
-    /// The reputation cards the custodian saw at lock (when a grant required
+    /// The reputation cards the paymaster saw at lock (when a grant required
     /// one), as JSON: `{ "payee": card, "payer": card }`.
     pub reputation_seen: Option<String>,
     pub adjudicator: String,
     pub price_minor: i64,
-    pub custodian_fee_minor: i64,
+    pub paymaster_fee_minor: i64,
     pub adjudicator_fee_minor: i64,
     pub contribution_minor: i64,
     pub contribution_recipient: Option<String>,
@@ -102,7 +102,7 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
            payee TEXT NOT NULL,
            adjudicator TEXT NOT NULL,
            price_minor INTEGER NOT NULL,
-           custodian_fee_minor INTEGER NOT NULL,
+           paymaster_fee_minor INTEGER NOT NULL,
            adjudicator_fee_minor INTEGER NOT NULL,
            contribution_minor INTEGER NOT NULL,
            contribution_recipient TEXT,
@@ -120,6 +120,9 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS escrows_party ON escrows(payer, payee);",
     )?;
+    // The party was called the custodian before 2026-12; a database from then
+    // has the column under its old name. Fails harmlessly on a new one.
+    let _ = c.execute("ALTER TABLE escrows RENAME COLUMN custodian_fee_minor TO paymaster_fee_minor", []);
     // Rows created before accounts were separate from parties.
     for col in ["payer_account", "payee_account"] {
         let _ = c.execute(&format!("ALTER TABLE escrows ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"), []);
@@ -144,7 +147,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Escrow> {
         payee: r.get(3)?,
         adjudicator: r.get(4)?,
         price_minor: r.get(5)?,
-        custodian_fee_minor: r.get(6)?,
+        paymaster_fee_minor: r.get(6)?,
         adjudicator_fee_minor: r.get(7)?,
         contribution_minor: r.get(8)?,
         contribution_recipient: r.get(9)?,
@@ -162,7 +165,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Escrow> {
         locked_block: r.get(21)?,
     })
 }
-const COLS: &str = "id, state, payer, payee, adjudicator, price_minor, custodian_fee_minor, adjudicator_fee_minor, contribution_minor, contribution_recipient, currency, sealed_terms, proposal, locked_at, settled_at, outcome, payer_account, payee_account, reputation_seen, disputed_at, latest_deadline_block, locked_block";
+const COLS: &str = "id, state, payer, payee, adjudicator, price_minor, paymaster_fee_minor, adjudicator_fee_minor, contribution_minor, contribution_recipient, currency, sealed_terms, proposal, locked_at, settled_at, outcome, payer_account, payee_account, reputation_seen, disputed_at, latest_deadline_block, locked_block";
 
 pub fn get(c: &Connection, id: &str) -> anyhow::Result<Option<Escrow>> {
     Ok(c.query_row(&format!("SELECT {COLS} FROM escrows WHERE id=?1"), params![id], row).optional()?)
@@ -359,9 +362,9 @@ pub async fn lock(
     let proposer = proposal_str(p, &["parties", "proposer"])?;
     let acceptor = proposal_str(p, &["parties", "acceptor"])?;
     let adjudicator = proposal_str(p, &["adjudicator"])?.to_string();
-    let custodian = proposal_str(p, &["custodian"])?;
-    if custodian.trim_end_matches('/') != origin.trim_end_matches('/') {
-        return Err(err("wrong_custodian", format!("proposal names {custodian}")));
+    let paymaster = proposal_str(p, &["paymaster"])?;
+    if paymaster.trim_end_matches('/') != origin.trim_end_matches('/') {
+        return Err(err("wrong_paymaster", format!("proposal names {paymaster}")));
     }
     if !((payer == proposer && payee == acceptor) || (payer == acceptor && payee == proposer)) {
         return Err(err("bad_request", "roles must be the two parties"));
@@ -392,12 +395,12 @@ pub async fn lock(
     // version for the acceptance to have referenced. The hash mattered only
     // while the caller supplied the proposal.
     // The payee's account: the human behind the accepting identity. Resolved
-    // from a warrant this custodian has already recorded for them — which is
+    // from a warrant this paymaster has already recorded for them — which is
     // the same as saying they must have an account here to be paid into.
     let payee_account = db
         .with(|c| Ok(db::account_for_identity(c, &payee)?))
         .map_err(|e: anyhow::Error| err("internal", e.to_string()))?
-        .ok_or_else(|| err("payee_has_no_account", format!("{payee} has never presented a grant to this custodian")))?;
+        .ok_or_else(|| err("payee_has_no_account", format!("{payee} has never presented a grant to this paymaster")))?;
     // The acceptor's own requirements travel on their acceptance object, which
     // is attributed to them, so it is their statement in the same way a scope
     // parameter was.
@@ -430,15 +433,15 @@ pub async fn lock(
     }
     let reputation_seen = if seen.is_empty() { None } else { Some(Value::Object(seen).to_string()) };
     let price = money(&req.price, "price")?;
-    let custodian_fee = req.fees.get("custodian").map(|v| money(v, "fees.custodian")).transpose()?.unwrap_or(0);
+    let paymaster_fee = req.fees.get("paymaster").map(|v| money(v, "fees.paymaster")).transpose()?.unwrap_or(0);
     let adjudicator_fee = req.fees.get("adjudicator").map(|v| money(v, "fees.adjudicator")).transpose()?.unwrap_or(0);
     let contribution_recipient = req.contribution.get("recipient").and_then(|v| v.as_str()).map(String::from);
     let contribution = contribution_minor(&req.contribution, price)?;
-    let total = price + custodian_fee + adjudicator_fee + contribution;
+    let total = price + paymaster_fee + adjudicator_fee + contribution;
     if price <= 0 {
         return Err(err("bad_request", "price must be positive"));
     }
-    // The head this lock is measured against. Fail closed: a custodian that
+    // The head this lock is measured against. Fail closed: a paymaster that
     // cannot read the chain must not guess how long the money is committed for.
     let head = reader.head_block().await
         .map_err(|e| err("chain_unavailable", format!("chain head: {e}")))? as i64;
@@ -481,9 +484,9 @@ pub async fn lock(
                 return Ok(Err(EscrowError { error: "insufficient_funds", detail: None }));
             }
             tx.execute(
-                "INSERT INTO escrows(id, state, payer, payee, adjudicator, price_minor, custodian_fee_minor, adjudicator_fee_minor, contribution_minor, contribution_recipient, currency, sealed_terms, proposal, warrant_key, locked_at, payer_account, payee_account, reputation_seen, latest_deadline_block, locked_block)
+                "INSERT INTO escrows(id, state, payer, payee, adjudicator, price_minor, paymaster_fee_minor, adjudicator_fee_minor, contribution_minor, contribution_recipient, currency, sealed_terms, proposal, warrant_key, locked_at, payer_account, payee_account, reputation_seen, latest_deadline_block, locked_block)
                  VALUES(?1,'locked',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
-                params![id, payer, payee, adjudicator, price, custodian_fee, adjudicator_fee, contribution, contribution_recipient, deployment_currency, req.sealed_terms, p.to_string(), warrant_key, now, payer_account, payee_account, reputation_seen, req.latest_deadline_block, head],
+                params![id, payer, payee, adjudicator, price, paymaster_fee, adjudicator_fee, contribution, contribution_recipient, deployment_currency, req.sealed_terms, p.to_string(), warrant_key, now, payer_account, payee_account, reputation_seen, req.latest_deadline_block, head],
             )?;
             Db::insert_receipt(
                 &tx,
@@ -534,7 +537,7 @@ pub fn contract_audience(id: &str) -> String {
 }
 
 /// The audience a STANDING warrant names: the agreements collection on the
-/// ledger, not one agreement and not one custodian. A grant here covers every
+/// ledger, not one agreement and not one paymaster. A grant here covers every
 /// agreement its parameters admit — `counterparties`, `cap` (with a window),
 /// `min_reputation`, `max_duration` — so a human approves the shape of the
 /// deals once instead of each deal.
@@ -547,7 +550,7 @@ pub fn contract_audience(id: &str) -> String {
 /// 2026-09-18, browserid-pay-4v59).
 pub const COLLECTION_AUDIENCE: &str = "sbo+raw://avail:turing:506/agreements";
 
-/// Payer acknowledges delivery: price → payee, fees → custodian and (unused)
+/// Payer acknowledges delivery: price → payee, fees → paymaster and (unused)
 /// adjudicator fee back to payer, contribution → recipient.
 pub async fn acknowledge(verify: &Verify, db: &Db, publisher: &dyn Publisher, id: &str, presentation: &str) -> Result<Escrow, EscrowError> {
     let (_, actor, _, _) = caller_either(verify, id, presentation).await?;
@@ -570,7 +573,7 @@ pub async fn acknowledge(verify: &Verify, db: &Db, publisher: &dyn Publisher, id
 /// Scales with the agreement (twice its delivery time) because a long job
 /// deserves a long grace, but bounded at both ends. The FLOOR matters because a
 /// six-minute agreement must not get a six-minute backstop; the CEILING because
-/// the custodian is carrying the funds and the risk the whole time.
+/// the paymaster is carrying the funds and the risk the whole time.
 ///
 /// 50/50 rather than a refund, deliberately. A refund would mean "take the work,
 /// go quiet, get your money back" — the stalling payoff this protocol keeps
@@ -672,12 +675,12 @@ pub async fn replace_adjudicator(
 /// Split an abandoned escrow 50/50.
 ///
 /// Nobody is wronged by this — both parties had an exit and neither took it —
-/// but the custodian cannot carry the funds for ever, and held funds are a real
+/// but the paymaster cannot carry the funds for ever, and held funds are a real
 /// liability. This is the ONLY place money moves without somebody asking, which
 /// is why it is the most conservative clock in the system and why a dispute
 /// suspends it outright.
 ///
-/// The non-price parts follow the ordinary settlement shape: the custodian fee
+/// The non-price parts follow the ordinary settlement shape: the paymaster fee
 /// is earned (it did hold the funds), the adjudicator fee is refunded because
 /// nobody adjudicated, the contribution is paid because it is a term of the
 /// agreement. Only the PRICE is split.
@@ -727,7 +730,7 @@ pub struct RulingRequest {
 }
 
 /// The named adjudicator rules; honored once, only from that identity,
-/// authenticated by its own presentation for the custodian's audience.
+/// authenticated by its own presentation for the paymaster's audience.
 pub async fn ruling(verify: &Verify, db: &Db, publisher: &dyn Publisher, origin: &str, id: &str, req: RulingRequest) -> Result<Escrow, EscrowError> {
     let (_, actor, _, _) = caller(verify, origin, &req.presentation).await?;
     let outcome = req.ruling.get("outcome").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -796,8 +799,8 @@ fn settle(db: &Db, id: &str, decide: impl FnOnce(&Escrow) -> Result<Settlement, 
                 Ok(s) => s,
                 Err(x) => return Ok(Err(x)),
             };
-            let total = e.price_minor + e.custodian_fee_minor + e.adjudicator_fee_minor + e.contribution_minor;
-            let paid = s.to_payee + s.to_payer + s.to_adjudicator + e.custodian_fee_minor + e.contribution_minor;
+            let total = e.price_minor + e.paymaster_fee_minor + e.adjudicator_fee_minor + e.contribution_minor;
+            let paid = s.to_payee + s.to_payer + s.to_adjudicator + e.paymaster_fee_minor + e.contribution_minor;
             anyhow::ensure!(paid == total, "settlement does not balance: {paid} vs {total}");
             let reference = format!("escrow:{id}");
             let cur = e.currency.clone();
@@ -810,7 +813,7 @@ fn settle(db: &Db, id: &str, decide: impl FnOnce(&Escrow) -> Result<Settlement, 
             pay_out(&e.payee_account, s.to_payee, "escrow_release")?;
             pay_out(&e.payer_account, s.to_payer, "escrow_refund")?;
             pay_out(&e.adjudicator, s.to_adjudicator, "adjudicator_fee")?;
-            pay_out("custodian", e.custodian_fee_minor, "custodian_fee")?;
+            pay_out("paymaster", e.paymaster_fee_minor, "paymaster_fee")?;
             if let Some(r) = &e.contribution_recipient {
                 pay_out(r, e.contribution_minor, "contribution")?;
             }
@@ -840,7 +843,7 @@ pub fn view(e: &Escrow) -> Value {
         "payer_account": e.payer_account, "payee_account": e.payee_account, "adjudicator": e.adjudicator,
         "reputation": e.reputation_seen.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
         "price": crate::pay::fmt_minor(e.price_minor),
-        "fees": { "custodian": crate::pay::fmt_minor(e.custodian_fee_minor), "adjudicator": crate::pay::fmt_minor(e.adjudicator_fee_minor) },
+        "fees": { "paymaster": crate::pay::fmt_minor(e.paymaster_fee_minor), "adjudicator": crate::pay::fmt_minor(e.adjudicator_fee_minor) },
         "contribution": { "amount": crate::pay::fmt_minor(e.contribution_minor), "recipient": e.contribution_recipient },
         "currency": e.currency, "locked_at": e.locked_at, "settled_at": e.settled_at, "outcome": e.outcome,
         // Computed here rather than duplicated client-side: when the parties
@@ -1106,7 +1109,7 @@ pub(crate) mod tests {
         json!({ "v": 1, "id": id, "mode": "commitment", "commitment": "sha256:00",
             "parties": { "proposer": "alice+agent@x.test", "acceptor": "bob+agent@y.test" },
             "roles": { "payer": "alice+agent@x.test", "payee": "bob+agent@y.test" },
-            "adjudicator": "judge+agent@dsp.test", "custodian": ORIGIN,
+            "adjudicator": "judge+agent@dsp.test", "paymaster": ORIGIN,
             "contribution": { "recipient": "fund@dsp.test", "percentage": 1.0 }, "expires": 4_000_000_000i64 })
     }
 
@@ -1162,7 +1165,7 @@ pub(crate) mod tests {
         LockRequest {
             presentation: presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &aud, vec![contract_scope(cap, counterparties)], 1),
             acceptance_bundle: Some(presentation(&s.issuer, "bob@y.test", "bob+agent@y.test", &aud, vec![contract_scope("60.00", None)], 9)),
-            proposal: proposal(id), price: json!("50.00"), fees: json!({ "custodian": "0.50", "adjudicator": "5.00" }),
+            proposal: proposal(id), price: json!("50.00"), fees: json!({ "paymaster": "0.50", "adjudicator": "5.00" }),
             contribution: json!({ "recipient": "fund@dsp.test", "percentage": 1.0 }), sealed_terms: Some("sealed".into()), latest_deadline_block: None,
         }
     }
@@ -1172,7 +1175,7 @@ pub(crate) mod tests {
     async fn lock_t(s: &Setup, rep: &crate::reputation::Reputation, req: LockRequest) -> Result<Escrow, EscrowError> {
         let id = req.proposal.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
         // The payee registers once, the way a real acceptor does at accept
-        // time, so the custodian knows which account its earnings belong to.
+        // time, so the paymaster knows which account its earnings belong to.
         register_payee(s, "bob@y.test", "bob+agent@y.test").await;
         lock(&s.verify, &s.db, &Log, rep, ORIGIN, "USD", &FakeChain::agreement(&id), req).await
     }
@@ -1202,7 +1205,7 @@ pub(crate) mod tests {
         LockRequest {
             presentation: presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", COLLECTION_AUDIENCE, vec![standing_scope(cap, window, None)], 1),
             acceptance_bundle: Some(presentation(&s.issuer, "bob@y.test", "bob+agent@y.test", COLLECTION_AUDIENCE, vec![standing_scope("500.00", window, None)], 9)),
-            proposal: proposal(id), price: json!("50.00"), fees: json!({ "custodian": "0.50", "adjudicator": "5.00" }),
+            proposal: proposal(id), price: json!("50.00"), fees: json!({ "paymaster": "0.50", "adjudicator": "5.00" }),
             contribution: json!({ "recipient": "fund@dsp.test", "percentage": 1.0 }), sealed_terms: Some("sealed".into()), latest_deadline_block: None,
         }
     }
@@ -1363,11 +1366,11 @@ pub(crate) mod tests {
     }
 
     /// The parties' nominations are on chain already (each is an attributed
-    /// evidence object). The custodian records that it HONOURED them, so a
+    /// evidence object). The paymaster records that it HONOURED them, so a
     /// ruling by an identity the proposal never named is explicable from the
-    /// ledger alone rather than only from the custodian's private row.
+    /// ledger alone rather than only from the paymaster's private row.
     #[tokio::test]
-    async fn the_custodian_records_the_replacement_on_chain() {
+    async fn the_paymaster_records_the_replacement_on_chain() {
         use std::sync::{Arc, Mutex};
         #[derive(Default)]
         struct Recorder(Arc<Mutex<Vec<(String, String, String)>>>);
@@ -1412,7 +1415,7 @@ pub(crate) mod tests {
         let base = |state: &str, span_blocks: Option<i64>| Escrow {
             id: "x".into(), state: state.into(), payer: "p".into(), payee: "q".into(),
             payer_account: "pa".into(), payee_account: "qa".into(), reputation_seen: None,
-            adjudicator: "j".into(), price_minor: 5_000, custodian_fee_minor: 50,
+            adjudicator: "j".into(), price_minor: 5_000, paymaster_fee_minor: 50,
             adjudicator_fee_minor: 500, contribution_minor: 50, contribution_recipient: None,
             currency: "USD".into(), locked_at: 0, disputed_at: None,
             latest_deadline_block: span_blocks, locked_block: span_blocks.map(|_| 0),
@@ -1427,7 +1430,7 @@ pub(crate) mod tests {
         // anything longer than 15 days, since 2x then exceeds 30.)
         assert_eq!(backstop_due(&base("locked", Some(blocks(10 * 86_400))), 0), Some(20 * 86_400));
         // No deadline recorded: the floor. This is the case that used to apply
-        // to EVERY escrow, because the deadline never reached the custodian
+        // to EVERY escrow, because the deadline never reached the paymaster
         // (browserid-pay-usj3) — a seven-day job was swept after one day.
         assert_eq!(backstop_due(&base("locked", None), 0), Some(86_400));
 
@@ -1470,7 +1473,7 @@ pub(crate) mod tests {
         register_payee(&s, "bob@y.test", "bob+agent@y.test").await;
         let e = lock(&s.verify, &s.db, &Log, &rep, ORIGIN, "USD", &ch, req).await.unwrap();
 
-        assert_eq!(e.latest_deadline_block, Some(head + ten_days), "the deadline reached the custodian");
+        assert_eq!(e.latest_deadline_block, Some(head + ten_days), "the deadline reached the paymaster");
         assert_eq!(e.locked_block, Some(head), "and so did the height it locked at");
         // Ten days of agreement wants twice that, well clear of the 1-day floor.
         assert_eq!(backstop_due(&e, 0), Some(20 * 86_400));
@@ -1525,11 +1528,11 @@ pub(crate) mod tests {
         assert_eq!(e.outcome.as_deref(), Some("abandoned"));
 
         // Price 50.00 splits; the 5.00 adjudicator fee goes back to the payer
-        // because nobody adjudicated; the custodian keeps its 0.50; the
+        // because nobody adjudicated; the paymaster keeps its 0.50; the
         // contribution is paid as a term of the agreement.
         assert_eq!(bal(&s, "bob@y.test") - payee_before, 2_500, "half the price to the payee");
         assert_eq!(bal(&s, "alice@x.test") - payer_before, 2_500 + 500, "half back, plus the unused fee");
-        assert_eq!(bal(&s, "custodian"), 50);
+        assert_eq!(bal(&s, "paymaster"), 50);
         assert_eq!(bal(&s, "fund@dsp.test"), 50);
 
         // It is a settlement like any other: it cannot happen twice.
@@ -1600,7 +1603,7 @@ pub(crate) mod tests {
         assert_eq!(e.outcome.as_deref(), Some("acknowledged"));
         assert_eq!(bal(&s, "bob@y.test"), 5_000, "the price lands on bob's human");
         assert_eq!(bal(&s, "bob+agent@y.test"), 0, "never on the agent");
-        assert_eq!(bal(&s, "custodian"), 50);
+        assert_eq!(bal(&s, "paymaster"), 50);
         assert_eq!(bal(&s, "fund@dsp.test"), 50);
         assert_eq!(bal(&s, "alice@x.test"), 10_000 - 5_600 + 500, "unused adjudicator fee returned to alice's human");
         assert_eq!(bal(&s, "judge+agent@dsp.test"), 0);

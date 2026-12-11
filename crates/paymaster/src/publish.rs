@@ -1,4 +1,4 @@
-//! The custodian on the chain: its own delegated identity (provisioned once,
+//! The paymaster on the chain: its own delegated identity (provisioned once,
 //! like the judge), its provider listing, and the escrow `Publisher` that
 //! posts lock objects and settlement attestations through the daemon.
 
@@ -57,7 +57,7 @@ impl ChainPublisher {
 impl Publisher for ChainPublisher {
     async fn lock(&self, contract_id: &str, locked_at: i64, accounts: (&str, &str)) {
         // The controlling accounts behind the two agent identities. The
-        // custodian verified both — the payer's from a live presentation, the
+        // paymaster verified both — the payer's from a live presentation, the
         // payee's from the grant they registered — so this is an attested
         // statement, not a self-declaration. It replaces the presentation that
         // used to be embedded in the proposal and acceptance, which could not
@@ -135,20 +135,20 @@ mod tests {
     }
 }
 
-/// What the custodian asks the approver for: its own delegated identity
+/// What the paymaster asks the approver for: its own delegated identity
 /// (handle `escrow`) and a chain warrant for lock objects, its listing and
 /// settlement attestations.
 pub fn provision_spec(cfg: &Config) -> ProvisionSpec {
     ProvisionSpec {
         handle: cfg.handle.clone(),
-        label: "browserid-pay custodian".into(),
-        message: "The escrow custodian for browserid-pay agreements: it posts escrow locks and settlement attestations to the dsp.fyi database. Name it (the handle it asks for is `escrow`) and pick which of your identities delegates; it acts as its own identity, attributed to you.".into(),
+        label: "browserid-pay paymaster".into(),
+        message: "The escrow paymaster for browserid-pay agreements: it posts escrow locks and settlement attestations to the dsp.fyi database. Name it (the handle it asks for is `escrow`) and pick which of your identities delegates; it acts as its own identity, attributed to you.".into(),
         grants: vec![browserid_agent::GrantRequest {
             audience: cfg.chain_audience.clone(),
             scopes: vec![
                 "action:post".into(),
                 "path:/agreements/**".into(),
-                "path:/providers/custodians/**".into(),
+                "path:/providers/paymasters/**".into(),
                 "path:/u/*/attestations/**".into(),
             ],
         }],
@@ -161,6 +161,6 @@ pub fn listing(cfg: &Config, me: &str) -> Value {
         "identity": me,
         "origin": cfg.origin,
         "price": { "amount": cfg.fee, "currency": cfg.currency },
-        "conformance": "browserid-pay-custodian-v1",
+        "conformance": "browserid-pay-paymaster-v1",
     })
 }

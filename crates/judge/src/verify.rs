@@ -1,5 +1,5 @@
 //! Presentation verification: the judge is a relying party for its own origin
-//! (same shape as the custodian's). Production: DNSSEC-resolved issuers and
+//! (same shape as the paymaster's). Production: DNSSEC-resolved issuers and
 //! fail-closed status; dev: pinned issuers, no status checks.
 
 use crate::config::Config;

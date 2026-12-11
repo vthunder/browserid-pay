@@ -9,7 +9,7 @@ function world(servers) {
   const chain = new MemoryChain();
   const jk = generateSealingKey();
   chain.put("/sys/", "contribution", { recipient: "fund@dsp.fyi", suggested_percentage: 1.0 });
-  chain.put("/providers/custodians/escrow@dsp.fyi/", "listing", { v: 1, identity: "escrow@dsp.fyi", origin: servers.origin, price: { amount: "0.50", currency: "USD" } });
+  chain.put("/providers/paymasters/escrow@dsp.fyi/", "listing", { v: 1, identity: "escrow@dsp.fyi", origin: servers.origin, price: { amount: "0.50", currency: "USD" } });
   chain.put("/providers/adjudicators/judge@dsp.fyi/", "listing", { v: 1, identity: "judge@dsp.fyi", origin: servers.origin, price: { amount: "5.00", currency: "USD" }, sealing_key: jk.publicKey });
   const mk = (e) => { const a = new FakeAgent(e); return new Agreements({ agent: a, chain, repo: REPO, verify: fakeVerify, obtainWarrants: a.obtainAll, http: fetch, index: "http://127.0.0.1:1" }); };
   return { chain, alice: mk("alice@x.test"), bob: mk("bob@y.test") };

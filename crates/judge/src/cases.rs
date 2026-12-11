@@ -16,7 +16,7 @@ pub struct Case {
     pub state: String,
     pub disputed_by: String,
     pub dispute_note: Option<String>,
-    pub custodian: String,
+    pub paymaster: String,
     pub parties: Vec<String>,
     pub terms: serde_json::Value,
     pub proposal: serde_json::Value,
@@ -53,7 +53,7 @@ impl Cases {
                state TEXT NOT NULL,
                disputed_by TEXT NOT NULL,
                dispute_note TEXT,
-               custodian TEXT NOT NULL,
+               paymaster TEXT NOT NULL,
                parties TEXT NOT NULL,
                terms TEXT NOT NULL,
                proposal TEXT NOT NULL,
@@ -82,10 +82,10 @@ impl Cases {
     pub fn insert(&self, case: &Case) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute(
-            "INSERT INTO cases(contract_id, state, disputed_by, dispute_note, custodian, parties, terms, proposal, evidence, ruling, submission, error, opened_at, updated_at, respond_by_block, response)
+            "INSERT INTO cases(contract_id, state, disputed_by, dispute_note, paymaster, parties, terms, proposal, evidence, ruling, submission, error, opened_at, updated_at, respond_by_block, response)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             params![
-                case.contract_id, case.state, case.disputed_by, case.dispute_note, case.custodian,
+                case.contract_id, case.state, case.disputed_by, case.dispute_note, case.paymaster,
                 serde_json::to_string(&case.parties)?, case.terms.to_string(), case.proposal.to_string(), case.evidence.to_string(),
                 case.ruling.as_ref().map(|r| r.to_string()), case.submission, case.error, case.opened_at, case.updated_at,
                 case.respond_by_block, case.response.as_ref().map(|r| r.to_string())
@@ -113,7 +113,7 @@ impl Cases {
         Ok(())
     }
 
-    const COLS: &'static str = "contract_id, state, disputed_by, dispute_note, custodian, parties, terms, proposal, evidence, ruling, submission, error, opened_at, updated_at, respond_by_block, response";
+    const COLS: &'static str = "contract_id, state, disputed_by, dispute_note, paymaster, parties, terms, proposal, evidence, ruling, submission, error, opened_at, updated_at, respond_by_block, response";
 
     fn row(r: &rusqlite::Row) -> rusqlite::Result<Case> {
         let j = |i: usize| -> rusqlite::Result<serde_json::Value> {
@@ -127,7 +127,7 @@ impl Cases {
             state: r.get(1)?,
             disputed_by: r.get(2)?,
             dispute_note: r.get(3)?,
-            custodian: r.get(4)?,
+            paymaster: r.get(4)?,
             parties: serde_json::from_value(j(5)?).unwrap_or_default(),
             terms: j(6)?,
             proposal: j(7)?,

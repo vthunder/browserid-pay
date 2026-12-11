@@ -215,7 +215,6 @@ dependencies = [
 [[package]]
 name = "browserid-agent"
 version = "0.1.0"
-source = "git+https://github.com/vthunder/browserid-ng?rev=1a309f9dc8ae2c5148d50bb1860e713278075df9#1a309f9dc8ae2c5148d50bb1860e713278075df9"
 dependencies = [
  "base64",
  "browserid-core",
@@ -231,7 +230,6 @@ dependencies = [
 [[package]]
 name = "browserid-core"
 version = "0.1.0"
-source = "git+https://github.com/vthunder/browserid-ng?rev=1a309f9dc8ae2c5148d50bb1860e713278075df9#1a309f9dc8ae2c5148d50bb1860e713278075df9"
 dependencies = [
  "base64",
  "chrono",
@@ -250,7 +248,6 @@ dependencies = [
 [[package]]
 name = "browserid-dnssec"
 version = "0.1.0"
-source = "git+https://github.com/vthunder/browserid-ng?rev=1a309f9dc8ae2c5148d50bb1860e713278075df9#1a309f9dc8ae2c5148d50bb1860e713278075df9"
 dependencies = [
  "browserid-core",
  "dnssec-prover",
@@ -267,7 +264,6 @@ dependencies = [
 [[package]]
 name = "browserid-rp"
 version = "0.1.0"
-source = "git+https://github.com/vthunder/browserid-ng?rev=1a309f9dc8ae2c5148d50bb1860e713278075df9#1a309f9dc8ae2c5148d50bb1860e713278075df9"
 dependencies = [
  "base64",
  "browserid-core",
@@ -284,7 +280,6 @@ dependencies = [
 [[package]]
 name = "browserid-verifier"
 version = "0.1.0"
-source = "git+https://github.com/vthunder/browserid-ng?rev=1a309f9dc8ae2c5148d50bb1860e713278075df9#1a309f9dc8ae2c5148d50bb1860e713278075df9"
 dependencies = [
  "browserid-core",
  "browserid-dnssec",
@@ -541,34 +536,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
-]
-
-[[package]]
-name = "custodian"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "base64",
- "browserid-agent",
- "browserid-core",
- "browserid-dnssec",
- "browserid-rp",
- "chain",
- "chrono",
- "hmac",
- "rand 0.8.8",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 1.0.69",
- "tokio",
- "tower-http 0.5.2",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1860,6 +1827,34 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link",
+]
+
+[[package]]
+name = "paymaster"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64",
+ "browserid-agent",
+ "browserid-core",
+ "browserid-dnssec",
+ "browserid-rp",
+ "chain",
+ "chrono",
+ "hmac",
+ "rand 0.8.8",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 1.0.69",
+ "tokio",
+ "tower-http 0.5.2",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

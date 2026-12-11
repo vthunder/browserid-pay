@@ -14,7 +14,7 @@ pub struct Config {
     pub admin_token: String,
     /// Broker origin serving `include.js` for the ledger UI's sign-in.
     pub broker: String,
-    /// Fallback IdPs this custodian accepts (spec §8.1).
+    /// Fallback IdPs this paymaster accepts (spec §8.1).
     pub accepted_fallbacks: Vec<String>,
     /// HMAC key for the session cookie.
     pub session_secret: String,
@@ -27,13 +27,13 @@ pub struct Config {
     pub trust_issuers: Vec<(String, String)>,
     /// Account currency (ISO 4217). One currency per deployment in v1.
     pub currency: String,
-    /// Where the custodian's identity credential lives (dokku: /data).
+    /// Where the paymaster's identity credential lives (dokku: /data).
     pub data_dir: String,
-    /// The SBO database the custodian writes to (audience of its chain warrant).
+    /// The SBO database the paymaster writes to (audience of its chain warrant).
     pub chain_audience: String,
-    /// The handle the custodian asks the approver for.
+    /// The handle the paymaster asks the approver for.
     pub handle: String,
-    /// The custodian's escrow fee (decimal string), published in its listing.
+    /// The paymaster's escrow fee (decimal string), published in its listing.
     pub fee: String,
     /// The sbo-daemon that reads the database and submits writes for it.
     pub daemon: String,
@@ -76,7 +76,7 @@ impl Config {
         Self {
             port,
             origin: get("PAY_ORIGIN", &format!("http://localhost:{port}")),
-            database_path: get("DATABASE_PATH", "custodian.db"),
+            database_path: get("DATABASE_PATH", "paymaster.db"),
             admin_token: get("ADMIN_TOKEN", ""),
             broker: get("BROKER", "https://browserid.me"),
             accepted_fallbacks: get("PAY_ACCEPTED_FALLBACKS", "browserid.me")

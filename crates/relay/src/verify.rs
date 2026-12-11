@@ -1,6 +1,6 @@
 //! Bundle verification: the relay is a relying party for its own origin
 //! (DNSSEC path in production, pinned issuers in dev). Same shape as the
-//! custodian's verifier.
+//! paymaster's verifier.
 
 use crate::config::Config;
 use anyhow::{anyhow, Result};

@@ -20,7 +20,7 @@ export const CHAIN_SCOPES = (email) => [
 export const contractAudience = (id, repo = DEFAULTS.repo) => `${collectionAudience(repo)}/${id}`;
 /**
  * The audience a STANDING agreement warrant names: the agreements collection on
- * the ledger, not one agreement and not one custodian. A grant here covers every
+ * the ledger, not one agreement and not one paymaster. A grant here covers every
  * agreement its parameters admit, so the human approves the shape of the deals
  * once instead of each deal. Per-agreement warrants remain valid and are
  * preferred when held — a blanket grant for small agreements plus a one-off
@@ -128,7 +128,7 @@ export class AgreementError extends Error {
  * @param {function} [o.obtainWarrant] single-grant variant (mapped over the bundle when given instead)
  * @param {function} [o.onApproveUrl]
  * @param {string} [o.broker]
- * @param {object} [o.custodian]    { origin } override discovery
+ * @param {object} [o.paymaster]    { origin } override discovery
  * @param {object} [o.adjudicator]  { identity, origin, sealing_key, price } override discovery
  * @param {object} [o.contribution] { recipient, fn?, amount?, percentage } override /sys/contribution
  * @param {function} [o.http]
@@ -154,7 +154,7 @@ export class Agreements {
     this.obtainWarrants = o.obtainWarrants
       || (o.obtainWarrant ? async (grants) => { for (const g of grants) await o.obtainWarrant(g.audience, g.scopes); } : (grants) => defaultObtainWarrants(this, grants));
     this.obtainWarrant = (aud, scopes) => this.obtainWarrants([{ audience: aud, scopes }]);
-    this.overrides = { custodian: o.custodian, adjudicator: o.adjudicator, contribution: o.contribution };
+    this.overrides = { paymaster: o.paymaster, adjudicator: o.adjudicator, contribution: o.contribution };
     this.terms = o.termsStore || new Map(); // id -> { terms, salt }
     // What this agent is TRYING to do, independent of any agreement. Local and
     // persisted by the host (never sent anywhere): intent is the human's, and
@@ -174,13 +174,13 @@ export class Agreements {
 
   async discover() {
     const [cust, adj, contrib] = await Promise.all([
-      this.overrides.custodian ? [this.overrides.custodian] : listingsOf(this.chain, "/providers/custodians/"),
+      this.overrides.paymaster ? [this.overrides.paymaster] : listingsOf(this.chain, "/providers/paymasters/"),
       this.overrides.adjudicator ? [this.overrides.adjudicator] : listingsOf(this.chain, "/providers/adjudicators/"),
       this.overrides.contribution ? this.overrides.contribution : this.chain.get("/sys/", "contribution").then((o) => o?.payload || null),
     ]);
     const me = await this.reputationOf(this.email).catch(() => null);
     return {
-      custodians: cust, adjudicators: adj,
+      paymasters: cust, adjudicators: adj,
       contribution: contrib
         ? normalizeContribution({
             recipient: contrib.recipient,
@@ -237,7 +237,7 @@ export class Agreements {
     const grants = [];
     // Prefer authority already held, narrowest first: a one-off approval for
     // THIS agreement beats a blanket one, and either beats asking again. The
-    // custodian re-checks the grant's cap and counterparties at lock, so
+    // paymaster re-checks the grant's cap and counterparties at lock, so
     // reaching for the standing warrant here is a convenience, not a bypass —
     // if it does not actually cover this deal the lock refuses and the agent
     // can ask for a one-off.
@@ -300,16 +300,16 @@ export class Agreements {
   }
 
   /**
-   * Tell the custodian which account this identity's money belongs to, by
-   * presenting a contract grant once. The custodian keeps the mapping, so at
+   * Tell the paymaster which account this identity's money belongs to, by
+   * presenting a contract grant once. The paymaster keeps the mapping, so at
    * lock time it can pay a payee who is offline and presents nothing.
    */
-  async #registerWithCustodian(origin, id) {
+  async #registerWithPaymaster(origin, id) {
     if (!origin) return;
     const presentation = await this.#contractAssertion(id);
     const held = this.agent.warrantedAudiences();
     const agreement = held.includes(contractAudience(id, this.repo)) ? id : undefined;
-    return this.#custodian(origin, "/api/escrow/register", { presentation, agreement });
+    return this.#paymaster(origin, "/api/escrow/register", { presentation, agreement });
   }
 
   /**
@@ -330,7 +330,7 @@ export class Agreements {
   /**
    * Nominate a replacement adjudicator, when the named one has not ruled.
    *
-   * Posts the nomination on chain and then asks the custodian to swap. The swap
+   * Posts the nomination on chain and then asks the paymaster to swap. The swap
    * only happens once BOTH parties have nominated the SAME identity and the
    * original's ruling window has lapsed — so the first caller posts and is told
    * `not_agreed`, which is the normal, expected outcome until the other side
@@ -341,7 +341,7 @@ export class Agreements {
     const p = await this.#proposal(id);
     const ev = await this.#evidence(id, "replace_adjudicator", { adjudicator });
     const presentation = await this.#contractAssertion(id);
-    const swap = await this.#custodian(p.custodian, `/api/escrow/${id}/adjudicator`, { presentation })
+    const swap = await this.#paymaster(p.paymaster, `/api/escrow/${id}/adjudicator`, { presentation })
       .catch((e) => ({ pending: e.code || "not_agreed", detail: e.message }));
     return { ...ev, swap };
   }
@@ -364,8 +364,8 @@ export class Agreements {
   // ---- propose ---------------------------------------------------------------
 
   /**
-   * @param {object} terms   { title, description, obligations:[{by,what,deadline}], price:{amount,currency}, fees?:{custodian,adjudicator}, evidence }
-   * @param {object} o       { acceptor, payer? (default: me), adjudicator?, custodian?, contribution?, expires?, mode?, min_reputation?: { indexer?, score, also_counterparty? }, goal? (goal id to attach) }
+   * @param {object} terms   { title, description, obligations:[{by,what,deadline}], price:{amount,currency}, fees?:{paymaster,adjudicator}, evidence }
+   * @param {object} o       { acceptor, payer? (default: me), adjudicator?, paymaster?, contribution?, expires?, mode?, min_reputation?: { indexer?, score, also_counterparty? }, goal? (goal id to attach) }
    * @returns {{ id, terms, salt, commitment, proposal, sealed_terms, submission }}
    */
   async propose(terms, o) {
@@ -386,13 +386,13 @@ export class Agreements {
   async #proposeWith(id, salt, terms, o) {
     const disc = await this.discover();
     const adjudicator = o.adjudicator || disc.adjudicators[0];
-    const custodian = o.custodian || disc.custodians[0];
+    const paymaster = o.paymaster || disc.paymasters[0];
     if (!adjudicator?.identity) throw new AgreementError("no_adjudicator");
-    if (!custodian?.origin) throw new AgreementError("no_custodian");
+    if (!paymaster?.origin) throw new AgreementError("no_paymaster");
     const contribution = o.contribution || disc.contribution || { recipient: null, percentage: 0 };
     const payer = o.payer || this.email;
     const payee = payer === this.email ? o.acceptor : this.email;
-    const fees = { custodian: terms.fees?.custodian ?? custodian.price?.amount ?? "0.00", adjudicator: terms.fees?.adjudicator ?? adjudicator.price?.amount ?? "0.00" };
+    const fees = { paymaster: terms.fees?.paymaster ?? paymaster.price?.amount ?? "0.00", adjudicator: terms.fees?.adjudicator ?? adjudicator.price?.amount ?? "0.00" };
     const contributionOut = normalizeContribution(contribution);
     // Everything needs a bound: an obligation with no deadline can never be
     // late, so nothing ever forces the question and the escrow just sits.
@@ -415,17 +415,17 @@ export class Agreements {
     // assertion, and it does not need to — the chain attributes this write to
     // us, which is the same proof (browserid-pay-3a8p).
     await this.#contractWarrant(id, totalMinor, currency, o.acceptor, adjudicator.origin, o.min_reputation);
-    await this.#registerWithCustodian(custodian.origin, id).catch(() => {});
+    await this.#registerWithPaymaster(paymaster.origin, id).catch(() => {});
     const mode = o.mode || "commitment";
     const proposal = {
       v: 1, id, mode,
       ...(mode === "public" ? { terms: full } : { commitment: com }),
       parties: { proposer: this.email, acceptor: o.acceptor },
       roles: { payer, payee },
-      adjudicator: adjudicator.identity, custodian: custodian.origin,
+      adjudicator: adjudicator.identity, paymaster: paymaster.origin,
       // Declared in the clear so the acceptor can check itself against it
       // before doing any work. The AUTHORITY is still the proposer's grant,
-      // which the custodian reads at lock — this is the courtesy copy, and a
+      // which the paymaster reads at lock — this is the courtesy copy, and a
       // proposal that understates it simply fails there.
       ...(o.min_reputation ? { min_reputation: { indexer: (o.min_reputation.indexer || this.index).replace(/\/+$/, ""), score: Math.round(Number(o.min_reputation.score)) } } : {}),
       contribution: contributionOut,
@@ -440,7 +440,7 @@ export class Agreements {
     // proposing the same thing again on the next tick.
     if (o.goal && this.goals.get(o.goal)) this.updateGoal(o.goal, { agreement: id, state: "running" });
     const sealed_terms = adjudicator.sealing_key ? seal(canonicalize(full), adjudicator.sealing_key) : null;
-    this.terms.set(id, { terms: full, salt: full.salt, proposal, adjudicator, custodian });
+    this.terms.set(id, { terms: full, salt: full.salt, proposal, adjudicator, paymaster });
     return { id, terms: full, salt: full.salt, commitment: com, proposal, sealed_terms, submission };
   }
 
@@ -460,7 +460,7 @@ export class Agreements {
     const totalMinor = totalOf(full);
     const currency = full.price.currency;
     // Learn early whether I even qualify, so I do not take on work the
-    // custodian will refuse to fund. The custodian enforces this from the
+    // paymaster will refuse to fund. The paymaster enforces this from the
     // proposer's actual grant at lock; this is the acceptor checking itself.
     if (p.min_reputation) {
       const { indexer, score: min } = p.min_reputation;
@@ -473,14 +473,14 @@ export class Agreements {
     // Register the account these earnings belong to. The grant's grantor is the
     // human, so this cannot be redirected by the agent — which it could be if
     // the acceptance simply declared an account.
-    await this.#registerWithCustodian(p.custodian, id);
+    await this.#registerWithPaymaster(p.paymaster, id);
     const proposal_hash = "sha256:" + sha256hex(Buffer.from(canonicalize(p)));
     // No bundle: the chain attributes this acceptance to us. `min_reputation`
     // travels here because it is OUR requirement of the other side, and this
     // object is our signed statement of it.
     const acceptance = { v: 1, id, proposal_hash, ...(min_reputation ? { min_reputation: { indexer: (min_reputation.indexer || this.index).replace(/\/+$/, ""), score: Math.round(Number(min_reputation.score)) } } : {}) };
     const { submission } = await this.post(agreementPath(id), "acceptance", acceptance, "agreement.acceptance.v1");
-    this.terms.set(id, { terms: full, salt: full.salt, proposal: p, adjudicator, custodian: { origin: p.custodian } });
+    this.terms.set(id, { terms: full, salt: full.salt, proposal: p, adjudicator, paymaster: { origin: p.paymaster } });
     return { id, acceptance, submission };
   }
 
@@ -501,7 +501,7 @@ export class Agreements {
     const sealed_terms = adjudicator?.sealing_key ? seal(canonicalize(st.terms), adjudicator.sealing_key) : null;
     const presentation = await this.#contractAssertion(id);
     // The payee's bundle: its grantor is the account the price is released to.
-    // The latest obligation deadline, so the custodian can check `max_duration`
+    // The latest obligation deadline, so the paymaster can check `max_duration`
     // and size the abandonment backstop without opening the sealed terms.
     // WITHOUT this the backstop falls back to its floor and fires a day after
     // the lock on every agreement, however long (browserid-pay-usj3).
@@ -511,7 +511,7 @@ export class Agreements {
       price: st.terms.price, fees: st.terms.fees, contribution: p.contribution, sealed_terms,
       ...(deadlines.length ? { latest_deadline_block: Math.max(...deadlines) } : {}),
     };
-    return this.#custodian(p.custodian, "/api/escrow/lock", body);
+    return this.#paymaster(p.paymaster, "/api/escrow/lock", body);
   }
 
   // ---- deliver / settle / dispute ----------------------------------------------
@@ -612,8 +612,8 @@ export class Agreements {
    * dependency is unmet). Deadlines slide by a dependency's lateness. The
    * counterparty of a late obligation holds the dispute right.
    */
-  /** Payer acknowledges delivery: evidence on chain, then the custodian releases. */
-  /** Either party disputes: evidence on chain, freeze at the custodian, file with the adjudicator. */
+  /** Payer acknowledges delivery: evidence on chain, then the paymaster releases. */
+  /** Either party disputes: evidence on chain, freeze at the paymaster, file with the adjudicator. */
 
   // ---- evidence patterns (docs/specs/evidence-patterns.md) -----------------------
 
@@ -680,7 +680,7 @@ export class Agreements {
       responseWindow: this.windows.response });
   }
 
-  /** Payer acknowledges delivery: evidence on chain, then the custodian releases. */
+  /** Payer acknowledges delivery: evidence on chain, then the paymaster releases. */
   /**
    * Answer a delivery. Accepting releases the escrow; refusing does not, and
    * stops the clock so silence cannot later be read as acceptance.
@@ -701,15 +701,15 @@ export class Agreements {
     }
     const ev = await this.#evidence(id, "acknowledgement", { note, ok: true });
     const presentation = await this.#contractAssertion(id);
-    const release = await this.#custodian(p.custodian, `/api/escrow/${id}/acknowledge`, { presentation });
+    const release = await this.#paymaster(p.paymaster, `/api/escrow/${id}/acknowledge`, { presentation });
     return { ...ev, release };
   }
 
-  /** Either party disputes: evidence on chain, freeze at the custodian, file with the adjudicator. */
+  /** Either party disputes: evidence on chain, freeze at the paymaster, file with the adjudicator. */
   async dispute(id, { note } = {}) {
     // Safe to retry: the human-facing step (the judge's sign-in card) comes
     // BEFORE any side effect; a dispute note already on chain by me is reused;
-    // an escrow the custodian already froze counts as frozen.
+    // an escrow the paymaster already froze counts as frozen.
     const p = await this.#proposal(id);
     const adjudicator = await this.#adjudicatorFor(p);
     if (adjudicator?.origin && !this.agent.warrantedAudiences().includes(adjudicator.origin)) {
@@ -723,10 +723,10 @@ export class Agreements {
     const presentation = await this.#contractAssertion(id);
     let frozen;
     try {
-      frozen = await this.#custodian(p.custodian, `/api/escrow/${id}/dispute`, { presentation });
+      frozen = await this.#paymaster(p.paymaster, `/api/escrow/${id}/dispute`, { presentation });
     } catch (e) {
       if (e.code !== "bad_state") throw e;
-      frozen = await this.#custodian(p.custodian, `/api/escrow/${id}`, null); // already disputed: read the state
+      frozen = await this.#paymaster(p.paymaster, `/api/escrow/${id}`, null); // already disputed: read the state
       if (frozen?.state !== "disputed") throw e;
     }
     let filed = null;
@@ -991,9 +991,9 @@ export class Agreements {
       // it and the abandonment backstop is suspended while it is disputed — so
       // an agent that is never told to do this waits for ever.
       // STILL WALL-CLOCK, deliberately: `replace_adjudicator_from` is computed
-      // by the CUSTODIAN and compared here, so it is self-consistent — both
+      // by the PAYMASTER and compared here, so it is self-consistent — both
       // ends are unix seconds. Converting one end alone would silently compare
-      // a height against a timestamp. The custodian's windows move to heights
+      // a height against a timestamp. The paymaster's windows move to heights
       // separately (browserid-pay-bh6u); do not "fix" this in isolation.
       const replaceFrom = st.escrow?.replace_adjudicator_from;
       if (replaceFrom && nowS() > replaceFrom) {
@@ -1032,8 +1032,8 @@ export class Agreements {
         then: "decide FIRST whether you can actually do what `i_must` asks; accept only then, and tell the proposer with send_message",
       };
     }
-    // Funded is the custodian's escrow record, not the on-chain lock: the
-    // custodian posts that object asynchronously, so the chain lags the truth.
+    // Funded is the paymaster's escrow record, not the on-chain lock: the
+    // paymaster posts that object asynchronously, so the chain lags the truth.
     if (!st.escrow) {
       return iAmPayer
         ? { action: "fund", why: "accepted and not funded; I am the payer" }
@@ -1130,8 +1130,8 @@ export class Agreements {
       } catch {}
     }
     let escrow = null;
-    if (proposal?.payload?.custodian) {
-      escrow = await this.http(`${proposal.payload.custodian.replace(/\/+$/, "")}/api/escrow/${id}`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    if (proposal?.payload?.paymaster) {
+      escrow = await this.http(`${proposal.payload.paymaster.replace(/\/+$/, "")}/api/escrow/${id}`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
     }
     return { id, stage, proposal: proposal?.payload || null, acceptance: acceptance?.payload || null, lock: lock?.payload || null, ruling: ruling?.payload || null, evidence: evidence.map((e) => ({ id: e.id, ...e.payload })), escrow, dispute };
   }
@@ -1146,7 +1146,7 @@ export class Agreements {
     return obj.payload;
   }
 
-  #custodian(origin, route, body) { return this.#json(`${origin.replace(/\/+$/, "")}${route}`, body); }
+  #paymaster(origin, route, body) { return this.#json(`${origin.replace(/\/+$/, "")}${route}`, body); }
 
   async #json(url, body) {
     const r = body === null
@@ -1161,7 +1161,7 @@ export class Agreements {
 /** price + fees + contribution, in minor units. */
 export function totalOf(terms) {
   const price = money(terms.price.amount);
-  const fees = money(terms.fees?.custodian ?? "0") + money(terms.fees?.adjudicator ?? "0");
+  const fees = money(terms.fees?.paymaster ?? "0") + money(terms.fees?.adjudicator ?? "0");
   return price + fees + contributionOf(terms.contribution, price);
 }
 

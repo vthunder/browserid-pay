@@ -1,4 +1,4 @@
-//! browserid-pay custodian.
+//! browserid-pay paymaster.
 //!
 //! Holds the human's funds; enforces per-warrant spend caps; settles onward.
 //! The agent never holds funds; the payee never learns about browserid.
@@ -52,17 +52,19 @@ async fn main() -> anyhow::Result<()> {
     if cfg.dev {
         tracing::warn!("PAY_DEV=1: pinned issuers, no status checks — never in production");
     }
+    carry_over_old_name(std::path::Path::new(&cfg.database_path));
     let db = Db::open(&cfg.database_path)?;
     db.with(|c| escrow::schema(c))?;
     let verify = verify::Verify::new(&cfg)?;
 
-    // The custodian's own chain identity: provisioned once (a human approves
+    // The paymaster's own chain identity: provisioned once (a human approves
     // at the broker; see /api/setup), then it posts its listing, escrow locks
     // and settlement attestations through the daemon. `PAY_SUBMIT_URL` points
     // a dev build at a stub daemon's submit route.
     let data = std::path::PathBuf::from(&cfg.data_dir);
     std::fs::create_dir_all(&data)?;
-    let identity = Arc::new(chain::Identity::new(data.join("custodian-credential.json")));
+    carry_over_old_name(&data.join("paymaster-credential.json"));
+    let identity = Arc::new(chain::Identity::new(data.join("paymaster-credential.json")));
     let reader: Arc<dyn chain::ChainReader> = Arc::new(chain::DaemonReader::new(&cfg.daemon, &cfg.repo));
     let writer: Arc<dyn chain::ChainWriter> = match std::env::var("PAY_SUBMIT_URL") {
         Ok(url) if cfg.dev => Arc::new(chain::DaemonWriter::at_url(&url)),
@@ -132,7 +134,7 @@ async fn main() -> anyhow::Result<()> {
         }
         if let Some(me) = identity.email().await {
             let want = publish::listing(&boot_cfg, &me);
-            if let Err(e) = chain::ensure_listing(&identity, reader.as_ref(), writer.as_ref(), &boot_cfg.chain_audience, "custodians", &want).await {
+            if let Err(e) = chain::ensure_listing(&identity, reader.as_ref(), writer.as_ref(), &boot_cfg.chain_audience, "paymasters", &want).await {
                 tracing::error!("provider listing: {e:#}");
             }
         }
@@ -159,7 +161,7 @@ async fn main() -> anyhow::Result<()> {
         .layer(tower_http::trace::TraceLayer::new_for_http());
 
     let addr = format!("0.0.0.0:{}", cfg.port);
-    tracing::info!(origin = %cfg.origin, %addr, "custodian listening");
+    tracing::info!(origin = %cfg.origin, %addr, "paymaster listening");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, router).await?;
     Ok(())
@@ -176,7 +178,7 @@ async fn index(State(app): State<App>) -> Html<String> {
     )
 }
 
-/// Provisioning status: the custodian's identity, or the pending approval.
+/// Provisioning status: the paymaster's identity, or the pending approval.
 async fn api_setup(State(app): State<App>) -> Json<chain::SetupState> {
     Json(app.identity.state.lock().await.clone())
 }
@@ -278,7 +280,7 @@ async fn api_me(State(app): State<App>, headers: HeaderMap) -> Response {
                 "locked": fm(-sum("escrow_lock")),
                 "released_to_payee": fm(sum("escrow_release")),
                 "refunded_to_payer": fm(sum("escrow_refund")),
-                "fees_paid": fm(sum("custodian_fee") + sum("adjudicator_fee")),
+                "fees_paid": fm(sum("paymaster_fee") + sum("adjudicator_fee")),
                 "contribution_paid": fm(sum("contribution")),
             });
             let mut links = json!({ "index": format!("{}/v1/agreements/{}", app.cfg.index_origin.trim_end_matches('/'), e.id) });
@@ -289,7 +291,7 @@ async fn api_me(State(app): State<App>, headers: HeaderMap) -> Response {
                 "id": e.id, "state": e.state, "role": role, "counterparty": counterparty,
                 "my_agent": my_agent, "their_agent": their_agent, "adjudicator": e.adjudicator,
                 "price": fm(e.price_minor),
-                "fees": { "custodian": fm(e.custodian_fee_minor), "adjudicator": fm(e.adjudicator_fee_minor) },
+                "fees": { "paymaster": fm(e.paymaster_fee_minor), "adjudicator": fm(e.adjudicator_fee_minor) },
                 "contribution": { "amount": fm(e.contribution_minor), "recipient": e.contribution_recipient },
                 "currency": e.currency, "locked_at": e.locked_at, "settled_at": e.settled_at, "outcome": e.outcome,
                 "money": money, "links": links,
@@ -428,7 +430,7 @@ async fn api_deposit(State(app): State<App>, headers: HeaderMap, Json(body): Jso
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "not_signed_in" }))).into_response();
     };
     if !app.cfg.test_credit {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "test_credit_disabled", "detail": "this custodian offers no self-serve funding" }))).into_response();
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "test_credit_disabled", "detail": "this paymaster offers no self-serve funding" }))).into_response();
     }
     let Some(minor) = browserid_core::device::parse_money_minor(&body.amount).map(|m| m as i64) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "bad_amount" }))).into_response();
@@ -495,7 +497,7 @@ fn escrow_status(e: &escrow::EscrowError) -> StatusCode {
         "reputation_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         "not_found" => StatusCode::NOT_FOUND,
         "already_locked" | "bad_state" => StatusCode::CONFLICT,
-        "bad_request" | "unsupported_currency" | "wrong_custodian" => StatusCode::BAD_REQUEST,
+        "bad_request" | "unsupported_currency" | "wrong_paymaster" => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -563,5 +565,29 @@ async fn escrow_ruling(State(app): State<App>, axum::extract::Path(id): axum::ex
     match escrow::ruling(&app.verify, &app.db, app.publisher.as_ref(), &app.cfg.origin, &id, req).await {
         Ok(e) => Json(escrow::view(&e)).into_response(),
         Err(e) => (escrow_status(&e), Json(e)).into_response(),
+    }
+}
+
+/// The service was called the custodian before 2026-12. If `path` (whose file
+/// name says paymaster) is missing and the same file under the old name is
+/// there, rename it, with SQLite's side files, so a deployed volume keeps its
+/// database and its identity across the rename.
+fn carry_over_old_name(path: &std::path::Path) {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return };
+    if path.exists() || !name.contains("paymaster") {
+        return;
+    }
+    let old = path.with_file_name(name.replace("paymaster", "custodian"));
+    if !old.exists() {
+        return;
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let from = std::path::PathBuf::from(format!("{}{suffix}", old.display()));
+        let to = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+        if from.exists() {
+            if let Err(e) = std::fs::rename(&from, &to) {
+                tracing::warn!("could not rename {} to {}: {e}", from.display(), to.display());
+            }
+        }
     }
 }

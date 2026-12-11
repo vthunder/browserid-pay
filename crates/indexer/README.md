@@ -11,10 +11,10 @@ itself.
 
 | route | answer |
 |---|---|
-| `GET /v1/agreements?party=<identity>` | agreements where the identity is proposer, acceptor, payer, payee, adjudicator or custodian |
+| `GET /v1/agreements?party=<identity>` | agreements where the identity is proposer, acceptor, payer, payee, adjudicator or paymaster |
 | `GET /v1/agreements/<id>` | one agreement |
 | `GET /v1/attestations?subject=<identity>[&type=<type>]` | attestations *about* a subject (the Attestation spec stores them under the issuer; this is the reverse index it delegates to indexers) |
-| `GET /v1/providers/custodians` · `GET /v1/providers/adjudicators` | provider listings (discovery; `/providers/<kind>/<identity>/listing`) |
+| `GET /v1/providers/paymasters` · `GET /v1/providers/adjudicators` | provider listings (discovery; `/providers/<kind>/<identity>/listing`) |
 | `GET /v1/contribution` | `/sys/contribution` |
 | `GET /v1/reputation?subject=<identity>` | **non-normative**: this indexer's subjective counts (distinct issuers per attestation type, agreements by state) |
 | `GET /healthz` | liveness |
@@ -36,7 +36,7 @@ Results are never newer than `state_root` (it is read first on each poll).
 
 An acceptance with no preceding proposal is ignored (dangling paper). *Who*
 wrote a lock or ruling is not checked here — the daemon exposes creators as
-key hashes, not identities; the custodian and adjudicator enforce that on their
+key hashes, not identities; the paymaster and adjudicator enforce that on their
 side (the root policy cannot, see `deploy/GENESIS.md`).
 
 ## Reputation: the scorecard (`/v1/reputation?subject=…`)

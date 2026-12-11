@@ -1,7 +1,7 @@
 // A stub sbo-daemon for the local demo: the read routes the SDK and the judge
 // use (`/v1/object`, `/v1/list`, always with `repo=`), plus `POST /v1/submit`
 // that accepts a signed wire message and stores it — first write wins per
-// (path, id), chain order = arrival order. No signature checks: the custodian
+// (path, id), chain order = arrival order. No signature checks: the paymaster
 // and judge verify presentations themselves; the stub only has to behave
 // like an honest indexer of what was posted.
 import { createServer } from "node:http";
