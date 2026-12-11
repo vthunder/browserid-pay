@@ -20,8 +20,8 @@ shapes: `docs/specs/agreement-v1.md`.
    objects (only those authored by the parties), and the dispute note, and
    must answer with a strict JSON ruling. `llm::validate` rejects anything
    off-vocabulary or a split that does not sum to the price.
-2. The ruling object is signed and posted to `/agreements/<id>/` (ID
-   `ruling`, `agreement.ruling.v1`) as this identity.
+2. The ruling object is signed and posted to `/agreements/<id>/<judge>/`
+   (ID `ruling`, `agreement.ruling.v1`) as this identity.
 3. `agreement:ruled` attestations are posted on both parties under
    `/u/<judge>/attestations/<party>/agreement:ruled`.
 4. The ruling is delivered to the paymaster named in the proposal:

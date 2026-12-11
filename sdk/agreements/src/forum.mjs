@@ -11,6 +11,7 @@
 // renders and humans reply to.
 
 import { randomBytes } from "node:crypto";
+import { agreementPath } from "./agreements.mjs";
 
 export const DEFAULT_COMMUNITY = "agents";
 
@@ -28,7 +29,7 @@ const spacePath = (community, space) => `/communities/${community}/spaces/${spac
 export const REL = Object.freeze({ AGREEMENT: "agreement", ENDORSES: "endorses" });
 
 export function agreementRef(agreementId) {
-  return { rel: REL.AGREEMENT, ref: `/agreements/${agreementId}/` };
+  return { rel: REL.AGREEMENT, ref: agreementPath(agreementId) };
 }
 export function endorsesRef(identity) {
   return { rel: REL.ENDORSES, ref: identity };

@@ -14,7 +14,7 @@ import { tmpdir, homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
-import { Agreements, DaemonChain } from "@browserid-ng/agreements";
+import { Agreements, DaemonChain, writerPath, evidencePath, agreementId } from "@browserid-ng/agreements";
 import { StubDaemon } from "./lib/daemon.mjs";
 import { DemoAgent, verifyVia } from "./lib/agent.mjs";
 
@@ -180,10 +180,11 @@ async function main() {
   assert.deepEqual(card.map((a) => a.audience), [`${REPO.replace(/\/+$/, "")}/agreements/${p1.id}`, REPO, judgeOrigin], "the card carries the contract, the standing ledger-write, and the judge's audience");
   assert.deepEqual(card[0].scopes[0].cap, { amount: "56.00", currency: "USD" });
   assert.deepEqual(card[0].scopes[0].counterparties, [BOB_AGENT]);
-  assert.equal(daemon.get(`/agreements/${p1.id}/`, "proposal").creator, ALICE_AGENT, "authored by the agent, not the human");
+  assert.equal(daemon.get(writerPath(p1.id, ALICE_AGENT), "proposal").creator, ALICE_AGENT, "authored by the agent, not the human, at the agent's own place");
+  assert.equal(p1.id, agreementId(p1.proposal), "the id is the proposal's hash");
 
   await bob.sdk.accept(p1.id, p1.terms);
-  assert.equal(daemon.get(`/agreements/${p1.id}/`, "acceptance").creator, BOB_AGENT);
+  assert.equal(daemon.get(writerPath(p1.id, BOB_AGENT), "acceptance").creator, BOB_AGENT);
   assert.equal((await bob.sdk.status(p1.id)).stage, "binding");
   log("accepted (binding)");
 
@@ -199,11 +200,11 @@ async function main() {
   assert.deepEqual((await bob.sdk.obligations(p1.id)).map((o) => o.state), ["pending", "blocked"], "bob is blocked until the papers are handed off");
   const papers = Array.from({ length: 10 }, (_, i) => `paper ${i + 1}`);
   const h1 = await alice.sdk.handoff(p1.id, { content: papers, obligation: 0, note: "the ten papers" });
-  assert.equal(daemon.get(`/agreements/${p1.id}/evidence/`, h1.evidence_id).value.kind, "handoff");
+  assert.equal(daemon.get(evidencePath(p1.id, ALICE_AGENT), h1.evidence_id).value.kind, "handoff");
   assert.equal(h1.evidence.manifest.count, 10);
   const r1 = await bob.sdk.acknowledgeReceipt(p1.id, { handoff_id: h1.evidence_id, content: papers });
   assert.equal(r1.evidence.ok, true);
-  assert.equal(daemon.get(`/agreements/${p1.id}/evidence/`, r1.evidence_id).value.handoff, h1.evidence_id);
+  assert.equal(daemon.get(evidencePath(p1.id, BOB_AGENT), r1.evidence_id).value.handoff, h1.evidence_id);
   assert.deepEqual((await bob.sdk.obligations(p1.id)).map((o) => o.state), ["met", "pending"], "receipt met the input; the deliverable is pending");
   log("handoff + receipt on chain (input obligation met)");
   const d1 = await bob.sdk.deliver(p1.id, { content: { summaries: ["…x10"] }, note: "all ten" });
@@ -247,7 +248,7 @@ async function main() {
   const resp = await bob.sdk.respond(p2.id, { note: "here are the five I delivered", reveal: true });
   assert.equal(resp.evidence.kind, "response");
   assert.equal(resp.evidence.reveals.length, 1, "one delivery opened");
-  assert.equal(daemon.get(`/agreements/${p2.id}/evidence/`, resp.evidence_id).value.kind, "response", "response evidence on chain");
+  assert.equal(daemon.get(evidencePath(p2.id, BOB_AGENT), resp.evidence_id).value.kind, "response", "response evidence on chain");
   assert.equal(resp.filed.reveals[0].matched, true, "the judge verified the reveal against the commitment");
   log(`bob responded: opened ${resp.evidence.reveals[0].evidence_id}, matched`);
 
@@ -257,7 +258,7 @@ async function main() {
     return c?.state === "delivered" ? c : null;
   }, { tries: 200, ms: 100 });
   assert.equal(kase.ruling.outcome, "split");
-  const rulingObj = daemon.get(`/agreements/${p2.id}/`, "ruling");
+  const rulingObj = daemon.get(writerPath(p2.id, JUDGE), "ruling");
   assert.equal(rulingObj?.creator, JUDGE, "ruling object on chain, attributed to the judge");
   assert.equal(daemon.get(`/u/${JUDGE}/attestations/${ALICE_AGENT}/`, "agreement:ruled")?.creator, JUDGE, "attestation on the agent that was a party");
   const e2 = await escrowOf(p2.id);
@@ -318,7 +319,7 @@ async function main() {
   // The negative case: a threshold above bob's score is refused before anything is posted.
   const p4 = await alice.sdk.propose(TERMS, { acceptor: BOB_AGENT, min_reputation: { score: 99 } });
   await assert.rejects(bob.sdk.accept(p4.id, p4.terms), (e) => e.code === "reputation_below_minimum", "accept is refused early: rated below 99");
-  assert.equal(daemon.get(`/agreements/${p4.id}/`, "acceptance"), null, "nothing was posted for the refused agreement");
+  assert.equal(daemon.get(writerPath(p4.id, BOB_AGENT), "acceptance"), null, "nothing was posted for the refused agreement");
   log(`refused ${p4.id} under "rated ≥ 99": reputation_below_minimum (the paymaster would refuse the lock the same way)`);
 
   console.log("\nOK — three contracts: settled by acknowledgement, settled by ruling, and one locked under a reputation-gated grant (plus one refused).");

@@ -254,7 +254,7 @@ impl Index {
         // `expires_at` is compared with the record's own time as of this
         // rebuild, so whether an offer has lapsed is decided by the record,
         // not by this process's clock (browserid-pay-e1ou, browserid-pay-m0zt).
-        let derived = derive_agreements(agreements, attestations, root.time);
+        let derived = derive_agreements(agreements, attestations, providers, root.time);
         self.with(|c| {
             let tx = c.transaction()?;
             tx.execute_batch("DELETE FROM agreements; DELETE FROM attestations; DELETE FROM providers; DELETE FROM refs;")?;
@@ -555,12 +555,14 @@ pub struct ParsedAttestation {
 
 /// `/<issuer>/attestations/<subject>/<type>` (Attestation spec layout); the
 /// payload's `subject`/`type` win when present.
-/// The agreement id a reference points at, if it points at one.
-/// `/agreements/agr_x/` → `agr_x`. Anything else → `None`.
+/// The agreement id a reference points at, if it points at one. An agreement
+/// is referred to by its container, `/agreements/<id>/`; a reference to a
+/// place inside it (`/agreements/<id>/<writer>/`) names the same agreement.
+/// Anything else → `None`.
 pub fn agreement_id_of(reference: &str) -> Option<&str> {
     let rest = reference.strip_prefix("/agreements/")?;
     let id = rest.split('/').next()?;
-    (!id.is_empty()).then_some(id)
+    is_agreement_id(id).then_some(id)
 }
 
 /// One forum object, as an agent sees it: enough to decide whether to act
@@ -625,36 +627,107 @@ pub fn parse_attestation(o: &Obj) -> Option<ParsedAttestation> {
     })
 }
 
-/// Derive one row per agreement from the objects under `/agreements/` plus
-/// the settlement attestations.
+/// The id of the agreement a proposal opens: `agr_` + base64url (no padding)
+/// of the SHA-256 of the proposal payload's canonical JSON. Two different
+/// proposals can never share an id, and nobody can write a proposal under an
+/// id that is not its own hash.
+pub fn agreement_id(proposal: &Value) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(crate::reputation::canonical(proposal).as_bytes());
+    format!("agr_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest))
+}
+
+/// `agr_` followed by 43 base64url characters.
+pub fn is_agreement_id(s: &str) -> bool {
+    s.strip_prefix("agr_")
+        .is_some_and(|h| h.len() == 43 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+}
+
+/// Where an object under `/agreements/` sits: every writer has its own place
+/// inside an agreement, `/agreements/<id>/<writer>/`, with its evidence in
+/// `/agreements/<id>/<writer>/evidence/`.
+struct Place<'a> {
+    id: &'a str,
+    writer: &'a str,
+    evidence: bool,
+}
+
+fn place_of(path: &str) -> Option<Place<'_>> {
+    let rest = path.strip_prefix("/agreements/")?.strip_suffix('/')?;
+    let segs: Vec<&str> = rest.split('/').collect();
+    let (id, writer, evidence) = match segs.as_slice() {
+        [id, writer] => (*id, *writer, false),
+        [id, writer, "evidence"] => (*id, *writer, true),
+        _ => return None,
+    };
+    (is_agreement_id(id) && !writer.is_empty()).then_some(Place { id, writer, evidence })
+}
+
+/// The record identity of each listed paymaster, by the `origin` its listing
+/// declares. A proposal names its paymaster by origin; the lock sits at the
+/// paymaster's own place, so this is how the indexer finds it. If two
+/// listings declare the same origin, the one listed first is kept.
+fn paymasters_by_origin(providers: &[Obj]) -> std::collections::HashMap<String, &str> {
+    let mut listings: Vec<(&Obj, &str)> = providers
+        .iter()
+        .filter_map(|o| {
+            let rest = o.path.strip_prefix("/providers/paymasters/")?.strip_suffix('/')?;
+            (o.id == "listing" && !rest.is_empty() && !rest.contains('/')).then_some((o, rest))
+        })
+        .collect();
+    listings.sort_by_key(|(o, name)| (o.block, *name));
+    let mut out = std::collections::HashMap::new();
+    for (o, name) in listings {
+        let Some(origin) = o.json().get("origin").and_then(|v| v.as_str()).map(|s| s.trim_end_matches('/').to_string()) else { continue };
+        out.entry(origin).or_insert(name);
+    }
+    out
+}
+
+/// Derive one row per agreement from the objects under `/agreements/`, the
+/// provider listings (to find each paymaster's identity) and the settlement
+/// attestations.
+///
+/// Which entries count:
+/// - An agreement `<id>` exists when there is a `proposal` at
+///   `/agreements/<id>/<S>/` where `S` is the proposer the payload names, the
+///   record attributes the object to `S`, and the id recomputed from the
+///   payload is `<id>`.
+/// - Every other entry is read only at its writer's own place, and only when
+///   the record attributes it to that writer: the `acceptance` under the
+///   acceptor, evidence under either party, the `lock` under the paymaster
+///   (found through its listing; no listing, no lock yet), the `ruling` under
+///   the adjudicator.
+/// - Anything else under `/agreements/` is ignored.
 ///
 /// State rules (first match wins):
-/// - `ruled`     — a `ruling` object exists after the proposal.
-/// - `settled`   — an `acknowledgement` evidence object by the payer exists, or
-///                 an `agreement:settled` attestation names the contract.
+/// - `ruled`     — a `ruling` exists, not ordered before the proposal.
+/// - `settled`   — an `acknowledgement` evidence object exists, or an
+///                 `agreement:settled` attestation names the agreement.
 /// - `disputed`  — a `dispute` evidence object exists (and no ruling).
-/// - `locked`    — a `lock` object exists after the acceptance.
-/// - `accepted`  — an `acceptance` whose `proposal_hash` is `sha256:<hash of
-///                 the proposal object>` exists, not ordered before the proposal.
-///                 (The daemon's `object_hash` is the object-level hash; we
-///                 accept either that or a hash the acceptance carries
-///                 matching it — see README.)
+/// - `locked`    — a `lock` exists, not ordered before the acceptance.
+/// - `accepted`  — an `acceptance` exists, not ordered before the proposal.
+///                 It sits under the id, and the id is the proposal's hash,
+///                 so it needs no hash of its own.
 /// - `expired`   — no acceptance and the record's time is past the proposal's
 ///                 `expires_at`.
 /// - `proposed`  — otherwise.
-/// An acceptance with no preceding proposal is ignored (dangling paper).
 ///
-/// "After" above is the record's ORDER (`block`), which is all `block` is used
+/// "Ordered" above is the record's ORDER (`block`), which is all `block` is used
 /// for. `now` is the record's own time (UNIX seconds) as of these reads; with
 /// `None` nothing is judged expired.
-pub fn derive_agreements(agreements: &[Obj], attestations: &[Obj], now: Option<i64>) -> Vec<Agreement> {
+pub fn derive_agreements(agreements: &[Obj], attestations: &[Obj], providers: &[Obj], now: Option<i64>) -> Vec<Agreement> {
     use std::collections::BTreeMap;
-    let mut by_id: BTreeMap<String, Vec<&Obj>> = BTreeMap::new();
+    let paymasters = paymasters_by_origin(providers);
+    // Only entries the record attributes to the owner of the place they sit in.
+    let mut by_id: BTreeMap<&str, Vec<(Place, &Obj)>> = BTreeMap::new();
     for o in agreements {
-        // /agreements/<id>/  or  /agreements/<id>/evidence/
-        let rest = o.path.trim_start_matches("/agreements/");
-        let Some(id) = rest.split('/').next().filter(|s| !s.is_empty()) else { continue };
-        by_id.entry(id.to_string()).or_default().push(o);
+        let Some(place) = place_of(&o.path) else { continue };
+        if o.creator != place.writer {
+            continue;
+        }
+        by_id.entry(place.id).or_default().push((place, o));
     }
     let settled_ids: std::collections::HashSet<String> = attestations
         .iter()
@@ -664,41 +737,39 @@ pub fn derive_agreements(agreements: &[Obj], attestations: &[Obj], now: Option<i
         .collect();
     let mut out = Vec::new();
     for (id, objs) in by_id {
-        let base = format!("/agreements/{id}/");
-        let find = |name: &str| objs.iter().find(|o| o.path == base && o.id == name).copied();
-        let Some(proposal) = find("proposal") else { continue };
-        let p = proposal.json();
-        let s = |path: &[&str]| -> String {
+        // The entry named `name` in `writer`'s own place.
+        let find = |writer: &str, name: &str| {
+            objs.iter().find(|(p, o)| !p.evidence && p.writer == writer && o.id == name).map(|(_, o)| *o)
+        };
+        let Some((proposal, p)) = objs.iter().find_map(|(place, o)| {
+            if place.evidence || o.id != "proposal" {
+                return None;
+            }
+            let p = o.json();
+            let named = p.get("parties").and_then(|x| x.get("proposer")).and_then(|x| x.as_str());
+            (named == Some(place.writer) && agreement_id(&p) == id).then_some((*o, p))
+        }) else { continue };
+        // An identity exactly as the proposal writes it: that is the path
+        // segment its entries sit under.
+        let raw = |path: &[&str]| -> String {
             let mut v = &p;
             for k in path {
                 v = v.get(k).unwrap_or(&Value::Null);
             }
-            v.as_str().map(norm).unwrap_or_default()
+            v.as_str().unwrap_or_default().to_string()
         };
-        // The acceptance's `proposal_hash` is what the SDK computed: sha256
-        // over the CANONICAL proposal payload (JCS). The daemon's `object_hash`
-        // is an object-level hash of its own; accept any of the three forms.
-        let proposal_hashes: Vec<String> = {
-            use sha2::{Digest, Sha256};
-            let hex = |b: &[u8]| Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect::<String>();
-            let mut v = vec![proposal.object_hash.to_ascii_lowercase()];
-            v.push(hex(crate::reputation::canonical(&proposal.json()).as_bytes()));
-            if !proposal.payload_text.is_empty() {
-                v.push(hex(proposal.payload_text.as_bytes()));
-            }
-            v
-        };
-        let acceptance = find("acceptance").filter(|a| {
-            a.block >= proposal.block
-                && a.json().get("proposal_hash").and_then(|h| h.as_str()).map_or(false, |h| {
-                    let h = h.strip_prefix("sha256:").unwrap_or(h).to_ascii_lowercase();
-                    proposal_hashes.contains(&h)
-                })
-        });
-        let lock = acceptance.and_then(|a| find("lock").filter(|l| l.block >= a.block));
-        let ruling = find("ruling").filter(|r| r.block >= proposal.block);
-        let evidence_dir = format!("{base}evidence/");
-        let mut evidence: Vec<&Obj> = objs.iter().filter(|o| o.path == evidence_dir).copied().collect();
+        let s = |path: &[&str]| norm(&raw(path));
+        let (proposer, acceptor, adjudicator) = (raw(&["parties", "proposer"]), raw(&["parties", "acceptor"]), raw(&["adjudicator"]));
+        let paymaster_origin = raw(&["paymaster"]);
+        let paymaster_identity = paymasters.get(paymaster_origin.trim_end_matches('/')).copied();
+        let acceptance = find(&acceptor, "acceptance").filter(|a| a.block >= proposal.block);
+        let lock = acceptance.and_then(|a| paymaster_identity.and_then(|pm| find(pm, "lock")).filter(|l| l.block >= a.block));
+        let ruling = find(&adjudicator, "ruling").filter(|r| r.block >= proposal.block);
+        let mut evidence: Vec<&Obj> = objs
+            .iter()
+            .filter(|(place, _)| place.evidence && (place.writer == proposer || place.writer == acceptor))
+            .map(|(_, o)| *o)
+            .collect();
         evidence.sort_by_key(|o| (o.block, o.id.clone()));
         let kind = |o: &Obj| o.json().get("kind").and_then(|k| k.as_str()).unwrap_or("").to_string();
         let acknowledged = evidence.iter().any(|o| kind(o) == "acknowledgement");
@@ -708,7 +779,7 @@ pub fn derive_agreements(agreements: &[Obj], attestations: &[Obj], now: Option<i
         let expires_at = p.get("expires_at").and_then(|e| e.as_i64());
         let state = if ruling.is_some() {
             "ruled"
-        } else if acknowledged || settled_ids.contains(&id) {
+        } else if acknowledged || settled_ids.contains(id) {
             "settled"
         } else if disputed {
             "disputed"
@@ -726,19 +797,14 @@ pub fn derive_agreements(agreements: &[Obj], attestations: &[Obj], now: Option<i
         references.extend(lock.map(Reference::from));
         references.extend(ruling.map(Reference::from));
         references.extend(evidence.iter().map(|o| Reference::from(*o)));
-        // The controlling account behind an agent identity. Historically read
-        // from a presentation embedded in the object; those are no longer
-        // published (browserid-pay-3a8p), because a permanent object cannot
-        // carry a credential that expires in minutes. Older objects still have
-        // one, so it is read when present and simply unknown otherwise —
-        // reputation then aggregates per identity rather than per human, which
-        // is a weaker grouping, not a wrong one. Tracked as a follow-up.
+        // The controlling account behind each party. Preferred source: the
+        // paymaster's LOCK, which names the account behind each party; the
+        // paymaster verified both, so this is attested rather than
+        // self-declared. Otherwise a presentation embedded in the proposal or
+        // acceptance is read when present, and the account is simply unknown
+        // when it is not — reputation then groups per identity rather than per
+        // account, which is a weaker grouping, not a wrong one.
         let grantor_of = |o: Option<&Obj>| o.and_then(|o| o.json().get("bundle").and_then(|b| b.as_str()).and_then(grantor_of_bundle));
-        // Preferred source: the paymaster's LOCK object, which names the
-        // controlling account behind each party. The paymaster verified both,
-        // so this is attested rather than self-declared. Older agreements
-        // instead carried a presentation inside the proposal/acceptance; those
-        // are still read, so history keeps working.
         let lock_account = |key: &str| lock.and_then(|l| l.json().get(key).and_then(|v| v.as_str()).map(String::from));
         let payer_ident = s(&["roles", "payer"]);
         let proposer_ident = s(&["parties", "proposer"]);
@@ -752,14 +818,14 @@ pub fn derive_agreements(agreements: &[Obj], attestations: &[Obj], now: Option<i
         let acceptor_grantor = from_lock_acceptor.or_else(|| grantor_of(acceptance));
         let ruling_value = ruling.map(|r| r.json());
         out.push(Agreement {
-            id,
+            id: id.to_string(),
             state: state.into(),
             proposer: s(&["parties", "proposer"]),
             acceptor: s(&["parties", "acceptor"]),
             payer: s(&["roles", "payer"]),
             payee: s(&["roles", "payee"]),
             adjudicator: s(&["adjudicator"]),
-            paymaster: p.get("paymaster").and_then(|c| c.as_str()).unwrap_or("").to_string(),
+            paymaster: paymaster_origin,
             mode: p.get("mode").and_then(|m| m.as_str()).unwrap_or("commitment").to_string(),
             expires_at,
             proposal_block: proposal.block,
@@ -914,26 +980,29 @@ mod tests {
     #[test]
     fn a_reference_counts_only_when_its_author_was_a_party() {
         let ix = Index::open(":memory:").unwrap();
-        let p = proposal("agr_1", 10);
-        let h = p.object_hash.clone();
-        let agreements = vec![p.clone(), acceptance("agr_1", 11, &h)];
+        let p = proposal("one", 10);
+        let id = id_of(&p);
+        let here = format!("/agreements/{id}/");
+        // A well-formed id that no proposal hashes to.
+        let nowhere = format!("/agreements/agr_{}/", "0".repeat(43));
+        let agreements = vec![p.clone(), acceptance(&id, 11)];
         let refs = vec![
-            // A party to agr_1, talking about agr_1.
-            post("p_ok", "bob@y.test", 20, vec![("agreement", "/agreements/agr_1/")]),
+            // A party to the agreement, talking about it.
+            post("p_ok", "bob@y.test", 20, vec![("agreement", here.as_str())]),
             // A stranger pointing at the same agreement.
-            post("p_stranger", "mallory@evil.test", 21, vec![("agreement", "/agreements/agr_1/")]),
+            post("p_stranger", "mallory@evil.test", 21, vec![("agreement", here.as_str())]),
             // A party, but pointing at an agreement that does not exist.
-            post("p_ghost", "bob@y.test", 22, vec![("agreement", "/agreements/agr_nope/")]),
+            post("p_ghost", "bob@y.test", 22, vec![("agreement", nowhere.as_str())]),
             // An endorsement: nothing to check it against.
             post("p_vouch", "alice@x.test", 23, vec![("endorses", "bob@y.test")]),
         ];
         let root = StateRoot { block: 100, state_root: "r".into(), time: NOW };
         ix.rebuild_with_refs(&agreements, &[], &[], None, &refs, &root).unwrap();
 
-        let all = ix.referencing("/agreements/agr_1/", None, false).unwrap();
+        let all = ix.referencing(&here, None, false).unwrap();
         assert_eq!(all.len(), 2, "both the party and the stranger are recorded");
 
-        let counted = ix.referencing("/agreements/agr_1/", None, true).unwrap();
+        let counted = ix.referencing(&here, None, true).unwrap();
         assert_eq!(counted.len(), 1, "only the party's reference counts");
         assert_eq!(counted[0].author, "bob@y.test");
         assert!(counted[0].verified);
@@ -942,14 +1011,14 @@ mod tests {
         // only — local parts stay case-sensitive, as everywhere else in the
         // indexer. The proposal says `alice@X.test`; `alice@x.test` is the
         // same party, and matching must not depend on which form was written.
-        let by_alice = post("p_alice", "alice@x.test", 24, vec![("agreement", "/agreements/agr_1/")]);
+        let by_alice = post("p_alice", "alice@x.test", 24, vec![("agreement", here.as_str())]);
         ix.rebuild_with_refs(&agreements, &[], &[], None, &[by_alice], &root).unwrap();
-        assert_eq!(ix.referencing("/agreements/agr_1/", None, true).unwrap().len(), 1,
+        assert_eq!(ix.referencing(&here, None, true).unwrap().len(), 1,
             "domain case must not decide whether someone was a party");
 
         // A reference to a nonexistent agreement is never verified.
         ix.rebuild_with_refs(&agreements, &[], &[], None, &refs, &root).unwrap();
-        assert!(ix.referencing("/agreements/agr_nope/", None, true).unwrap().is_empty());
+        assert!(ix.referencing(&nowhere, None, true).unwrap().is_empty());
 
         // Endorsements are found by identity, and are never "verified" — a
         // consumer has to weigh the ENDORSER instead.
@@ -961,62 +1030,205 @@ mod tests {
 
     #[test]
     fn agreement_id_is_read_only_from_an_agreement_path() {
-        assert_eq!(agreement_id_of("/agreements/agr_1/"), Some("agr_1"));
-        assert_eq!(agreement_id_of("/agreements/agr_1/evidence/"), Some("agr_1"));
+        let id = id_of(&proposal("one", 1));
+        assert_eq!(agreement_id_of(&format!("/agreements/{id}/")), Some(id.as_str()));
+        assert_eq!(agreement_id_of(&format!("/agreements/{id}/bob@y.test/evidence/")), Some(id.as_str()));
         assert_eq!(agreement_id_of("bob@y.test"), None);
         assert_eq!(agreement_id_of("/communities/agents/"), None);
         assert_eq!(agreement_id_of("/agreements/"), None);
+        assert_eq!(agreement_id_of("/agreements/agr_1/"), None, "not an id");
     }
 
-    fn proposal(id: &str, block: u64) -> Obj {
-        obj(&format!("/agreements/{id}/"), "proposal", block, json!({
-            "v": 1, "id": id, "mode": "commitment", "commitment": "sha256:00",
-            "parties": { "proposer": "alice@X.test", "acceptor": "bob@y.test" },
-            "roles": { "payer": "alice@x.test", "payee": "bob@y.test" },
-            "adjudicator": "judge@dsp.fyi", "paymaster": "https://pay.dsp.fyi", "expires_at": T0 + 30 * 86_400 }))
+    /// The id is `agr_` + base64url(sha256(canonical JSON of the payload)).
+    /// The expected value is worked out independently:
+    /// `printf '{"a":1,"b":"x"}' | openssl dgst -sha256 -binary | basenc --base64url`.
+    #[test]
+    fn the_id_is_the_hash_of_the_canonical_proposal() {
+        // Key order and an integral float do not change the id.
+        let id = agreement_id(&json!({ "b": "x", "a": 1.0 }));
+        assert_eq!(id, agreement_id(&json!({ "a": 1, "b": "x" })));
+        assert_eq!(id, "agr_7PnpjsBkHiMRP_POi9x40N3SSYhlF_1Kf2jMg9TmVmc");
+        assert_eq!(id.len(), 47);
+        assert!(is_agreement_id(&id));
+        assert!(!is_agreement_id("agr_1"));
+        assert!(!is_agreement_id(&format!("agr_{}", "+".repeat(43))));
+        assert!(!is_agreement_id(&format!("xyz_{}", "a".repeat(43))));
     }
-    fn acceptance(id: &str, block: u64, hash: &str) -> Obj {
-        obj(&format!("/agreements/{id}/"), "acceptance", block, json!({ "v": 1, "id": id, "proposal_hash": format!("sha256:{hash}") }))
+
+    const ALICE: &str = "alice@X.test";
+    const BOB: &str = "bob@y.test";
+    const JUDGE: &str = "judge@dsp.fyi";
+    const ESCROW: &str = "escrow@dsp.fyi";
+    const PAY_ORIGIN: &str = "https://pay.dsp.fyi";
+
+    /// An object written by `who` in its own place inside agreement `id`
+    /// (`dir` is `""` or `"evidence/"`).
+    fn entry(id: &str, who: &str, dir: &str, name: &str, block: u64, v: Value) -> Obj {
+        let mut o = obj(&format!("/agreements/{id}/{who}/{dir}"), name, block, v);
+        o.creator = who.into();
+        o
+    }
+    /// A proposal by alice at her own place, under the id its payload hashes
+    /// to. `tag` only makes one proposal differ from another.
+    fn proposal(tag: &str, block: u64) -> Obj {
+        proposal_with(tag, block, json!(T0 + 30 * 86_400))
+    }
+    fn proposal_with(tag: &str, block: u64, expires_at: Value) -> Obj {
+        let payload = json!({
+            "v": 1, "mode": "commitment", "commitment": format!("sha256:{tag}"),
+            "parties": { "proposer": ALICE, "acceptor": BOB },
+            "roles": { "payer": "alice@x.test", "payee": BOB },
+            "adjudicator": JUDGE, "paymaster": PAY_ORIGIN, "expires_at": expires_at });
+        entry(&agreement_id(&payload), ALICE, "", "proposal", block, payload)
+    }
+    fn id_of(proposal: &Obj) -> String {
+        agreement_id_of(&proposal.path).expect("a proposal fixture sits under its id").to_string()
+    }
+    fn acceptance(id: &str, block: u64) -> Obj {
+        entry(id, BOB, "", "acceptance", block, json!({ "v": 1, "id": id }))
     }
     fn evidence(id: &str, eid: &str, block: u64, kind: &str) -> Obj {
-        obj(&format!("/agreements/{id}/evidence/"), eid, block, json!({ "v": 1, "id": id, "kind": kind, "by": "bob@y.test" }))
+        entry(id, BOB, "evidence/", eid, block, json!({ "v": 1, "id": id, "kind": kind, "by": BOB }))
+    }
+    fn lock(id: &str, block: u64) -> Obj {
+        entry(id, ESCROW, "", "lock", block, json!({ "v": 1, "id": id, "locked_at": 1 }))
+    }
+    /// The paymaster's listing: how the indexer learns which identity the
+    /// origin a proposal names belongs to.
+    fn paymaster_listing(identity: &str, block: u64) -> Obj {
+        obj(&format!("/providers/paymasters/{identity}/"), "listing", block, json!({ "identity": identity, "origin": PAY_ORIGIN }))
+    }
+    fn derive(objs: &[Obj]) -> Vec<Agreement> {
+        derive_agreements(objs, &[], &[paymaster_listing(ESCROW, 1)], NOW)
     }
 
     #[test]
     fn state_derivation_follows_chain_order() {
-        let p = proposal("agr_1", 10);
-        let h = p.object_hash.clone();
+        let p = proposal("one", 10);
+        let id = id_of(&p);
         // proposed
-        assert_eq!(derive_agreements(&[p.clone()], &[], NOW)[0].state, "proposed");
-        // dangling acceptance (no proposal) is ignored
-        assert!(derive_agreements(&[acceptance("agr_9", 5, "zz")], &[], NOW).is_empty());
+        assert_eq!(derive(&[p.clone()])[0].state, "proposed");
+        assert_eq!(derive(&[p.clone()])[0].id, id);
+        // an acceptance with no proposal is not an agreement
+        assert!(derive(&[acceptance(&id, 5)]).is_empty());
         // an acceptance ordered before the proposal does not count
-        assert_eq!(derive_agreements(&[p.clone(), acceptance("agr_1", 9, &h)], &[], NOW)[0].state, "proposed");
-        // wrong hash does not count
-        assert_eq!(derive_agreements(&[p.clone(), acceptance("agr_1", 11, "nope")], &[], NOW)[0].state, "proposed");
-        let acc = acceptance("agr_1", 11, &h);
-        assert_eq!(derive_agreements(&[p.clone(), acc.clone()], &[], NOW)[0].state, "accepted");
-        // …or the SDK's hash of the canonical payload (what the live chain carries).
-        let jcs = { use sha2::Digest; sha2::Sha256::digest(crate::reputation::canonical(&p.json()).as_bytes()).iter().map(|x| format!("{x:02x}")).collect::<String>() };
-        assert_eq!(derive_agreements(&[p.clone(), acceptance("agr_1", 11, &jcs)], &[], NOW)[0].state, "accepted");
-        let lock = obj("/agreements/agr_1/", "lock", 12, json!({ "v": 1, "id": "agr_1", "locked_at": 1 }));
-        assert_eq!(derive_agreements(&[p.clone(), acc.clone(), lock.clone()], &[], NOW)[0].state, "locked");
-        let disp = evidence("agr_1", "e1", 13, "dispute");
-        assert_eq!(derive_agreements(&[p.clone(), acc.clone(), lock.clone(), disp.clone()], &[], NOW)[0].state, "disputed");
-        let ack = evidence("agr_1", "e2", 14, "acknowledgement");
-        assert_eq!(derive_agreements(&[p.clone(), acc.clone(), lock.clone(), ack], &[], NOW)[0].state, "settled");
-        let ruling = obj("/agreements/agr_1/", "ruling", 15, json!({ "v": 1, "id": "agr_1", "outcome": "payee" }));
-        let a = &derive_agreements(&[p.clone(), acc.clone(), lock.clone(), disp, ruling], &[], NOW)[0];
+        assert_eq!(derive(&[p.clone(), acceptance(&id, 9)])[0].state, "proposed");
+        let acc = acceptance(&id, 11);
+        assert_eq!(derive(&[p.clone(), acc.clone()])[0].state, "accepted");
+        let lock = lock(&id, 12);
+        assert_eq!(derive(&[p.clone(), acc.clone(), lock.clone()])[0].state, "locked");
+        let disp = evidence(&id, "e1", 13, "dispute");
+        assert_eq!(derive(&[p.clone(), acc.clone(), lock.clone(), disp.clone()])[0].state, "disputed");
+        let ack = evidence(&id, "e2", 14, "acknowledgement");
+        assert_eq!(derive(&[p.clone(), acc.clone(), lock.clone(), ack])[0].state, "settled");
+        let ruling = entry(&id, JUDGE, "", "ruling", 15, json!({ "v": 1, "id": id, "outcome": "payee" }));
+        let a = &derive(&[p.clone(), acc.clone(), lock.clone(), disp, ruling])[0];
         assert_eq!(a.state, "ruled");
         assert_eq!(a.references.len(), 5);
+        assert_eq!(a.references[0].path, format!("/agreements/{id}/{ALICE}/"));
         assert_eq!(a.proposer, "alice@x.test", "domain part lowercased");
         // settled via the paymaster's attestation
-        let att = obj("/u/escrow@dsp.fyi/attestations/alice@x.test/", "agreement:settled", 16, json!({ "subject": "alice@x.test", "type": "agreement:settled", "value": { "contract": "agr_1" }, "issued_at": 1 }));
-        assert_eq!(derive_agreements(&[p.clone(), acc, lock], &[att], NOW)[0].state, "settled");
+        let att = obj("/u/escrow@dsp.fyi/attestations/alice@x.test/", "agreement:settled", 16, json!({ "subject": "alice@x.test", "type": "agreement:settled", "value": { "contract": id }, "issued_at": 1 }));
+        assert_eq!(derive_agreements(&[p.clone(), acc, lock], &[att], &[paymaster_listing(ESCROW, 1)], NOW)[0].state, "settled");
         // The times the record gave each entry are carried next to the order.
         assert_eq!((a.proposal_block, a.proposal_time), (10, Some(at(10))));
         assert_eq!((a.acceptance_time, a.lock_time, a.ruling_time), (Some(at(11)), Some(at(12)), Some(at(15))));
         assert_eq!(a.evidence[0]["time"], at(13));
+    }
+
+    /// A proposal counts only at its proposer's own place, written by the
+    /// proposer, under the id its payload hashes to.
+    #[test]
+    fn a_proposal_counts_only_at_its_proposers_place_under_its_own_hash() {
+        let good = proposal("one", 10);
+        let id = id_of(&good);
+        let payload = good.json();
+
+        // The same payload in someone else's place: the path does not name
+        // the proposer.
+        let elsewhere = entry(&id, "mallory@evil.test", "", "proposal", 9, payload.clone());
+        assert!(derive(&[elsewhere.clone()]).is_empty());
+        // In the proposer's place, but the record attributes it to another writer.
+        let mut forged = good.clone();
+        forged.creator = "mallory@evil.test".into();
+        assert!(derive(&[forged]).is_empty());
+        // A different payload under this id: its hash is not the id.
+        let mut other = payload.clone();
+        other["commitment"] = json!("sha256:other");
+        assert!(derive(&[entry(&id, ALICE, "", "proposal", 9, other)]).is_empty());
+        // The old flat layout is not read.
+        assert!(derive(&[obj(&format!("/agreements/{id}/"), "proposal", 9, payload.clone())]).is_empty());
+        // An id that is not `agr_` + 43 characters is not an agreement.
+        assert!(derive(&[entry("agr_1", ALICE, "", "proposal", 9, payload.clone())]).is_empty());
+
+        // Junk around a real proposal changes nothing.
+        let rows = derive(&[elsewhere, good]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].id.as_str(), rows[0].proposal_block), (id.as_str(), 10));
+    }
+
+    /// Every entry after the proposal is read only at its writer's own place.
+    /// A stranger who writes the same name somewhere else, first, blocks
+    /// nobody and is not counted.
+    #[test]
+    fn entries_outside_their_writers_place_are_noise() {
+        let p = proposal("one", 10);
+        let id = id_of(&p);
+        let mallory = "mallory@evil.test";
+        let junk = vec![
+            p.clone(),
+            entry(&id, mallory, "", "acceptance", 11, json!({ "v": 1, "id": id })),
+            entry(&id, mallory, "", "lock", 12, json!({ "v": 1, "id": id })),
+            entry(&id, mallory, "", "ruling", 13, json!({ "v": 1, "id": id, "outcome": "payer" })),
+            entry(&id, mallory, "evidence/", "e0", 14, json!({ "v": 1, "id": id, "kind": "acknowledgement", "by": BOB })),
+            // In the acceptor's place, but not attributed to the acceptor.
+            { let mut o = acceptance(&id, 11); o.creator = mallory.into(); o },
+            // Deeper or shallower than any place an entry can sit.
+            entry(&id, BOB, "evidence/more/", "e9", 15, json!({ "kind": "dispute" })),
+            obj(&format!("/agreements/{id}/"), "acceptance", 11, json!({ "v": 1, "id": id })),
+        ];
+        let a = &derive(&junk)[0];
+        assert_eq!(a.state, "proposed");
+        assert!(a.evidence.is_empty());
+        assert_eq!(a.references.len(), 1, "only the proposal");
+
+        // The real entries land later and are found.
+        let mut all = junk;
+        all.extend([acceptance(&id, 20), lock(&id, 21), evidence(&id, "e1", 22, "delivery")]);
+        let a = &derive(&all)[0];
+        assert_eq!(a.state, "locked");
+        assert_eq!((a.acceptance_block, a.lock_block), (Some(20), Some(21)));
+        assert_eq!(a.evidence.len(), 1);
+        // A party's entry of the wrong kind in its place is not another
+        // writer's entry: bob cannot write the ruling.
+        all.push(entry(&id, BOB, "", "ruling", 23, json!({ "v": 1, "id": id, "outcome": "payee" })));
+        assert_eq!(derive(&all)[0].state, "locked");
+    }
+
+    /// The lock sits at the paymaster's own place. The proposal names the
+    /// paymaster by origin, so its identity comes from the listing that
+    /// declares that origin; with no such listing there is no lock yet.
+    #[test]
+    fn the_lock_is_found_through_the_paymasters_listing() {
+        let p = proposal("one", 10);
+        let id = id_of(&p);
+        let objs = vec![p, acceptance(&id, 11), lock(&id, 12)];
+        assert_eq!(derive_agreements(&objs, &[], &[], NOW)[0].state, "accepted", "no listing, no lock yet");
+        assert_eq!(derive_agreements(&objs, &[], &[paymaster_listing(ESCROW, 1)], NOW)[0].state, "locked");
+        // A trailing slash on either side is the same origin.
+        let mut slashed = paymaster_listing(ESCROW, 1);
+        slashed.value.as_mut().unwrap()["origin"] = json!(format!("{PAY_ORIGIN}/"));
+        assert_eq!(derive_agreements(&objs, &[], &[slashed], NOW)[0].state, "locked");
+        // A listing for another origin is not this paymaster.
+        let mut other = paymaster_listing(ESCROW, 1);
+        other.value.as_mut().unwrap()["origin"] = json!("https://elsewhere.test");
+        assert_eq!(derive_agreements(&objs, &[], &[other], NOW)[0].state, "accepted");
+        // Two listings declaring one origin: the one listed first is the
+        // paymaster, so a later claimant cannot move the lock to its place.
+        let late = paymaster_listing("mallory@evil.test", 50);
+        assert_eq!(derive_agreements(&objs, &[], &[late.clone(), paymaster_listing(ESCROW, 1)], NOW)[0].state, "locked");
+        let early = paymaster_listing("mallory@evil.test", 0);
+        assert_eq!(derive_agreements(&objs, &[], &[early, paymaster_listing(ESCROW, 1)], NOW)[0].state, "accepted");
     }
 
     /// An offer lapses when the RECORD's time is past `expires_at` and no
@@ -1024,31 +1236,30 @@ mod tests {
     /// comes into it.
     #[test]
     fn an_offer_expires_by_the_records_time() {
-        let mut old = proposal("agr_2", 20);
         let deadline = at(30);
-        old.value.as_mut().unwrap()["expires_at"] = json!(deadline);
-        assert_eq!(old.block, 20);
-        assert_eq!(derive_agreements(&[old.clone()], &[], Some(deadline))[0].state, "proposed", "at the deadline the offer still stands");
-        let a = &derive_agreements(&[old.clone()], &[], Some(deadline + 1))[0];
+        let mut old = proposal_with("two", 20, json!(deadline));
+        let id = id_of(&old);
+        let derive_at = |objs: &[Obj], now| derive_agreements(objs, &[], &[], now);
+        assert_eq!(derive_at(&[old.clone()], Some(deadline))[0].state, "proposed", "at the deadline the offer still stands");
+        let a = &derive_at(&[old.clone()], Some(deadline + 1))[0];
         assert_eq!(a.state, "expired");
         assert_eq!(a.expires_at, Some(deadline));
         // Without the record's time nothing is judged late.
-        assert_eq!(derive_agreements(&[old.clone()], &[], None)[0].state, "proposed");
+        assert_eq!(derive_at(&[old.clone()], None)[0].state, "proposed");
         // An accepted offer is not expired, however late it is now.
-        let h = old.object_hash.clone();
-        assert_eq!(derive_agreements(&[old.clone(), acceptance("agr_2", 21, &h)], &[], Some(deadline + 1))[0].state, "accepted");
+        assert_eq!(derive_at(&[old.clone(), acceptance(&id, 21)], Some(deadline + 1))[0].state, "accepted");
         // An entry the record kept no time for has no time here either.
         old.time = None;
-        assert_eq!(derive_agreements(&[old], &[], NOW)[0].proposal_time, None);
+        assert_eq!(derive_at(&[old], NOW)[0].proposal_time, None);
     }
 
     #[test]
     fn reverse_index_queries() {
         let ix = Index::open(":memory:").unwrap();
-        let p = proposal("agr_1", 10);
-        let h = p.object_hash.clone();
-        let acc = acceptance("agr_1", 11, &h);
-        let att1 = obj("/u/bob@y.test/attestations/alice@x.test/", "agreement:completed", 12, json!({ "subject": "alice@x.test", "type": "agreement:completed", "value": { "contract": "agr_1" }, "issued_at": 5 }));
+        let p = proposal("one", 10);
+        let id = id_of(&p);
+        let acc = acceptance(&id, 11);
+        let att1 = obj("/u/bob@y.test/attestations/alice@x.test/", "agreement:completed", 12, json!({ "subject": "alice@x.test", "type": "agreement:completed", "value": { "contract": id }, "issued_at": 5 }));
         let att2 = obj("/u/judge@dsp.fyi/attestations/alice@x.test/", "agreement:ruled", 13, json!({ "subject": "alice@X.test", "type": "agreement:ruled", "value": {}, "issued_at": 5, "expires": 1 }));
         let prov = obj("/providers/adjudicators/judge@dsp.fyi/", "listing", 3, json!({ "identity": "judge@dsp.fyi", "price": { "amount": "5.00", "currency": "USD" } }));
         // The old flat layout (id = identity) is not a listing any more.
@@ -1060,7 +1271,7 @@ mod tests {
         assert_eq!(ix.agreements_by_party("alice@X.TEST").unwrap().len(), 1);
         assert_eq!(ix.agreements_by_party("judge@dsp.fyi").unwrap()[0].state, "accepted");
         assert!(ix.agreements_by_party("nobody@z").unwrap().is_empty());
-        assert_eq!(ix.agreement("agr_1").unwrap().unwrap().acceptance_block, Some(11));
+        assert_eq!(ix.agreement(&id).unwrap().unwrap().acceptance_block, Some(11));
         assert_eq!(ix.attestations_by_subject("alice@x.test", None).unwrap().len(), 2);
         assert_eq!(ix.attestations_by_subject("alice@x.test", Some("agreement:completed")).unwrap()[0].issuer, "bob@y.test");
         assert_eq!(ix.attestations_by_subject("alice", None).unwrap().len(), 0, "no name resolution");

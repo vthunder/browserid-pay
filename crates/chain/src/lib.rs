@@ -4,6 +4,7 @@
 //! (which holds the repo's TurboDA credentials and refreshes issuer DNSSEC
 //! evidence at write time), and the provider-listing convention.
 
+pub mod agreement;
 pub mod daemon;
 pub mod identity;
 pub mod listing;

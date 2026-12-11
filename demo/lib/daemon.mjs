@@ -1,14 +1,16 @@
 // A stub sbo-daemon for the local demo: the read routes the SDK and the judge
 // use (`/v1/object`, `/v1/list`, always with `repo=`), plus `POST /v1/submit`
 // that accepts a signed wire message and stores it — first write wins per
-// (path, id), record order = arrival order. Each object is given the time it
+// (path, id), record order = arrival order. It applies the record's rule for
+// agreements: a write under `/agreements/` is refused unless it is at
+// `/agreements/<id>/<writer>/…` and comes from that writer. Each object is given the time it
 // arrived (UNIX seconds, the machine's clock) and `GET /v1/head` reports the
 // record's current time, which never runs behind the newest object. No
 // signature checks: the paymaster
 // and judge verify presentations themselves; the stub only has to behave
 // like an honest indexer of what was posted.
 import { createServer } from "node:http";
-import { parseEnvelope, canonicalize } from "@browserid-ng/agreements";
+import { parseEnvelope, canonicalize, agreementWriteAllowed } from "@browserid-ng/agreements";
 import { createHash } from "node:crypto";
 
 const b64uJson = (s) => JSON.parse(Buffer.from(s, "base64url").toString("utf8"));
@@ -20,6 +22,7 @@ export class StubDaemon {
   now() { return (this.lastTime = Math.max(this.lastTime, Math.floor(Date.now() / 1000))); }
 
   put(path, id, value, creator = "sys", schema = null) {
+    if (!agreementWriteAllowed(path, creator)) throw new Error(`policy: ${creator} may not write ${path}`);
     if (this.objects.some((o) => o.path === path && o.id === id)) return false;
     this.objects.push({ path, id, creator, value, content_schema: schema, block: 100 + this.objects.length, time: this.now(), confirmed: true });
     return true;
@@ -42,8 +45,7 @@ export class StubDaemon {
   }
 
   #view(o) {
-    // object_hash mirrors the SDK's proposal_hash (sha256 over the canonical
-    // payload) so the indexer's acceptance ↔ proposal match works in local mode.
+    // object_hash: sha256 over the canonical payload, for readers that want one.
     const object_hash = createHash("sha256").update(typeof o.value === "string" ? o.value : canonicalize(o.value)).digest("hex");
     return { path: o.path, id: o.id, creator: o.creator, value: o.value, payload: o.value, content_schema: o.content_schema, block: o.block, time: o.time, object_hash, confirmed: true };
   }

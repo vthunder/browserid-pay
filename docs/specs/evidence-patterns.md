@@ -15,7 +15,10 @@ Flow: the provider posts `kind: "handoff"` (commitment over the inputs +
 manifest) and sends the inputs off-chain → the receiver posts `kind:
 "receipt"` referencing the handoff's evidence id: `ok: true` when the
 received content hashes to the commitment, `ok: false` + `reason` when it
-does not or nothing usable arrived (contested).
+does not or nothing usable arrived (contested). Each party writes at its own
+place, `/agreements/<id>/<writer>/evidence/`, so the handoff sits under the
+provider and the receipt under the receiver; a reader gathers both parties'
+evidence and orders it by the record.
 
 Reading: a handoff with an `ok` receipt is a delivered input, dated by the
 time the record included the receipt. A handoff with **no receipt** inside the obligation's window is the

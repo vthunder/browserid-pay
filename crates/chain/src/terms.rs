@@ -3,8 +3,8 @@
 //! The terms are one flat object. For the commitment they are read as two
 //! parts, each with its own salt:
 //!
-//! - **money**: `v`, `id`, `salt` (the terms' `money_salt`) and the money
-//!   members below;
+//! - **money**: `v`, `salt` (the terms' `money_salt`) and the money members
+//!   below;
 //! - **rest**: everything else.
 //!
 //! `commitment = H({ "money": H(money), "rest": H(rest) })`, with `H` =
@@ -47,9 +47,7 @@ pub fn hash(v: &Value) -> String {
 /// The money part of flat terms.
 pub fn money_part(terms: &Value) -> Value {
     let mut m = Map::new();
-    for k in ["v", "id"] {
-        if let Some(v) = terms.get(k) { m.insert(k.into(), v.clone()); }
-    }
+    if let Some(v) = terms.get("v") { m.insert("v".into(), v.clone()); }
     if let Some(s) = terms.get("money_salt") { m.insert("salt".into(), s.clone()); }
     for k in MONEY_KEYS {
         if let Some(v) = terms.get(k) { m.insert(k.into(), v.clone()); }
@@ -80,7 +78,7 @@ mod tests {
     use super::*;
 
     fn terms() -> Value {
-        json!({ "v": 1, "id": "agr_t", "salt": "r", "money_salt": "m", "title": "ten summaries",
+        json!({ "v": 1, "salt": "r", "money_salt": "m", "title": "ten summaries",
             "obligations": [{ "by": "b@y", "what": "deliver", "deadline_at": 9 }],
             "price": { "amount": "50.00", "currency": "USD" },
             "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
@@ -92,7 +90,7 @@ mod tests {
     fn the_parts_split_the_terms_and_share_nothing_private() {
         let t = terms();
         let money = money_part(&t);
-        assert_eq!(money, json!({ "v": 1, "id": "agr_t", "salt": "m",
+        assert_eq!(money, json!({ "v": 1, "salt": "m",
             "price": { "amount": "50.00", "currency": "USD" },
             "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
             "contribution": { "recipient": "fund@dsp.fyi", "percentage": 1.5 },
@@ -122,6 +120,6 @@ mod tests {
     /// asserts the same value for the same terms).
     #[test]
     fn the_commitment_matches_the_sdk() {
-        assert_eq!(commitment(&terms()), "sha256:bec43108efac21b98a6058565c97222beeaffb803dc5342d5ed38cc96e615b5c");
+        assert_eq!(commitment(&terms()), "sha256:c90be32819b44614aac34c9df141bb8c68dbc1fbaf38225de01f570c64aa96a3");
     }
 }

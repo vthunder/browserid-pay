@@ -47,7 +47,7 @@ export const MONEY_KEYS = ["price", "fees", "contribution", "latest_deadline_at"
 
 /** `{ money, rest }` for flat terms. */
 export function termsParts(terms) {
-  const money = { v: terms.v, id: terms.id, salt: terms.money_salt };
+  const money = { v: terms.v, salt: terms.money_salt };
   for (const k of MONEY_KEYS) if (terms[k] !== undefined) money[k] = terms[k];
   const rest = { ...terms };
   delete rest.money_salt;
@@ -63,3 +63,17 @@ export function termsCommitment(terms) {
   const { money, rest } = termsParts(terms);
   return combineParts(commitment(money), commitment(rest));
 }
+
+// ---- the agreement's id (agreement-v1, "The id") --------------------------------
+//
+// The id is the hash of the proposal, so two different proposals can never
+// share one and anyone holding a proposal can check it sits under the right id.
+// The proposal payload itself carries no `id` member. Mirrors the Rust services.
+
+/** `agr_` + base64url (no padding) of sha256 over the canonical proposal payload. */
+export function agreementId(proposalPayload) {
+  return "agr_" + createHash("sha256").update(canonicalize(proposalPayload), "utf8").digest("base64url");
+}
+
+/** Is `id` shaped like an agreement id: `agr_` and 43 base64url characters? */
+export const isAgreementId = (id) => typeof id === "string" && /^agr_[A-Za-z0-9_-]{43}$/.test(id);

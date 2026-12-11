@@ -3,6 +3,7 @@
 // them back, and in-process paymaster + judge HTTP servers.
 import { createServer } from "node:http";
 import { KeyPair } from "@browserid-ng/agent";
+import { agreementId } from "../index.mjs";
 
 const b64uJson = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const jwsLike = (claims) => `${b64uJson({ alg: "ML-DSA-44" })}.${b64uJson(claims)}.sig`;
@@ -73,7 +74,8 @@ export async function fakeServers() {
     // paymaster keeps the mapping so it can pay a payee who is offline.
     if (req.url === "/api/escrow/register") return json(200, { registered: true });
     if (req.url === "/api/escrow/lock") {
-      const id = body.proposal.id;
+      // The proposal carries no id: the id is its hash.
+      const id = agreementId(body.proposal);
       escrows.set(id, { id, state: "locked", sealed_terms: body.sealed_terms, price: body.money?.price });
       return json(200, { lock: { v: 1, id, locked_at: 1 }, state: "locked" });
     }

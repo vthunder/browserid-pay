@@ -27,9 +27,9 @@ const p = await me.propose(
     price: { amount: "50.00", currency: "USD" },
     evidence: "delivery commitment + summaries sent off-chain" },
   { acceptor: "bob@y.test" });                      // payer defaults to me; pass payer: "bob@y.test" for "I do Y if you pay X"
-send(bob, p.terms);
+send(bob, p.id, p.terms);                           // p.id = "agr_" + base64url(sha256 of the canonical proposal): derived, not chosen
 
-// 2. accept — bob verifies alice's bundle + cap and the commitment, posts acceptance.
+// 2. accept — bob finds the proposal under the id, checks the terms against its commitment, posts acceptance.
 await bob.accept(p.id, termsFromAlice);
 
 // 3. fund — the payer locks price + fees + contribution at the paymaster.
@@ -53,6 +53,20 @@ a ledger-write warrant (audience = the database, scopes `action:post`,
 `contract:agreement` warrant at the **contract audience**
 `sbo+raw://avail:turing:506/agreements/<id>` with
 `cap = price + fees + contribution` and `counterparties = [the other party]`.
+
+Where things go: each writer has its own place, `/agreements/<id>/<writer>/`
+(`writerPath(id, writer)`), and the record lets only that writer create there.
+The proposal and acceptance sit under their party, evidence under
+`…/<writer>/evidence/`, the lock under the paymaster's identity, the ruling
+under the adjudicator's. A reader takes the proposal only where the writer is
+the proposer it names and the payload hashes to the id (`agreementId(payload)`),
+then reads each other entry only at its writer's place; anything else under
+the id is ignored. Neither the proposal nor the terms carry an `id` member.
+
+Retrying `propose` (for example after an approval): the id comes from the
+payload, so the retry must build the same one. A failed call carries
+`e.resume` (`{ salt, expires_at, default_deadline_at }`); pass those members
+back in the options.
 
 Discovery: paymaster, adjudicator and the suggested contribution come from
 `/providers/paymasters/<identity>/listing`, `/providers/adjudicators/<identity>/listing` and `/sys/contribution`

@@ -1,6 +1,6 @@
 // The five verbs (plus fund and status). Wire shapes: docs/specs/agreement-v1.md.
 import { randomBytes, createHash } from "node:crypto";
-import { canonicalize, commitment, sha256hex, termsParts, termsCommitment } from "./jcs.mjs";
+import { canonicalize, commitment, sha256hex, termsParts, termsCommitment, agreementId, isAgreementId } from "./jcs.mjs";
 import { buildEnvelope, chainKey } from "./envelope.mjs";
 import { seal } from "./seal.mjs";
 import { scopeEntryEq } from "@browserid-ng/agent";
@@ -58,8 +58,23 @@ export function windowSecs(iso) {
 }
 
 export const collectionAudience = (repo = DEFAULTS.repo) => `${repo.replace(/\/+$/, "")}/agreements`;
-export const agreementPath = (id) => `/agreements/${id}/`;
-const newId = () => "agr_" + randomBytes(12).toString("base64url");
+/** Everything about one agreement sits under here; nothing is written here directly. */
+export function agreementPath(id) {
+  if (!isAgreementId(id)) throw new AgreementError("bad_id", `not an agreement id: ${id}`);
+  return `/agreements/${id}/`;
+}
+/**
+ * One writer's own place in an agreement. `writer` is its record identity,
+ * used as one path segment. Only that writer may create here, so an entry is
+ * read at its writer's place and nowhere else: the proposal and acceptance at
+ * their party's, the lock at the paymaster's, the ruling at the adjudicator's.
+ */
+export function writerPath(id, writer) {
+  if (typeof writer !== "string" || !writer || writer.includes("/")) throw new AgreementError("bad_writer", `not a record identity: ${writer}`);
+  return `${agreementPath(id)}${writer}/`;
+}
+/** Where one party's evidence for an agreement goes. */
+export const evidencePath = (id, writer) => `${writerPath(id, writer)}evidence/`;
 const nowS = () => Math.floor(Date.now() / 1000);
 const money = (s) => {
   const m = /^(\d+)(?:\.(\d{1,2}))?$/.exec(String(s ?? ""));
@@ -84,10 +99,13 @@ function listings(objs) {
 // listing object before filtering. A list entry that already carries a
 // payload (the demo's stub daemon) is used as is.
 async function listingsOf(chain, prefix) {
-  const entries = (await chain.list(prefix)).filter((o) => o.id === "listing");
-  const full = await Promise.all(entries.map(async (o) => (o.payload && typeof o.payload === "object") ? o : chain.get(o.path, o.id).catch(() => null)));
-  return listings(full.filter(Boolean));
+  return listings(await withPayloads(chain, (await chain.list(prefix)).filter((o) => o.id === "listing")));
 }
+async function withPayloads(chain, entries) {
+  const full = await Promise.all(entries.map(async (o) => (o.payload && typeof o.payload === "object") ? o : chain.get(o.path, o.id).catch(() => null)));
+  return full.filter(Boolean);
+}
+const sameOrigin = (a, b) => typeof a === "string" && typeof b === "string" && a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
 
 export class AgreementError extends Error {
   constructor(code, message) { super(message ? `${code}: ${message}` : code); this.code = code; }
@@ -339,25 +357,28 @@ export class Agreements {
 
   /**
    * @param {object} terms   { title, description, obligations:[{by,what,deadline}], price:{amount,currency}, fees?:{paymaster,adjudicator}, evidence }
-   * @param {object} o       { acceptor, payer? (default: me), adjudicator?, paymaster?, contribution?, expires_at? (UNIX seconds on the record's clock), mode?, min_reputation?: { indexer?, score, also_counterparty? }, goal? (goal id to attach) }
+   * @param {object} o       { acceptor, payer? (default: me), adjudicator?, paymaster?, contribution?, expires_at? (UNIX seconds on the record's clock), mode?, min_reputation?: { indexer?, score, also_counterparty? }, goal? (goal id to attach), and on a retry the members of `e.resume`: salt, expires_at, default_deadline_at }
    * @returns {{ id, terms, salt, commitment, proposal, sealed_terms, submission }}
    */
   async propose(terms, o) {
     if (!o?.acceptor) throw new Error("acceptor required");
-    // A retry (e.g. after a human approval) must resume the SAME proposal: the
-    // contract warrant is bound to the id. Callers pass `o.id`/`o.salt` back;
-    // any failure carries `e.resume = { id, salt }` for that purpose.
-    const id = o.id || newId();
-    const salt = o.salt || randomBytes(32).toString("base64url");
+    // The id is the hash of the proposal, so a retry (e.g. after a human
+    // approval) reaches the SAME id only by rebuilding the same payload.
+    // Whatever was generated or read off the clock the first time is kept in
+    // `resume`; any failure carries it as `e.resume`, and the caller passes
+    // those members back in `o`.
+    const resume = { salt: o.salt || randomBytes(32).toString("base64url") };
+    if (o.expires_at != null) resume.expires_at = o.expires_at;
+    if (o.default_deadline_at != null) resume.default_deadline_at = o.default_deadline_at;
     try {
-      return await this.#proposeWith(id, salt, terms, o);
+      return await this.#proposeWith(resume, terms, o);
     } catch (e) {
-      if (e && typeof e === "object") e.resume = { id, salt };
+      if (e && typeof e === "object") e.resume = resume;
       throw e;
     }
   }
 
-  async #proposeWith(id, salt, terms, o) {
+  async #proposeWith(resume, terms, o) {
     const disc = await this.discover();
     const adjudicator = o.adjudicator || disc.adjudicators[0];
     const paymaster = o.paymaster || disc.paymasters[0];
@@ -374,31 +395,32 @@ export class Agreements {
     // a deadline when the time the record gave it is not after the deadline.
     // Neither party sets that time, so both derive the same view of it. A
     // default is therefore counted from the record's now, not the local clock.
-    const now = await this.chain.now();
+    if (resume.expires_at == null || resume.default_deadline_at == null) {
+      const now = await this.chain.now();
+      resume.expires_at ??= now + windowSecs(DEFAULT_PROPOSAL_EXPIRY);
+      resume.default_deadline_at ??= now + windowSecs(DEFAULT_OBLIGATION_DEADLINE);
+    }
     const bounded = (terms.obligations || []).map((ob) => (
       ob.kind === "payment" || ob.deadline_at != null
         ? ob
-        : { ...ob, deadline_at: now + windowSecs(DEFAULT_OBLIGATION_DEADLINE) }));
+        : { ...ob, deadline_at: resume.default_deadline_at }));
     // The money part has its own salt, so the paymaster, which is shown that
     // part, cannot guess at the rest from its hash. Derived from `salt` so a
     // resumed proposal needs only the one value back.
+    const salt = resume.salt;
     const money_salt = createHash("sha256").update("agreement.v1 money salt").update(salt).digest("base64url");
     // The latest deadline is stated in the money part: the paymaster sizes the
     // abandonment backstop from it, and must not take one party's word for it.
     const latest = latestDeadline(bounded);
-    const full = { v: 1, id, salt, money_salt, ...terms, obligations: bounded, fees, contribution: contributionOut, ...(latest != null ? { latest_deadline_at: latest } : {}) };
+    // No `id` in the terms: the proposal carries their commitment and the id
+    // is the proposal's hash, so the terms are bound to the agreement already.
+    const full = { v: 1, salt, money_salt, ...terms, obligations: bounded, fees, contribution: contributionOut, ...(latest != null ? { latest_deadline_at: latest } : {}) };
     const com = termsCommitment(full);
     const totalMinor = totalOf(full);
     const currency = full.price.currency;
-    // Obtain the warrants (this is the human's consent card) but do NOT embed
-    // the presentation: a permanent object cannot carry a five-minute
-    // assertion, and it does not need to — the chain attributes this write to
-    // us, which is the same proof (browserid-pay-3a8p).
-    await this.#contractWarrant(id, totalMinor, currency, o.acceptor, adjudicator.origin, o.min_reputation);
-    await this.#registerWithPaymaster(paymaster.origin, id).catch(() => {});
     const mode = o.mode || "commitment";
     const proposal = {
-      v: 1, id, mode,
+      v: 1, mode,
       ...(mode === "public" ? { terms: full } : { commitment: com }),
       parties: { proposer: this.email, acceptor: o.acceptor },
       roles: { payer, payee },
@@ -413,9 +435,18 @@ export class Agreements {
       // can only cap what it can read, and capping adjudication / escrow fees is
       // an ecosystem-health lever. This publishes fee pricing, never deal value.
       fees,
-      expires_at: o.expires_at || now + windowSecs(DEFAULT_PROPOSAL_EXPIRY),
+      expires_at: resume.expires_at,
     };
-    const { submission } = await this.post(agreementPath(id), "proposal", proposal, "agreement.proposal.v1");
+    // The id is known before anything is posted, which is what lets the
+    // per-agreement warrant name it.
+    const id = agreementId(proposal);
+    // Obtain the warrants (this is the human's consent card) but do NOT embed
+    // the presentation: a permanent object cannot carry a five-minute
+    // assertion, and it does not need to — the chain attributes this write to
+    // us, which is the same proof (browserid-pay-3a8p).
+    await this.#contractWarrant(id, totalMinor, currency, o.acceptor, adjudicator.origin, o.min_reputation);
+    await this.#registerWithPaymaster(paymaster.origin, id).catch(() => {});
+    const { submission } = await this.post(writerPath(id, this.email), "proposal", proposal, "agreement.proposal.v1");
     // Attach the goal that motivated this, so the pipeline advances instead of
     // proposing the same thing again on the next tick.
     if (o.goal && this.goals.get(o.goal)) this.updateGoal(o.goal, { agreement: id, state: "running" });
@@ -428,7 +459,7 @@ export class Agreements {
 
   /** `terms` = the full terms the proposer sent off-chain (with salt). */
   async accept(id, terms, { min_reputation } = {}) {
-    const obj = await this.chain.get(agreementPath(id), "proposal");
+    const obj = await this.#readProposal(id);
     if (!obj) throw new AgreementError("no_proposal");
     const p = obj.payload;
     if (p.parties?.acceptor !== this.email) throw new AgreementError("not_acceptor", `proposal names ${p.parties?.acceptor}`);
@@ -436,7 +467,6 @@ export class Agreements {
     const full = p.mode === "public" ? p.terms : terms;
     if (!full) throw new AgreementError("terms_required");
     if (p.mode !== "public" && termsCommitment(full) !== p.commitment) throw new AgreementError("commitment_mismatch");
-    if (full.id !== id) throw new AgreementError("terms_id_mismatch");
     // The money part is all the paymaster sees, so what it says has to agree
     // with the rest: the deadline it states, and the fees and contribution the
     // proposal shows in the clear.
@@ -461,12 +491,12 @@ export class Agreements {
     // human, so this cannot be redirected by the agent — which it could be if
     // the acceptance simply declared an account.
     await this.#registerWithPaymaster(p.paymaster, id);
-    const proposal_hash = "sha256:" + sha256hex(Buffer.from(canonicalize(p)));
-    // No bundle: the chain attributes this acceptance to us. `min_reputation`
-    // travels here because it is OUR requirement of the other side, and this
-    // object is our signed statement of it.
-    const acceptance = { v: 1, id, proposal_hash, ...(min_reputation ? { min_reputation: { indexer: (min_reputation.indexer || this.index).replace(/\/+$/, ""), score: Math.round(Number(min_reputation.score)) } } : {}) };
-    const { submission } = await this.post(agreementPath(id), "acceptance", acceptance, "agreement.acceptance.v1");
+    // No bundle: the chain attributes this acceptance to us. It names no
+    // proposal hash either: it sits under the id, and the id IS that hash.
+    // `min_reputation` travels here because it is OUR requirement of the
+    // other side, and this object is our signed statement of it.
+    const acceptance = { v: 1, id, ...(min_reputation ? { min_reputation: { indexer: (min_reputation.indexer || this.index).replace(/\/+$/, ""), score: Math.round(Number(min_reputation.score)) } } : {}) };
+    const { submission } = await this.post(writerPath(id, this.email), "acceptance", acceptance, "agreement.acceptance.v1");
     this.terms.set(id, { terms: full, salt: full.salt, proposal: p, adjudicator, paymaster: { origin: p.paymaster } });
     return { id, acceptance, submission };
   }
@@ -507,7 +537,7 @@ export class Agreements {
     // no party controls that.
     const ev = { v: 1, id, kind, by: this.email, ...extra };
     const eid = "ev_" + randomBytes(8).toString("base64url");
-    const { submission } = await this.post(`${agreementPath(id)}evidence/`, eid, ev, "agreement.evidence.v1");
+    const { submission } = await this.post(evidencePath(id, this.email), eid, ev, "agreement.evidence.v1");
     return { evidence: ev, evidence_id: eid, submission };
   }
 
@@ -628,8 +658,12 @@ export class Agreements {
    */
   async acknowledgeReceipt(id, { handoff_id, content, contested } = {}) {
     if (!handoff_id) throw new AgreementError("bad_request", "handoff_id required");
-    const h = await this.chain.get(`${agreementPath(id)}evidence/`, handoff_id);
-    if (!h || h.payload?.kind !== "handoff") throw new AgreementError("no_handoff", handoff_id);
+    // The handoff is the other party's entry, so it is looked for among the
+    // evidence each party wrote at its own place.
+    const all = await this.#evidenceOf(id, await this.#proposal(id));
+    const h = all.find((e) => e.id === handoff_id && e.payload?.kind === "handoff" && e.author !== this.email)
+      || all.find((e) => e.id === handoff_id && e.payload?.kind === "handoff");
+    if (!h) throw new AgreementError("no_handoff", handoff_id);
     let ok, reason;
     if (contested) { ok = false; reason = String(contested); }
     else if (content !== undefined) {
@@ -652,8 +686,7 @@ export class Agreements {
     const p = await this.#proposal(id);
     if (!terms && p?.terms) terms = p.terms;
     if (!terms) throw new AgreementError("no_terms", "the private terms are not held locally and the proposal is not public");
-    const path = agreementPath(id);
-    const [lock, evidence, now] = await Promise.all([this.chain.get(path, "lock"), this.chain.list(`${path}evidence/`), this.chain.now()]);
+    const [{ lock, evidence }, now] = await Promise.all([this.#entries(id, p), this.chain.now()]);
     // The payload's own `id` is the AGREEMENT id; the evidence id is the object id.
     const evs = evidence.map((e) => ({ ...e.payload, agreement: e.payload?.id, id: e.id, block: e.block ?? null, time: e.time ?? null }));
     // Timings are fixed by the protocol, not negotiated: a window the proposer
@@ -699,8 +732,8 @@ export class Agreements {
     if (adjudicator?.origin && !this.agent.warrantedAudiences().includes(adjudicator.origin)) {
       await this.obtainWarrant(adjudicator.origin, ["dispute"]);
     }
-    const existing = (await this.chain.list(`${agreementPath(id)}evidence/`))
-      .find((o) => o.payload?.kind === "dispute" && o.payload?.by === this.email);
+    const existing = (await this.#evidenceOf(id, p))
+      .find((o) => o.payload?.kind === "dispute" && o.author === this.email);
     const ev = existing
       ? { evidence: existing.payload, evidence_id: existing.id, submission: null, reused: true }
       : await this.#evidence(id, "dispute", { note });
@@ -746,13 +779,11 @@ export class Agreements {
     } catch {}
     const objs = await this.chain.list("/agreements/").catch(() => []);
     const ids = [];
-    for (const o of objs) {
-      if (o.id !== "proposal") continue;
-      const pr = o.payload || {};
-      const parties = [pr.parties?.proposer, pr.parties?.acceptor];
-      if (!parties.includes(this.email)) continue;
-      const m = /^\/agreements\/([^/]+)\//.exec(o.path || "");
-      if (m) ids.push(m[1]);
+    for (const o of await withPayloads(this.chain, objs.filter((x) => x.id === "proposal"))) {
+      const m = /^\/agreements\/([^/]+)\/([^/]+)\/$/.exec(o.path || "");
+      if (!m || !isProposalOf(o, m[1], m[2])) continue;
+      const parties = [o.payload.parties.proposer, o.payload.parties.acceptor];
+      if (parties.includes(this.email) && !ids.includes(m[1])) ids.push(m[1]);
     }
     return ids;
   }
@@ -886,8 +917,15 @@ export class Agreements {
     const list = ids ?? (await this.mine().catch(() => []));
     let max = 0, count = 0;
     for (const id of list) {
+      // Only the places of the agreement's own writers count: anyone may write
+      // under their own name, and a stranger's noise is not the other side moving.
+      const places = await this.#places(id).catch(() => []);
+      if (!places.length) continue;
       const objs = await this.chain.list(agreementPath(id)).catch(() => []);
-      for (const o of objs) { count++; if (Number.isFinite(o.block)) max = Math.max(max, o.block); }
+      for (const o of objs) {
+        if (!places.some((pl) => o.path?.startsWith(pl))) continue;
+        count++; if (Number.isFinite(o.block)) max = Math.max(max, o.block);
+      }
     }
     return `${max}:${count}`;
   }
@@ -1080,11 +1118,10 @@ export class Agreements {
   }
 
   async status(id) {
-    const path = agreementPath(id);
-    const [proposal, acceptance, lock, ruling, evidence] = await Promise.all([
-      this.chain.get(path, "proposal"), this.chain.get(path, "acceptance"), this.chain.get(path, "lock"),
-      this.chain.get(path, "ruling"), this.chain.list(`${path}evidence/`),
-    ]);
+    const proposal = await this.#readProposal(id);
+    const { acceptance, lock, ruling, evidence } = proposal
+      ? await this.#entries(id, proposal.payload)
+      : { acceptance: null, lock: null, ruling: null, evidence: [] };
     let stage = "none";
     if (proposal) stage = "proposed";
     if (proposal && acceptance && (acceptance.block == null || proposal.block == null || acceptance.block >= proposal.block)) stage = "binding";
@@ -1124,9 +1161,85 @@ export class Agreements {
   async #proposal(id) {
     const st = this.terms.get(id);
     if (st?.proposal) return st.proposal;
-    const obj = await this.chain.get(agreementPath(id), "proposal");
+    const obj = await this.#readProposal(id);
     if (!obj) throw new AgreementError("no_proposal");
     return obj.payload;
+  }
+
+  // ---- reading an agreement off the record ---------------------------------------
+  //
+  // Anyone may write under `/agreements/<id>/<their own identity>/`, so where an
+  // entry sits says who wrote it, and an entry counts only at the place of the
+  // writer entitled to make it. Everything else under the id is noise and is
+  // passed over without error.
+
+  /**
+   * The proposal for `id`: the object with ID `proposal` at a writer's place
+   * where that writer is the proposer the payload names, the record attributes
+   * it to that writer, and the payload hashes to `id`. At most one can exist.
+   */
+  async #readProposal(id) {
+    const root = agreementPath(id);
+    const candidates = (await this.chain.list(root)).filter((o) => o.id === "proposal");
+    for (const o of await withPayloads(this.chain, candidates)) {
+      const writer = (o.path || "").slice(root.length, -1);
+      if (o.path === `${root}${writer}/` && isProposalOf(o, id, writer)) return o;
+    }
+    return null;
+  }
+
+  /**
+   * The record identities a paymaster origin may write under. The proposal
+   * names the paymaster by origin, so its identity comes from its provider
+   * listing. More than one listing may claim an origin; all are returned, in
+   * the record's order.
+   */
+  async #paymasterIdentities(origin) {
+    const o = this.overrides.paymaster;
+    if (o?.identity && sameOrigin(o.origin, origin)) return [o.identity];
+    const list = await listingsOf(this.chain, "/providers/paymasters/").catch(() => []);
+    return list.filter((l) => sameOrigin(l?.origin, origin) && typeof l.identity === "string" && !l.identity.includes("/")).map((l) => l.identity);
+  }
+
+  /** The places whose entries count for this agreement: one per writer. */
+  async #places(id) {
+    const p = await this.#proposal(id);
+    const writers = [p.parties?.proposer, p.parties?.acceptor, p.adjudicator, ...(await this.#paymasterIdentities(p.paymaster))];
+    return [...new Set(writers.filter((w) => typeof w === "string" && w && !w.includes("/")))].map((w) => writerPath(id, w));
+  }
+
+  /** One entry at its writer's own place, attributed to that writer, about this agreement. */
+  async #entryBy(id, writer, oid) {
+    if (typeof writer !== "string" || !writer || writer.includes("/")) return null;
+    const o = await this.chain.get(writerPath(id, writer), oid);
+    return o && o.author === writer && o.payload?.id === id ? o : null;
+  }
+
+  /** Both parties' evidence, each read at its writer's place, in the record's order. */
+  async #evidenceOf(id, p) {
+    const parties = [...new Set([p.parties?.proposer, p.parties?.acceptor].filter((w) => typeof w === "string" && w && !w.includes("/")))];
+    const lists = await Promise.all(parties.map(async (w) => {
+      const at = evidencePath(id, w);
+      const objs = await withPayloads(this.chain, (await this.chain.list(at)).filter((o) => o.path === at));
+      // A party speaks only for itself: an entry saying it is `by` someone else is dropped.
+      return objs.filter((o) => o.author === w && o.payload?.id === id && o.payload?.by === w);
+    }));
+    const order = (o) => o.block ?? Number.MAX_SAFE_INTEGER;
+    return lists.flat().sort((a, b) => order(a) - order(b));
+  }
+
+  /** Acceptance, lock, ruling and evidence for the agreement this proposal opened. */
+  async #entries(id, p) {
+    const [acceptance, ruling, evidence, lock] = await Promise.all([
+      this.#entryBy(id, p.parties?.acceptor, "acceptance"),
+      this.#entryBy(id, p.adjudicator, "ruling"),
+      this.#evidenceOf(id, p),
+      this.#paymasterIdentities(p.paymaster).then(async (ids) => {
+        for (const w of ids) { const o = await this.#entryBy(id, w, "lock"); if (o) return o; }
+        return null;
+      }),
+    ]);
+    return { acceptance, lock, ruling, evidence };
   }
 
   #paymaster(origin, route, body) { return this.#json(`${origin.replace(/\/+$/, "")}${route}`, body); }
@@ -1141,13 +1254,20 @@ export class Agreements {
   }
 }
 
-/** price + fees + contribution, in minor units. */
+/** Is `o` the proposal that opens agreement `id`, written by `writer` at its own place? */
+function isProposalOf(o, id, writer) {
+  const p = o?.payload;
+  if (!p || typeof p !== "object" || p.parties?.proposer !== writer || o.author !== writer) return false;
+  try { return agreementId(p) === id; } catch { return false; }
+}
+
 /** The latest obligation deadline (UNIX seconds), or null when none has one. */
 export function latestDeadline(obligations) {
   const d = (obligations || []).map((o) => o.deadline_at).filter(Number.isFinite);
   return d.length ? Math.max(...d) : null;
 }
 
+/** price + fees + contribution, in minor units. */
 export function totalOf(terms) {
   const price = money(terms.price.amount);
   const fees = money(terms.fees?.paymaster ?? "0") + money(terms.fees?.adjudicator ?? "0");

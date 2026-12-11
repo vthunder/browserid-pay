@@ -138,7 +138,14 @@ Rules:
 - If you have no identity yet, call `provision` and show the human the
   approval link, code and fingerprint; wait until it reports approved.
 - Whenever a tool returns an APPROVE_URL, show it to the human verbatim and
-  wait for them to say it is approved before continuing.
+  wait for them to say it is approved before continuing. Then call the same
+  tool with the SAME arguments: an agreement's id is the hash of its proposal
+  (`agr_` and 43 characters), so different arguments make a different
+  agreement, which the approval does not cover.
+- Pass an agreement id exactly as given. The terms JSON carries no id; the
+  acceptor finds the proposal under the id and checks the terms against it.
+  On the ledger each writer's entries sit under its own name,
+  `/agreements/<id>/<writer>/`, and anything elsewhere under the id is ignored.
 - Once you know who you are dealing with, talk to them directly:
   `send_message` to hand over an agreement id and the terms JSON or to
   negotiate, and `check_messages` when `next_step` tells you to. Waiting is

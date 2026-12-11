@@ -141,6 +141,11 @@ enum Commands {
         daemon: String,
         #[arg(long, default_value = "sbo+raw://avail:turing:506/")]
         repo: String,
+        /// The record identity the key signs as. The proposal is written at
+        /// this identity's own place, `/agreements/<id>/<identity>/`, the only
+        /// place the policy lets it create.
+        #[arg(long, default_value = "sys")]
+        identity: String,
         /// Contribution percentage to claim. The default breaches the 0.01 floor.
         #[arg(long, default_value_t = 0.0)]
         percentage: f64,
@@ -151,6 +156,11 @@ enum Commands {
         /// refused. A junk proposal is left on chain, so use sparingly.
         #[arg(long)]
         expect_accept: bool,
+        /// Probe the other rule instead: submit a compliant proposal under
+        /// SOMEONE ELSE's place and assert the daemon refuses it. Exits
+        /// non-zero if it is accepted.
+        #[arg(long)]
+        squat: bool,
     },
     /// Republish `/sys/contribution` (the suggested contribution and the
     /// policy-enforced minimum). A governed update like `policy-update`; the
@@ -312,13 +322,13 @@ fn pay_policy_layer() -> serde_json::Value {
         "grants": [
             { "to": "*", "can": ["post"], "on": "/providers/paymasters/$user/**" },
             { "to": "*", "can": ["post"], "on": "/providers/adjudicators/$user/**" },
-            { "to": "*", "can": ["create"], "on": "/agreements/**" }
+            { "to": "*", "can": ["create"], "on": "/agreements/*/$user/**" }
         ],
         "restrictions": [
             { "on": "/providers/**", "require": { "schema": "provider.v1", "max_size": 16384 } },
             { "on": "/agreements/**", "require": { "max_size": 65536 } },
             {
-                "on": "/agreements/*/",
+                "on": "/agreements/*/*/",
                 "id": "proposal",
                 "require": { "fields": [
                     { "pointer": "/contribution/fn", "eq": "max" },
@@ -328,6 +338,46 @@ fn pay_policy_layer() -> serde_json::Value {
             }
         ]
     })
+}
+
+/// Canonical JSON (JCS): keys sorted, no whitespace, an integral float
+/// printed as an integer. The same form the SDK and the other crates hash.
+fn canonical(v: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<_> = m.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys.iter().map(|k| format!("{}:{}", serde_json::to_string(k).unwrap(), canonical(&m[*k]))).collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        Value::Number(n) => match n.as_f64() {
+            Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 1e15 => format!("{}", f as i64),
+            _ => n.to_string(),
+        },
+        other => serde_json::to_string(other).unwrap(),
+    }
+}
+
+/// An agreement's id: `agr_` + base64url (no padding) of the SHA-256 of the
+/// proposal payload's canonical JSON.
+fn agreement_id(proposal: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(canonical(proposal).as_bytes());
+    format!("agr_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest))
+}
+
+/// The proposal `policy-probe` writes, and where: at the proposer's own place
+/// under the id the payload hashes to. Returns `(path, payload)`. `probe`
+/// marks it as a probe and makes each run's payload, and so its id, distinct.
+fn probe_proposal(proposer: &str, amount: &str, percentage: f64, probe: u64) -> (String, serde_json::Value) {
+    let proposal = serde_json::json!({
+        "v": 1, "mode": "commitment", "commitment": "sha256:probe", "probe": probe,
+        "parties": { "proposer": proposer },
+        "contribution": { "recipient": "fund@dsp.fyi", "fn": "max", "amount": amount, "percentage": percentage }
+    });
+    (format!("/agreements/{}/{proposer}/", agreement_id(&proposal)), proposal)
 }
 
 fn root_policy(sys: &SigningKey) -> serde_json::Value {
@@ -350,13 +400,15 @@ fn root_policy(sys: &SigningKey) -> serde_json::Value {
             // layout fix, 2026-09-15).
             { "to": "*", "can": ["post"], "on": "/providers/paymasters/$user/**" },
             { "to": "*", "can": ["post"], "on": "/providers/adjudicators/$user/**" },
-            // Agreements: append-only. Any attributed identity may CREATE any
-            // object under an agreement; nothing is ever updated (a second
-            // proposal/acceptance/ruling at the same slot is a no-op under
-            // first-valid-write-wins). Who may accept/rule/lock is decided by
-            // consumers against the parties the proposal names — the policy
-            // language cannot read another object's payload (GENESIS.md).
-            { "to": "*", "can": ["create"], "on": "/agreements/**" },
+            // Agreements: append-only, one place per writer. Inside any
+            // agreement an identity may CREATE only under its own place,
+            // /agreements/<id>/<identity>/, so nobody can write into the place
+            // another party's entry belongs in; nothing is ever updated. Which
+            // places count for an agreement (the proposer's, the acceptor's,
+            // the paymaster's, the adjudicator's) is decided by readers from
+            // the proposal — the policy language cannot read another object's
+            // payload (GENESIS.md).
+            { "to": "*", "can": ["create"], "on": "/agreements/*/$user/**" },
             // Self-authorizing DNSSEC proof refresh (shared sbo fragment).
             dnssec_grant,
             // Governance: only the sys key may install/replace policy.
@@ -365,10 +417,11 @@ fn root_policy(sys: &SigningKey) -> serde_json::Value {
         "restrictions": [
             { "on": "/providers/**", "require": { "schema": "provider.v1", "max_size": 16384 } },
             { "on": "/agreements/**", "require": { "max_size": 65536 } },
-            // The ecosystem contribution floor. Scoped by `id` to the proposal:
-            // an agreement's other objects (acceptance, lock, ruling, evidence)
-            // share the container and carry no contribution, so without the id
-            // this would reject all of them. Requires the object-id + payload-
+            // The ecosystem contribution floor. It applies to the object with
+            // id `proposal` in a writer's place, /agreements/<id>/<writer>/;
+            // the other objects that can sit there (acceptance, lock, ruling)
+            // carry no contribution, so without the id this would reject all
+            // of them. Requires the object-id + payload-
             // field policy features (sbo-pu34) — a daemon older than those
             // IGNORES both fields, silently not enforcing this, so never publish
             // this policy to a chain whose validators have not been upgraded.
@@ -379,7 +432,7 @@ fn root_policy(sys: &SigningKey) -> serde_json::Value {
             // paymaster does the exact arithmetic at lock (it has the price,
             // which is sealed on chain in commitment mode).
             {
-                "on": "/agreements/*/",
+                "on": "/agreements/*/*/",
                 "id": "proposal",
                 "require": { "fields": [
                     { "pointer": "/contribution/fn", "eq": "max" },
@@ -615,31 +668,51 @@ async fn main() -> Result<()> {
             let v = daemon_submit(&daemon, &repo, &wire).await?;
             println!("✓ daemon accepted: {}", serde_json::to_string(&v)?);
         }
-        Commands::PolicyProbe { key_file, daemon, repo, percentage, amount, expect_accept } => {
-            let sys = load_key(&key_file)?;
-            // A path that no real agreement uses, so an accepted probe is
-            // recognizable as one (and means the floor failed).
-            let id = format!("_policyprobe_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs());
-            let proposal = serde_json::json!({
-                "v": 1, "id": id, "mode": "commitment", "commitment": "sha256:probe",
-                "contribution": { "recipient": "fund@dsp.fyi", "fn": "max", "amount": amount, "percentage": percentage }
-            });
-            let payload = serde_json::to_vec(&proposal)?;
+        Commands::PolicyProbe { key_file, daemon, repo, identity, percentage, amount, expect_accept, squat } => {
+            let key = load_key(&key_file)?;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+            if squat {
+                // Someone else's place inside an agreement: the grant covers
+                // only the writer's own, so this must be refused whatever the
+                // payload says. The contribution is compliant, so the floor is
+                // not what refuses it.
+                let (_, proposal) = probe_proposal(&identity, "1.00", 1.0, now);
+                let path = format!("/agreements/{}/nobody@example.com/", agreement_id(&proposal));
+                let wire = signed_object(
+                    &key, &path, "proposal",
+                    "agreement.proposal.v1", "application/json", serde_json::to_vec(&proposal)?, Some(&identity), None, None,
+                );
+                println!("probing a write by {identity} under someone else's place, {path}");
+                match daemon_submit(&daemon, &repo, &wire).await {
+                    Err(e) => println!("✓ refused, as it should be:\n  {e}"),
+                    Ok(v) => {
+                        println!("✗ ACCEPTED — a writer can create outside its own place: {}", serde_json::to_string(&v)?);
+                        println!("  a junk object now exists at {path}proposal");
+                        std::process::exit(1);
+                    }
+                }
+                return Ok(());
+            }
+            let (path, proposal) = probe_proposal(&identity, &amount, percentage, now);
             let wire = signed_object(
-                &sys, &format!("/agreements/{id}/"), "proposal",
-                "agreement.proposal.v1", "application/json", payload, None, None, None,
+                &key, &path, "proposal",
+                "agreement.proposal.v1", "application/json", serde_json::to_vec(&proposal)?, Some(&identity), None, None,
             );
             println!("probing with contribution amount {amount}, percentage {percentage} (floor is 0.01 / 0.01)");
+            println!("  writing as {identity} at {path}");
             match (daemon_submit(&daemon, &repo, &wire).await, expect_accept) {
-                (Err(e), false) => println!("✓ refused, as it should be:\n  {e}"),
+                (Err(e), false) => {
+                    println!("✓ refused, as it should be:\n  {e}");
+                    println!("  (read the reason: a refusal because {identity} may not write at its own place is not the floor working — rerun with --expect-accept to tell them apart)");
+                }
                 (Ok(_), true) => println!("✓ accepted, as it should be — a compliant proposal still writes"),
                 (Ok(v), false) => {
                     println!("✗ ACCEPTED — the contribution floor is NOT being enforced: {}", serde_json::to_string(&v)?);
-                    println!("  a junk proposal now exists at /agreements/{id}/proposal");
+                    println!("  a junk proposal now exists at {path}proposal");
                     std::process::exit(1);
                 }
                 (Err(e), true) => {
-                    println!("✗ REFUSED — the floor is rejecting a COMPLIANT proposal:\n  {e}");
+                    println!("✗ REFUSED — a COMPLIANT proposal at the proposer's own place does not write:\n  {e}");
                     std::process::exit(1);
                 }
             }
@@ -674,5 +747,64 @@ mod tests {
         for m in &messages[info.prefix_len..] {
             assert_eq!(m.owner.as_ref().map(|o| o.as_str()), Some("sys"), "{}{}", m.path, m.id.as_str());
         }
+    }
+
+    /// Both places the policy is defined say the same thing about agreements:
+    /// a writer creates only under its own place, and the contribution floor
+    /// sits on the proposal there.
+    #[test]
+    fn agreements_are_one_place_per_writer_in_both_policies() {
+        use sbo_core::message::Path as SboPath;
+        use sbo_core::policy::{PathPattern, PolicyVars};
+        let sys = SigningKey::generate();
+        for policy in [pay_policy_layer(), root_policy(&sys)] {
+            let on_agreements = |list: &str| -> Vec<serde_json::Value> {
+                policy[list].as_array().unwrap().iter()
+                    .filter(|e| e["on"].as_str().is_some_and(|p| p.starts_with("/agreements/")))
+                    .cloned().collect()
+            };
+            assert_eq!(on_agreements("grants"), vec![serde_json::json!(
+                { "to": "*", "can": ["create"], "on": "/agreements/*/$user/**" }
+            )]);
+            assert_eq!(on_agreements("restrictions"), vec![
+                serde_json::json!({ "on": "/agreements/**", "require": { "max_size": 65536 } }),
+                serde_json::json!({ "on": "/agreements/*/*/", "id": "proposal", "require": { "fields": [
+                    { "pointer": "/contribution/fn", "eq": "max" },
+                    { "pointer": "/contribution/amount", "min": 0.01 },
+                    { "pointer": "/contribution/percentage", "min": 0.01 }
+                ]}}),
+            ]);
+        }
+
+        // What those patterns mean to the matcher the daemon uses.
+        let alice = PolicyVars { user: Some("alice@x.test"), ..Default::default() };
+        let at = |pattern: &str, path: &str| PathPattern::new(pattern).matches(&SboPath::parse(path).unwrap(), &alice);
+        let grant = "/agreements/*/$user/**";
+        assert!(at(grant, "/agreements/agr_x/alice@x.test/"));
+        assert!(at(grant, "/agreements/agr_x/alice@x.test/evidence/"));
+        assert!(!at(grant, "/agreements/agr_x/bob@y.test/"), "not under someone else's place");
+        assert!(!at(grant, "/agreements/agr_x/"), "not in the agreement's own container");
+        let floor = "/agreements/*/*/";
+        assert!(at(floor, "/agreements/agr_x/alice@x.test/"));
+        assert!(!at(floor, "/agreements/agr_x/alice@x.test/evidence/"));
+        assert!(!at(floor, "/agreements/agr_x/"));
+    }
+
+    /// The probe writes at the proposer's own place, under the id its payload
+    /// hashes to, with no `id` in the payload.
+    #[test]
+    fn the_probe_proposal_sits_at_the_proposers_place_under_its_own_hash() {
+        let (path, proposal) = probe_proposal("sys", "0.00", 0.0, 1_765_000_000);
+        let id = agreement_id(&proposal);
+        assert_eq!(path, format!("/agreements/{id}/sys/"));
+        assert!(proposal.get("id").is_none());
+        assert_eq!(proposal["parties"]["proposer"], "sys");
+        assert_eq!(id.len(), 47);
+        assert!(id.starts_with("agr_"));
+        // Worked out independently:
+        // printf '{"a":1,"b":"x"}' | openssl dgst -sha256 -binary | basenc --base64url
+        assert_eq!(agreement_id(&serde_json::json!({ "b": "x", "a": 1.0 })), "agr_7PnpjsBkHiMRP_POi9x40N3SSYhlF_1Kf2jMg9TmVmc");
+        // Another run is another proposal, so another id.
+        assert_ne!(path, probe_proposal("sys", "0.00", 0.0, 1_765_000_001).0);
     }
 }

@@ -94,7 +94,22 @@ export function normalizeView(v) {
 }
 
 /**
- * In-memory record for tests: ordered, first-write-wins per (path,id). It
+ * The record's rule for agreements: each writer has its own place,
+ * `/agreements/<id>/<writer>/…`, and only that writer may create there.
+ * Nothing may be written straight under `/agreements/<id>/`. Paths outside
+ * `/agreements/` are not this rule's business. The in-memory record and the
+ * demo's stub daemon both apply it, so tests meet the same refusal the real
+ * record gives.
+ */
+export function agreementWriteAllowed(path, author) {
+  if (!String(path).startsWith("/agreements/")) return true;
+  const m = /^\/agreements\/[^/]+\/([^/]+)\//.exec(path);
+  return !!m && m[1] === author;
+}
+
+/**
+ * In-memory record for tests: ordered, first-write-wins per (path,id), and a
+ * write under `/agreements/` is refused unless its author owns that place. It
  * keeps its own clock (seconds): each write is given the current time and
  * moves the clock on one second, and `advance(seconds)` moves it further.
  */
@@ -119,15 +134,17 @@ export class MemoryChain {
     const { headers, payload } = parseEnvelope(wire);
     const k = this.#key(headers.Path, headers.ID);
     this.submissions++;
+    const author = headers.Owner || (headers["Auth-Cert"] ? authorFromPresentation(headers["Auth-Cert"]) : headers["Public-Key"]);
+    if (!agreementWriteAllowed(headers.Path, author)) throw new Error(`policy: ${author} may not write ${headers.Path}`);
     if (this.objects.some((o) => this.#key(o.path, o.id) === k)) return `dup-${this.submissions}`; // slot taken: disregarded
     let parsed = payload.toString("utf8");
     try { parsed = JSON.parse(parsed); } catch {}
-    const author = headers.Owner || (headers["Auth-Cert"] ? authorFromPresentation(headers["Auth-Cert"]) : headers["Public-Key"]);
     this.objects.push({ path: headers.Path, id: headers.ID, payload: parsed, author, ...this.#stamp(), headers, raw: null });
     return `sub-${this.submissions}`;
   }
-  /** Put an object directly (fixtures). */
+  /** Put an object directly (fixtures). The agreements rule still applies. */
   put(path, id, payload, author = "sys", { schema = null, related = [] } = {}) {
+    if (!agreementWriteAllowed(path, author)) throw new Error(`policy: ${author} may not write ${path}`);
     this.objects.push({
       path, id, payload, author, ...this.#stamp(),
       headers: schema ? { "Content-Schema": schema } : {},

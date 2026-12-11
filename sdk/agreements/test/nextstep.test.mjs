@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Agreements, MemoryChain, generateSealingKey } from "../index.mjs";
+import { Agreements, MemoryChain, generateSealingKey, writerPath } from "../index.mjs";
 import { FakeAgent, fakeVerify, fakeServers } from "./fakes.mjs";
 
 const REPO = "sbo+raw://avail:turing:506/";
@@ -409,14 +409,21 @@ test("chainFingerprint changes when the counterparty writes, and not otherwise",
   // The signal a relay long poll cannot give. Negotiation is messages, but
   // every transition that matters — accept, fund, deliver, answer — is a chain
   // write, and an agent waiting on one would otherwise sit out its whole wait.
-  const chain = new MemoryChain();
-  const agent = new FakeAgent("alice@x.test");
-  const sdk = new Agreements({ agent, chain, repo: "sbo+raw://avail:turing:506/", verify: fakeVerify, obtainWarrants: agent.obtainAll });
-  chain.put("/agreements/agr_x/", "proposal", { id: "agr_x", parties: { proposer: "alice@x.test", acceptor: "bob@y.test" } });
+  const servers = await fakeServers();
+  try {
+    const w = world(servers);
+    const p = await w.alice.propose(TERMS, { acceptor: "bob@y.test" });
 
-  const before = await sdk.chainFingerprint(["agr_x"]);
-  assert.equal(await sdk.chainFingerprint(["agr_x"]), before, "a quiet chain is stable");
+    const before = await w.alice.chainFingerprint([p.id]);
+    assert.equal(await w.alice.chainFingerprint([p.id]), before, "a quiet chain is stable");
 
-  chain.put("/agreements/agr_x/", "acceptance", { id: "agr_x" }, "bob@y.test");
-  assert.notEqual(await sdk.chainFingerprint(["agr_x"]), before, "bob's acceptance moves it");
+    // A stranger writing under its own name is not the counterparty moving.
+    w.chain.put(writerPath(p.id, "mallory@z.test"), "acceptance", { v: 1, id: p.id }, "mallory@z.test");
+    assert.equal(await w.alice.chainFingerprint([p.id]), before, "noise does not move it");
+
+    await w.bob.accept(p.id, p.terms);
+    assert.notEqual(await w.alice.chainFingerprint([p.id]), before, "bob's acceptance moves it");
+  } finally {
+    await servers.close();
+  }
 });

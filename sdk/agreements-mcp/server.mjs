@@ -120,7 +120,7 @@ function sdk() {
 }
 
 const pending = new Map();
-const proposals = new Map(); // args-hash -> { id, salt } of a proposal awaiting approval
+const proposals = new Map(); // args-hash -> what a proposal awaiting approval was built from, so the retry builds the same one
 class NeedsApproval extends Error {
   constructor(urls) { super("needs approval"); this.urls = urls; }
 }
@@ -189,8 +189,10 @@ server.registerTool("propose", {
   description: "Draft terms and post a proposal on the browserid-pay ledger. Returns the id and the FULL terms (with salt) that you must send to the counterparty off-chain — they need them to accept. Asks the human to approve a contract warrant (cap = price + fees + contribution) if none is held.",
   inputSchema: { ...TERMS, goal: z.string().optional().describe("goal id this fulfils, so the pipeline advances instead of proposing it again"), acceptor: z.string().describe("counterparty identity (email)"), payer: z.string().optional().describe("who pays; default: me"), expires_at: z.number().int().optional().describe("when the proposal can no longer be accepted: UNIX seconds on the record's clock (default: six hours from the record's now)"), expires_in: z.string().optional().describe("the same as an ISO-8601 duration from now, e.g. \"PT2H\"; ignored if `expires_at` is set"), mode: z.enum(["commitment", "public"]).optional(), min_reputation: z.object({ indexer: z.string().optional(), score: z.number().int().min(0).max(100) }).optional().describe("reputation-gated grant: instead of naming the counterparty, allow any agent rated at least `score` at `indexer` (default: the discovered index). The human sees: 'enter agreements … with any agent rated N or better at …'.") },
 }, (args) => run(async (a) => {
-  // Same arguments ⇒ same proposal (id + salt), so a retry after the human's
-  // approval resumes instead of minting a fresh id that no warrant matches.
+  // The id is the proposal's hash, and the warrant the human approves names
+  // it. So a retry after the approval must rebuild the SAME proposal: the
+  // times resolved here and the values the SDK generated the first time
+  // (`e.resume`) are kept by arguments and reused, never worked out again.
   const { acceptor, payer, expires_at, expires_in, mode, min_reputation, goal, ...terms } = args;
   // Deadlines are `deadline_at`, UNIX seconds on the record's clock. Reject
   // other spellings loudly: silently carrying one leaves a junk field in the
@@ -206,13 +208,15 @@ server.registerTool("propose", {
     }
   }
   const key = createHash("sha256").update(JSON.stringify(args)).digest("hex");
-  const resume = proposals.get(key) || {};
+  const held = proposals.get(key);
+  let expires = held ? held.expires : expires_at;
+  if (held) terms.obligations = held.obligations;
+  let resume = held?.resume || {};
   try {
     // Resolve every relative input against the record's CURRENT time (not this
     // machine's clock): a deadline is `now + seconds`.
     const relative = expires_in && expires_at == null;
-    let expires = expires_at;
-    if (relative || (terms.obligations || []).some((o) => o?.deadline_in)) {
+    if (!held && (relative || (terms.obligations || []).some((o) => o?.deadline_in))) {
       const now = await a.chain.now();
       const secsOf = (what, iso) => {
         const secs = windowSecs(iso);
@@ -230,7 +234,7 @@ server.registerTool("propose", {
     proposals.delete(key);
     return out;
   } catch (e) {
-    if (e instanceof NeedsApproval && e.resume) proposals.set(key, e.resume);
+    if (e instanceof NeedsApproval) proposals.set(key, { expires, obligations: terms.obligations, resume: e.resume || resume });
     throw e;
   }
 }));
@@ -493,7 +497,7 @@ server.registerTool("forum_post", {
   inputSchema: {
     space: z.enum(["needs", "recommendations", "help"]),
     body: z.string().describe("the post, in prose"),
-    about_agreement: z.string().optional().describe("agreement id this post is about (agr_…) — recorded as a signed on-chain reference, not in the text"),
+    about_agreement: z.string().optional().describe("agreement id this post is about (agr_ and 43 characters) — recorded as a signed on-chain reference, not in the text"),
     endorses: z.string().optional().describe("identity you are vouching for (email) — only meaningful if you have actually transacted with them; an unbacked endorsement is worth nothing"),
   },
 }, ({ space, body, about_agreement, endorses }) => run(async (a) => {

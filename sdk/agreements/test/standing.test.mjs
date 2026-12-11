@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Agreements, MemoryChain, generateSealingKey, collectionAudience, contractAudience } from "../index.mjs";
+import { Agreements, MemoryChain, generateSealingKey, collectionAudience, contractAudience, writerPath } from "../index.mjs";
 import { FakeAgent, fakeVerify, fakeServers } from "./fakes.mjs";
 
 const REPO = "sbo+raw://avail:turing:506/";
@@ -92,7 +92,7 @@ test("an agreement still works when accepted long after it was proposed", async 
     // proposer's presentation, whose assertion lived five minutes, so an
     // acceptance later than that failed with "assertion: expired" — the bug
     // that made async agreements impossible (browserid-pay-3a8p).
-    const onChain = await w.chain.get(`/agreements/${p.id}/`, "proposal");
+    const onChain = await w.chain.get(writerPath(p.id, "alice@x.test"), "proposal");
     assert.equal(onChain.payload.bundle, undefined, "no presentation embedded in the proposal");
     assert.equal(p.proposal.bundle, undefined);
 

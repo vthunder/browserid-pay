@@ -8,7 +8,8 @@ export interface Terms {
   fees?: { paymaster?: string; adjudicator?: string };
   evidence?: string;
 }
-export interface FullTerms extends Terms { v: 1; id: string; salt: string; money_salt: string; latest_deadline_at?: number; fees: { paymaster: string; adjudicator: string }; contribution: { recipient: string | null; percentage: number } }
+/** The terms carry no id: the proposal carries their commitment, and the agreement id is the proposal's hash. */
+export interface FullTerms extends Terms { v: 1; salt: string; money_salt: string; latest_deadline_at?: number; fees: { paymaster: string; adjudicator: string }; contribution: { recipient: string | null; percentage: number } }
 
 /** `block` is the object's place in the record's order (sort by it, nothing else). `time` is when the record included it (UNIX seconds); null until confirmed. */
 export interface ChainObject { path: string; id: string; payload: any; author: string | null; block: number | null; time: number | null }
@@ -27,7 +28,7 @@ export interface AgreementsOptions {
   obtainWarrant?: (audience: string, scopes: ScopeEntry[]) => Promise<void>;
   onApproveUrl?: (url: string) => void;
   broker?: string;
-  paymaster?: { origin: string; price?: { amount: string; currency: string } };
+  paymaster?: { origin: string; identity?: string; price?: { amount: string; currency: string } };
   adjudicator?: { identity: string; origin?: string; sealing_key?: string; price?: { amount: string; currency: string } };
   contribution?: { recipient: string; percentage: number };
   http?: typeof fetch;
@@ -39,7 +40,8 @@ export class Agreements {
   constructor(o: AgreementsOptions);
   readonly email: string;
   discover(): Promise<{ paymasters: any[]; adjudicators: any[]; contribution: { recipient: string; percentage: number } | null }>;
-  propose(terms: Terms, o: { acceptor: string; payer?: string; adjudicator?: any; paymaster?: any; contribution?: any; expires_at?: number; mode?: "commitment" | "public" }): Promise<{ id: string; terms: FullTerms; salt: string; commitment: string; proposal: any; sealed_terms: string | null; submission: string }>;
+  /** The id is derived from the proposal. A failure carries `e.resume` (`{ salt, expires_at?, default_deadline_at? }`); pass its members back to retry the SAME proposal. */
+  propose(terms: Terms, o: { acceptor: string; payer?: string; adjudicator?: any; paymaster?: any; contribution?: any; expires_at?: number; mode?: "commitment" | "public"; salt?: string; default_deadline_at?: number }): Promise<{ id: string; terms: FullTerms; salt: string; commitment: string; proposal: any; sealed_terms: string | null; submission: string }>;
   accept(id: string, terms?: FullTerms): Promise<{ id: string; acceptance: any; submission: string }>;
   fund(id: string): Promise<any>;
   deliver(id: string, o?: { content?: any; commitment?: string; note?: string; public?: boolean }): Promise<any>;
@@ -50,7 +52,17 @@ export class Agreements {
 }
 
 export function contractAudience(id: string, repo?: string): string;
+/** `/agreements/<id>/`: everything about one agreement. Throws `bad_id` unless `id` is `agr_` + 43 base64url characters. */
 export function agreementPath(id: string): string;
+/** `/agreements/<id>/<writer>/`: one writer's own place; only that writer may create there. */
+export function writerPath(id: string, writer: string): string;
+/** `/agreements/<id>/<writer>/evidence/`. */
+export function evidencePath(id: string, writer: string): string;
+/** `agr_` + base64url(sha256(JCS(proposal payload))), 47 characters. The proposal payload has no `id` member. */
+export function agreementId(proposalPayload: any): string;
+export function isAgreementId(id: unknown): boolean;
+/** The record's rule for `/agreements/`: a write is allowed only at `/agreements/<id>/<author>/…`. */
+export function agreementWriteAllowed(path: string, author: string): boolean;
 export function totalOf(terms: FullTerms | Terms): number;
 export class DaemonChain implements Chain { constructor(o?: { daemon?: string; repo?: string; turbo?: { endpoint?: string; appId?: number; key?: string }; http?: typeof fetch }); get: Chain["get"]; list: Chain["list"]; now: Chain["now"]; submit: Chain["submit"]; repo: string }
 export class MemoryChain implements Chain { constructor(o?: { start?: number }); get: Chain["get"]; list: Chain["list"]; now: Chain["now"]; submit: Chain["submit"]; put(path: string, id: string, payload: any, author?: string): void; /** Move the record's clock forward. */ advance(seconds?: number): this; objects: any[] }

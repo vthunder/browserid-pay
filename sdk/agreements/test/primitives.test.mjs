@@ -35,7 +35,7 @@ test("sealed-mlkem768-v1 fixed vector (shared with the judge's Rust tests)", () 
 test("envelope: canonical header order, hash, signature verifies", () => {
   const kp = KeyPair.generate();
   const { wire, headers } = buildEnvelope({
-    action: "post", path: "/agreements/agr_x/", id: "proposal", payload: Buffer.from('{"v":1}'),
+    action: "post", path: "/agreements/agr_x/alice@x.test/", id: "proposal", payload: Buffer.from('{"v":1}'),
     schema: "agreement.proposal.v1", authCert: "a~b~c~d", publicKeyHex: chainKey(kp.publicKey),
     sign: (b) => kp.signRaw(b),
   });
@@ -63,12 +63,12 @@ test("envelope: canonical header order, hash, signature verifies", () => {
 test("terms commitment: two parts, one value, pinned against the Rust services", async () => {
   const { termsParts, termsCommitment, combineParts } = await import("../src/jcs.mjs");
   // The same terms as crates/chain/src/terms.rs `the_commitment_matches_the_sdk`.
-  const terms = { v: 1, id: "agr_t", salt: "r", money_salt: "m", title: "ten summaries",
+  const terms = { v: 1, salt: "r", money_salt: "m", title: "ten summaries",
     obligations: [{ by: "b@y", what: "deliver", deadline_at: 9 }],
     price: { amount: "50.00", currency: "USD" }, fees: { paymaster: "0.50", adjudicator: "5.00" },
     contribution: { recipient: "fund@dsp.fyi", percentage: 1.5 }, latest_deadline_at: 9, evidence: "ten files" };
   const { money, rest } = termsParts(terms);
-  assert.deepEqual(Object.keys(money).sort(), ["contribution", "fees", "id", "latest_deadline_at", "price", "salt", "v"]);
+  assert.deepEqual(Object.keys(money).sort(), ["contribution", "fees", "latest_deadline_at", "price", "salt", "v"]);
   assert.equal(money.salt, "m");
   assert.equal(rest.salt, "r");
   assert.equal(rest.price, undefined);
@@ -77,5 +77,34 @@ test("terms commitment: two parts, one value, pinned against the Rust services",
   assert.equal(combineParts(commitment(money), commitment(rest)), c);
   assert.notEqual(termsCommitment({ ...terms, title: "eleven" }), c);
   assert.notEqual(termsCommitment({ ...terms, price: { amount: "60.00", currency: "USD" } }), c);
-  assert.equal(c, "sha256:bec43108efac21b98a6058565c97222beeaffb803dc5342d5ed38cc96e615b5c");
+  assert.equal(c, "sha256:c90be32819b44614aac34c9df141bb8c68dbc1fbaf38225de01f570c64aa96a3");
+});
+
+test("agreement id: the proposal's hash, pinned against the Rust services", async () => {
+  const { agreementId, isAgreementId, writerPath, evidencePath, agreementPath } = await import("../index.mjs");
+  const proposal = { v: 1, mode: "commitment", commitment: "sha256:00",
+    parties: { proposer: "a@x.test", acceptor: "b@y.test" }, roles: { payer: "a@x.test", payee: "b@y.test" },
+    adjudicator: "judge@dsp.test", paymaster: "https://pay.dsp.test", expires_at: 1900000000 };
+  const id = agreementId(proposal);
+  assert.equal(id, "agr_0G4ySnPNPTpiCdVKepTqcOO8r9zE_6FXpHB-uDf-O5U");
+  assert.equal(id.length, 47);
+  assert.ok(isAgreementId(id));
+  // Member order does not matter; any change to the payload does.
+  assert.equal(agreementId(Object.fromEntries(Object.entries(proposal).reverse())), id);
+  assert.notEqual(agreementId({ ...proposal, expires_at: 1900000001 }), id);
+  for (const bad of ["agr_x", id.slice(4), id + "A", id.slice(0, -1) + "=", "agr_" + "/".repeat(43), null]) assert.equal(isAgreementId(bad), false, String(bad));
+  assert.equal(writerPath(id, "alice+agent@x.test"), `/agreements/${id}/alice+agent@x.test/`);
+  assert.equal(evidencePath(id, "alice+agent@x.test"), `/agreements/${id}/alice+agent@x.test/evidence/`);
+  assert.throws(() => agreementPath("agr_x"), /bad_id/);
+  assert.throws(() => writerPath(id, "a/b"), /bad_writer/);
+});
+
+test("the agreements rule the test record applies: only the writer, only its own place", async () => {
+  const { agreementWriteAllowed } = await import("../index.mjs");
+  assert.equal(agreementWriteAllowed("/agreements/agr_x/a@x.test/", "a@x.test"), true);
+  assert.equal(agreementWriteAllowed("/agreements/agr_x/a@x.test/evidence/", "a@x.test"), true);
+  assert.equal(agreementWriteAllowed("/agreements/agr_x/a@x.test/", "b@y.test"), false);
+  assert.equal(agreementWriteAllowed("/agreements/agr_x/", "a@x.test"), false);
+  assert.equal(agreementWriteAllowed("/agreements/", "a@x.test"), false);
+  assert.equal(agreementWriteAllowed("/u/a@x.test/", "b@y.test"), true, "other paths are not this rule's business");
 });

@@ -64,11 +64,17 @@ impl Publisher for ChainPublisher {
         // survive in a permanent object (browserid-pay-3a8p), and it is what
         // lets an indexer group reputation by human and spot two agents run by
         // the same account.
+        // The lock goes under the paymaster's own name, where a reader that
+        // knows the agreement's paymaster looks for it.
+        let Some(me) = self.identity.email().await else {
+            tracing::warn!("escrow lock for {contract_id}: not posted (identity not provisioned)");
+            return;
+        };
         let payload = json!({ "v": 1, "id": contract_id, "locked_at": locked_at,
             "payer_account": accounts.0, "payee_account": accounts.1 });
         self.post(
             WriteSpec {
-                path: format!("/agreements/{contract_id}/"),
+                path: chain::agreement::writer_path(contract_id, &me),
                 id: "lock".into(),
                 schema: "agreement.lock.v1".into(),
                 payload: serde_json::to_vec(&payload).expect("lock json"),
@@ -79,10 +85,14 @@ impl Publisher for ChainPublisher {
     }
 
     async fn adjudicator_replaced(&self, contract_id: &str, from: &str, to: &str) {
+        let Some(me) = self.identity.email().await else {
+            tracing::warn!("adjudicator replacement for {contract_id}: not posted (identity not provisioned)");
+            return;
+        };
         let payload = json!({ "v": 1, "id": contract_id, "from": from, "to": to, "at": chrono::Utc::now().timestamp() });
         self.post(
             WriteSpec {
-                path: format!("/agreements/{contract_id}/"),
+                path: chain::agreement::writer_path(contract_id, &me),
                 id: "adjudicator".into(),
                 schema: "agreement.adjudicator.v1".into(),
                 payload: serde_json::to_vec(&payload).expect("adjudicator json"),

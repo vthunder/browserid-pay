@@ -225,7 +225,7 @@ async fn api_dispute(State(app): State<App>, Json(body): Json<DisputeBody>) -> R
         Err(e) => return err(StatusCode::UNAUTHORIZED, format!("verification failed: {e}")),
     };
     let id = body.contract_id.trim().to_string();
-    if !id.starts_with("agr_") || id.len() > 64 {
+    if !chain::agreement::valid_id(&id) {
         return err(StatusCode::BAD_REQUEST, "contract_id");
     }
     if let Ok(Some(c)) = app.cases.get(&id) {
@@ -235,33 +235,29 @@ async fn api_dispute(State(app): State<App>, Json(body): Json<DisputeBody>) -> R
         Ok(t) => t,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    if terms["id"].as_str() != Some(id.as_str()) {
-        return err(StatusCode::BAD_REQUEST, "terms.id does not match contract_id");
-    }
-    let path = format!("/agreements/{id}/");
-    let proposal = match app.reader.get_object(&path, "proposal").await {
+    // The proposal counts only where its proposer wrote it, attributed to
+    // that proposer and hashing to this id. Everything else is then read at
+    // its own writer's place and nowhere else.
+    let proposal = match chain::agreement::find_proposal(app.reader.as_ref(), &id).await {
         Ok(Some(p)) => p,
         Ok(None) => return err(StatusCode::NOT_FOUND, "no proposal on chain"),
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("chain read: {e}")),
     };
-    let acceptance = match app.reader.get_object(&path, "acceptance").await {
-        Ok(Some(a)) => a,
+    let (Some(proposer), Some(acceptor)) = (proposal.value["parties"]["proposer"].as_str(), proposal.value["parties"]["acceptor"].as_str()) else {
+        return err(StatusCode::CONFLICT, "the proposal does not name both parties");
+    };
+    match chain::agreement::read_entry(app.reader.as_ref(), &id, acceptor, "acceptance").await {
+        Ok(Some(_)) => {}
         Ok(None) => return err(StatusCode::NOT_FOUND, "no acceptance on chain"),
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("chain read: {e}")),
-    };
+    }
     let me = app.identity.email().await.unwrap_or_default();
     if proposal.value["adjudicator"].as_str() != Some(me.as_str()) {
         return err(StatusCode::FORBIDDEN, format!("this contract names a different adjudicator (I am {me})"));
     }
-    let parties: Vec<String> = ["proposer", "acceptor"]
-        .iter()
-        .filter_map(|k| proposal.value["parties"][k].as_str().map(String::from))
-        .collect();
+    let parties: Vec<String> = vec![proposer.to_string(), acceptor.to_string()];
     if !parties.contains(&who) {
         return err(StatusCode::FORBIDDEN, "caller is not a party to this contract");
-    }
-    if !parties.contains(&proposal.creator) || !parties.contains(&acceptance.creator) {
-        return err(StatusCode::CONFLICT, "proposal/acceptance authors do not match the named parties");
     }
     // Commitment check: the sealed terms must be the ones the proposal committed to.
     if let Some(c) = proposal.value["commitment"].as_str() {
@@ -270,7 +266,7 @@ async fn api_dispute(State(app): State<App>, Json(body): Json<DisputeBody>) -> R
             return err(StatusCode::BAD_REQUEST, format!("terms do not match the proposal commitment ({got} != {c})"));
         }
     }
-    // Evidence in CHAIN ORDER, which is what the adjudicator is told to read it
+    // Evidence is what each party wrote under its own name, in CHAIN ORDER, which is what the adjudicator is told to read it
     // in (browserid-pay-e1ou). `block` gives the order and nothing else; `time`
     // is when the record included the entry, the only time here no party
     // controls and what a deadline is compared with. Anything time-like inside
@@ -278,15 +274,12 @@ async fn api_dispute(State(app): State<App>, Json(body): Json<DisputeBody>) -> R
     // writes have neither: they have not landed, so they have no place in the
     // order, have met no deadline, and go last, flagged, rather than being
     // silently interleaved.
-    let evidence: Vec<Value> = match app.reader.list_prefix(&format!("{path}evidence/")).await {
-        Ok(v) => {
-            let mut v: Vec<_> = v.into_iter().filter(|o| parties.contains(&o.creator)).collect();
-            v.sort_by_key(|o| (o.block.is_none(), o.block, o.id.clone()));
-            v.into_iter()
-                .map(|o| json!({ "id": o.id, "by": o.creator, "confirmed": o.confirmed,
-                                 "block": o.block, "time": o.time, "object": o.value }))
-                .collect()
-        }
+    let evidence: Vec<Value> = match chain::agreement::read_evidence(app.reader.as_ref(), &id, &[proposer, acceptor]).await {
+        Ok(v) => v
+            .into_iter()
+            .map(|o| json!({ "id": o.id, "by": o.creator, "confirmed": o.confirmed,
+                             "block": o.block, "time": o.time, "object": o.value }))
+            .collect(),
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("chain read: {e}")),
     };
     // The response window runs on the RECORD's clock, not ours: it decides
@@ -367,15 +360,16 @@ async fn api_respond(State(app): State<App>, Path(id): Path<String>, Json(body):
     if case.state != "open" {
         return (StatusCode::CONFLICT, Json(json!({ "error": "not_open", "state": case.state }))).into_response();
     }
-    let path = format!("/agreements/{id}/evidence/");
     let mut reveals = Vec::new();
     for r in body.reveals.iter().take(16) {
-        let ev = match app.reader.get_object(&path, &r.evidence_id).await {
+        // A party can open only its own deliveries, and those are under its
+        // own name.
+        let ev = match chain::agreement::read_evidence_entry(app.reader.as_ref(), &id, &who, &r.evidence_id).await {
             Ok(Some(o)) => o,
-            Ok(None) => return err(StatusCode::BAD_REQUEST, format!("no evidence {} on chain", r.evidence_id)),
+            Ok(None) => return err(StatusCode::BAD_REQUEST, format!("no evidence {} of yours on chain", r.evidence_id)),
             Err(e) => return err(StatusCode::BAD_GATEWAY, format!("chain read: {e}")),
         };
-        if ev.creator != who || ev.value["kind"].as_str() != Some("delivery") {
+        if ev.value["kind"].as_str() != Some("delivery") {
             return err(StatusCode::BAD_REQUEST, format!("{} is not a delivery of yours", r.evidence_id));
         }
         let committed = ev.value["commitment"].as_str().unwrap_or("").to_string();
@@ -516,12 +510,13 @@ async fn rule_and_deliver(app: &App, id: &str) -> anyhow::Result<()> {
     let ruling_v = serde_json::to_value(&ruling)?;
     app.cases.update(id, "ruled", Some(&ruling_v), None, None)?;
 
-    // 1. The ruling object on chain.
+    // 1. The ruling object on chain, under the adjudicator's own name.
+    let me = app.identity.email().await.ok_or_else(|| anyhow::anyhow!("no identity to post the ruling as"))?;
     let wire = app
         .identity
         .sign_write(
             &app.cfg.chain_audience,
-            &WriteSpec { path: format!("/agreements/{id}/"), id: "ruling".into(), schema: "agreement.ruling.v1".into(), payload: serde_json::to_vec(&ruling_v)? },
+            &WriteSpec { path: chain::agreement::writer_path(id, &me), id: "ruling".into(), schema: "agreement.ruling.v1".into(), payload: serde_json::to_vec(&ruling_v)? },
         )
         .await?;
     let sub = app.writer.submit(wire).await?;
@@ -727,8 +722,35 @@ pub(crate) mod tests {
         (app, seal)
     }
 
+    /// The test agreement's proposal: a@x.test proposes to b@y.test, with
+    /// this judge as the adjudicator.
+    pub fn proposal() -> Value {
+        json!({ "v": 1, "mode": "commitment", "commitment": commitment(&terms()),
+            "parties": { "proposer": "a@x.test", "acceptor": "b@y.test" }, "roles": { "payer": "a@x.test", "payee": "b@y.test" },
+            "adjudicator": "judge@dsp.fyi", "paymaster": "https://pay.test", "expires": 0 })
+    }
+
+    /// The test agreement's id: its proposal's hash.
+    pub fn agr() -> String {
+        chain::agreement::agreement_id(&proposal())
+    }
+
+    impl FakeChain {
+        /// The proposal and its acceptance, each under its writer's own name.
+        pub fn put_agreement(&self) {
+            let id = agr();
+            self.put(&chain::agreement::writer_path(&id, "a@x.test"), "proposal", "a@x.test", proposal());
+            self.put(&chain::agreement::writer_path(&id, "b@y.test"), "acceptance", "b@y.test", json!({ "v": 1, "id": id }));
+        }
+        /// One piece of evidence for the test agreement, under its writer's
+        /// own name.
+        pub fn put_evidence(&self, eid: &str, who: &str, value: Value) {
+            self.put(&chain::agreement::evidence_path(&agr(), who), eid, who, value);
+        }
+    }
+
     pub fn terms() -> Value {
-        json!({ "v": 1, "id": "agr_test", "salt": "s", "price": { "amount": "50.00", "currency": "USD" }, "obligations": [], "fees": { "paymaster": "0.50", "adjudicator": "5.00" } })
+        json!({ "v": 1, "salt": "s", "price": { "amount": "50.00", "currency": "USD" }, "obligations": [], "fees": { "paymaster": "0.50", "adjudicator": "5.00" } })
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -736,29 +758,23 @@ pub(crate) mod tests {
         let issuer_kp = KeyPair::generate();
         let chain = Arc::new(FakeChain::new());
         let t = terms();
-        let proposal = json!({ "v": 1, "id": "agr_test", "mode": "commitment", "commitment": commitment(&t),
-            "parties": { "proposer": "a@x.test", "acceptor": "b@y.test" }, "roles": { "payer": "a@x.test", "payee": "b@y.test" },
-            "adjudicator": "judge@dsp.fyi", "paymaster": "https://pay.test", "expires": 0 });
-        chain.objects.lock().unwrap().insert(("/agreements/agr_test/".into(), "proposal".into()),
-            chain::ObjectView { path: "/agreements/agr_test/".into(), id: "proposal".into(), creator: "a@x.test".into(), value: proposal, confirmed: true, block: Some(100), time: Some(T0) });
-        chain.objects.lock().unwrap().insert(("/agreements/agr_test/".into(), "acceptance".into()),
-            chain::ObjectView { path: "/agreements/agr_test/".into(), id: "acceptance".into(), creator: "b@y.test".into(), value: json!({ "v": 1 }), confirmed: true, block: Some(101), time: Some(T0) });
+        chain.put_agreement();
         let (app, seal) = app(&issuer_kp, chain.clone(), json!({ "outcome": "payer", "fee": "escrow", "reasoning": "nothing delivered" })).await;
         let sealed = seal::seal_to(&seal.public_b64(), &serde_json::to_vec(&t).unwrap()).unwrap();
 
         // A stranger is refused.
-        let r = api_dispute(State(app.clone()), Json(DisputeBody { presentation: login_presentation(&issuer_kp, "z@z.test"), contract_id: "agr_test".into(), sealed_terms: sealed.clone(), note: None })).await;
+        let r = api_dispute(State(app.clone()), Json(DisputeBody { presentation: login_presentation(&issuer_kp, "z@z.test"), contract_id: agr(), sealed_terms: sealed.clone(), note: None })).await;
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         // Wrong terms are refused.
-        let bad = seal::seal_to(&seal.public_b64(), br#"{"id":"agr_test","price":{"amount":"1.00","currency":"USD"}}"#).unwrap();
-        let r = api_dispute(State(app.clone()), Json(DisputeBody { presentation: login_presentation(&issuer_kp, "a@x.test"), contract_id: "agr_test".into(), sealed_terms: bad, note: None })).await;
+        let bad = seal::seal_to(&seal.public_b64(), br#"{"price":{"amount":"1.00","currency":"USD"}}"#).unwrap();
+        let r = api_dispute(State(app.clone()), Json(DisputeBody { presentation: login_presentation(&issuer_kp, "a@x.test"), contract_id: agr(), sealed_terms: bad, note: None })).await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         // A party with the right terms is accepted; the case opens with a
         // response window and NO ruling yet.
-        let r = api_dispute(State(app.clone()), Json(DisputeBody { presentation: login_presentation(&issuer_kp, "a@x.test"), contract_id: "agr_test".into(), sealed_terms: sealed.clone(), note: Some("late".into()) })).await;
+        let r = api_dispute(State(app.clone()), Json(DisputeBody { presentation: login_presentation(&issuer_kp, "a@x.test"), contract_id: agr(), sealed_terms: sealed.clone(), note: Some("late".into()) })).await;
         assert_eq!(r.status(), StatusCode::ACCEPTED);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let c = app.cases.get("agr_test").unwrap().unwrap();
+        let c = app.cases.get(&agr()).unwrap().unwrap();
         assert_eq!(c.state, "open");
         assert!(c.ruling.is_none(), "no ruling before the response window");
         // The window ends on the record's clock: its time now plus the window.
@@ -766,7 +782,7 @@ pub(crate) mod tests {
         assert!(c.respond_by > record_now, "window must end after the record's time now");
         assert_eq!(c.respond_by, record_now + app.cfg.response_window_secs);
         // Filing twice conflicts.
-        let r = api_dispute(State(app.clone()), Json(DisputeBody { presentation: login_presentation(&issuer_kp, "b@y.test"), contract_id: "agr_test".into(), sealed_terms: sealed, note: None })).await;
+        let r = api_dispute(State(app.clone()), Json(DisputeBody { presentation: login_presentation(&issuer_kp, "b@y.test"), contract_id: agr(), sealed_terms: sealed, note: None })).await;
         assert_eq!(r.status(), StatusCode::CONFLICT);
     }
 
@@ -789,45 +805,45 @@ mod response_tests {
         let (issuer_kp, chain, app, seal) = open_case(json!({ "outcome": "payee", "fee": "escrow", "reasoning": "opened content matches the terms" })).await;
         // Bob's delivery commitment on chain (content hashed like the SDK does).
         let content = json!({ "summaries": ["one", "two"] });
-        chain.put("/agreements/agr_test/evidence/", "ev_1", "b@y.test", json!({ "v": 1, "id": "agr_test", "kind": "delivery", "by": "b@y.test", "commitment": content_commitment(&content) }));
+        chain.put_evidence("ev_1", "b@y.test", json!({ "v": 1, "id": agr(), "kind": "delivery", "by": "b@y.test", "commitment": content_commitment(&content) }));
         let _ = seal;
         // The disputer cannot respond; a stranger cannot respond.
         for who in ["a@x.test", "z@z.test"] {
-            let r = api_respond(State(app.clone()), Path("agr_test".into()), Json(RespondBody { presentation: login_presentation(&issuer_kp, who), note: None, reveals: vec![] })).await;
+            let r = api_respond(State(app.clone()), Path(agr()), Json(RespondBody { presentation: login_presentation(&issuer_kp, who), note: None, reveals: vec![] })).await;
             assert_eq!(r.status(), StatusCode::FORBIDDEN, "{who}");
         }
         // Bob reveals: matched, then the ruling follows.
-        let r = api_respond(State(app.clone()), Path("agr_test".into()), Json(RespondBody { presentation: login_presentation(&issuer_kp, "b@y.test"), note: Some("all ten".into()), reveals: vec![Reveal { evidence_id: "ev_1".into(), content: content.clone() }] })).await;
+        let r = api_respond(State(app.clone()), Path(agr()), Json(RespondBody { presentation: login_presentation(&issuer_kp, "b@y.test"), note: Some("all ten".into()), reveals: vec![Reveal { evidence_id: "ev_1".into(), content: content.clone() }] })).await;
         assert_eq!(r.status(), StatusCode::ACCEPTED);
         // The ruling is made by a spawned task: wait for it with a generous
         // deadline (a loaded CI box can take well over a second), not a fixed
         // count of short sleeps.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while app.cases.get("agr_test").unwrap().unwrap().ruling.is_none() && std::time::Instant::now() < deadline {
+        while app.cases.get(&agr()).unwrap().unwrap().ruling.is_none() && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let c = app.cases.get("agr_test").unwrap().unwrap();
+        let c = app.cases.get(&agr()).unwrap().unwrap();
         assert_eq!(c.response.as_ref().unwrap()["reveals"][0]["matched"], true);
         assert_eq!(c.response.as_ref().unwrap()["reveals"][0]["content"], content);
         assert_eq!(c.ruling.as_ref().unwrap()["outcome"], "payee");
         // A second response is refused: the case is no longer open.
-        let r = api_respond(State(app.clone()), Path("agr_test".into()), Json(RespondBody { presentation: login_presentation(&issuer_kp, "b@y.test"), note: None, reveals: vec![] })).await;
+        let r = api_respond(State(app.clone()), Path(agr()), Json(RespondBody { presentation: login_presentation(&issuer_kp, "b@y.test"), note: None, reveals: vec![] })).await;
         assert_eq!(r.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_mismatching_reveal_is_recorded_as_such() {
         let (issuer_kp, chain, app, _seal) = open_case(json!({ "outcome": "payer", "fee": "escrow", "reasoning": "reveal did not match" })).await;
-        chain.put("/agreements/agr_test/evidence/", "ev_1", "b@y.test", json!({ "kind": "delivery", "commitment": "sha256:deadbeef" }));
-        let r = api_respond(State(app.clone()), Path("agr_test".into()), Json(RespondBody { presentation: login_presentation(&issuer_kp, "b@y.test"), note: None, reveals: vec![Reveal { evidence_id: "ev_1".into(), content: json!("other") }] })).await;
+        chain.put_evidence("ev_1", "b@y.test", json!({ "kind": "delivery", "commitment": "sha256:deadbeef" }));
+        let r = api_respond(State(app.clone()), Path(agr()), Json(RespondBody { presentation: login_presentation(&issuer_kp, "b@y.test"), note: None, reveals: vec![Reveal { evidence_id: "ev_1".into(), content: json!("other") }] })).await;
         assert_eq!(r.status(), StatusCode::ACCEPTED);
-        let c = app.cases.get("agr_test").unwrap().unwrap();
+        let c = app.cases.get(&agr()).unwrap().unwrap();
         assert_eq!(c.response.as_ref().unwrap()["reveals"][0]["matched"], false);
         assert!(c.response.as_ref().unwrap()["reveals"][0].get("content").is_none());
         // Someone else's evidence cannot be revealed.
         let (issuer_kp2, chain2, app2, _s2) = open_case(json!({ "outcome": "payer", "fee": "escrow", "reasoning": "x" })).await;
-        chain2.put("/agreements/agr_test/evidence/", "ev_a", "a@x.test", json!({ "kind": "delivery", "commitment": "sha256:00" }));
-        let r = api_respond(State(app2.clone()), Path("agr_test".into()), Json(RespondBody { presentation: login_presentation(&issuer_kp2, "b@y.test"), note: None, reveals: vec![Reveal { evidence_id: "ev_a".into(), content: json!("x") }] })).await;
+        chain2.put_evidence("ev_a", "a@x.test", json!({ "kind": "delivery", "commitment": "sha256:00" }));
+        let r = api_respond(State(app2.clone()), Path(agr()), Json(RespondBody { presentation: login_presentation(&issuer_kp2, "b@y.test"), note: None, reveals: vec![Reveal { evidence_id: "ev_a".into(), content: json!("x") }] })).await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -836,15 +852,15 @@ mod response_tests {
         let (_issuer_kp, chain, app, _seal) = open_case(json!({ "outcome": "payer", "fee": "escrow", "reasoning": "no response" })).await;
         // Nothing due yet.
         rule_due_cases(&app).await;
-        assert!(app.cases.get("agr_test").unwrap().unwrap().ruling.is_none());
+        assert!(app.cases.get(&agr()).unwrap().unwrap().ruling.is_none());
         // The record reaches the end of the window exactly: still not passed.
         chain.advance(app.cfg.response_window_secs);
         rule_due_cases(&app).await;
-        assert!(app.cases.get("agr_test").unwrap().unwrap().ruling.is_none(), "a window has passed only once the record is PAST it");
+        assert!(app.cases.get(&agr()).unwrap().unwrap().ruling.is_none(), "a window has passed only once the record is PAST it");
         // One second on, sweep, ruled.
         chain.advance(1);
         rule_due_cases(&app).await;
-        let c = app.cases.get("agr_test").unwrap().unwrap();
+        let c = app.cases.get(&agr()).unwrap().unwrap();
         assert_eq!(c.ruling.as_ref().unwrap()["outcome"], "payer");
         assert!(c.response.is_none());
         // The party listing shows it.
@@ -861,13 +877,17 @@ mod response_tests {
     async fn evidence_reaches_the_judge_in_chain_order_with_times() {
         let (issuer_kp, chain, app, seal) = tests_support::open_case(json!({ "outcome": "payer", "fee": "escrow", "reasoning": "x" })).await;
         // Deliberately not in id order, so passing cannot be an accident of sorting by id.
-        chain.put("/agreements/agr_test/evidence/", "ev_c", "b@y.test", json!({ "kind": "delivery", "at": 1 }));
-        chain.put("/agreements/agr_test/evidence/", "ev_a", "a@x.test", json!({ "kind": "acknowledgement", "at": 2 }));
-        chain.put("/agreements/agr_test/evidence/", "ev_b", "b@y.test", json!({ "kind": "delivery", "at": 3 }));
+        chain.put_evidence("ev_c", "b@y.test", json!({ "kind": "delivery", "at": 1 }));
+        chain.put_evidence("ev_a", "a@x.test", json!({ "kind": "acknowledgement", "at": 2 }));
+        chain.put_evidence("ev_b", "b@y.test", json!({ "kind": "delivery", "at": 3 }));
+        // A stranger's entries under the agreement are not evidence: neither
+        // what it writes under its own name, nor a junk proposal.
+        chain.put(&chain::agreement::evidence_path(&agr(), "z@z.test"), "ev_z", "z@z.test", json!({ "kind": "delivery", "at": 4 }));
+        chain.put(&chain::agreement::writer_path(&agr(), "z@z.test"), "proposal", "z@z.test", json!({ "junk": true }));
         // One still in the mempool.
         chain.objects.lock().unwrap().insert(
-            ("/agreements/agr_test/evidence/".into(), "ev_pending".into()),
-            chain::ObjectView { path: "/agreements/agr_test/evidence/".into(), id: "ev_pending".into(),
+            (chain::agreement::evidence_path(&agr(), "b@y.test"), "ev_pending".into()),
+            chain::ObjectView { path: chain::agreement::evidence_path(&agr(), "b@y.test"), id: "ev_pending".into(),
                 creator: "b@y.test".into(), value: json!({ "kind": "delivery" }), confirmed: false, block: None, time: None });
 
         // Re-open so the case picks up the new evidence.
@@ -876,10 +896,10 @@ mod response_tests {
         let sealed = seal::seal_to(&seal.public_b64(), &serde_json::to_vec(&t).unwrap()).unwrap();
         let r = api_dispute(State(app.clone()), Json(DisputeBody {
             presentation: tests_support::login_presentation(&issuer_kp, "a@x.test"),
-            contract_id: "agr_test".into(), sealed_terms: sealed, note: None })).await;
+            contract_id: agr(), sealed_terms: sealed, note: None })).await;
         assert_eq!(r.status(), StatusCode::ACCEPTED);
 
-        let c = app.cases.get("agr_test").unwrap().unwrap();
+        let c = app.cases.get(&agr()).unwrap().unwrap();
         let ev = c.evidence.as_array().unwrap();
         let ids: Vec<&str> = ev.iter().map(|e| e["id"].as_str().unwrap()).collect();
         assert_eq!(ids, vec!["ev_c", "ev_a", "ev_b", "ev_pending"], "chain order, pending last");
@@ -899,7 +919,7 @@ mod response_tests {
 #[cfg(test)]
 mod tests_support {
     use super::*;
-    pub use super::tests::{login_presentation, FakeChain};
+    pub use super::tests::{agr, login_presentation, FakeChain};
     use browserid_core::KeyPair;
     use std::sync::Arc;
 
@@ -917,20 +937,16 @@ mod tests_support {
         }
     }
 
-    /// A case for agr_test between a@x.test (payer, disputer) and b@y.test,
+    /// A case for the test agreement between a@x.test (payer, disputer) and b@y.test,
     /// opened through `api_dispute`, with the given canned ruling.
     pub async fn open_case(ruling: Value) -> (KeyPair, Arc<FakeChain>, App, seal::SealKey) {
         let issuer_kp = KeyPair::generate();
         let chain = Arc::new(FakeChain::new());
         let t = super::tests::terms();
-        let proposal = json!({ "v": 1, "id": "agr_test", "mode": "commitment", "commitment": commitment(&t),
-            "parties": { "proposer": "a@x.test", "acceptor": "b@y.test" }, "roles": { "payer": "a@x.test", "payee": "b@y.test" },
-            "adjudicator": "judge@dsp.fyi", "paymaster": "https://pay.test", "expires": 0 });
-        chain.put("/agreements/agr_test/", "proposal", "a@x.test", proposal);
-        chain.put("/agreements/agr_test/", "acceptance", "b@y.test", json!({ "v": 1 }));
+        chain.put_agreement();
         let (app, seal) = super::tests::app(&issuer_kp, chain.clone(), ruling).await;
         let sealed = seal::seal_to(&seal.public_b64(), &serde_json::to_vec(&t).unwrap()).unwrap();
-        let r = api_dispute(State(app.clone()), Json(DisputeBody { presentation: login_presentation(&issuer_kp, "a@x.test"), contract_id: "agr_test".into(), sealed_terms: sealed, note: Some("half".into()) })).await;
+        let r = api_dispute(State(app.clone()), Json(DisputeBody { presentation: login_presentation(&issuer_kp, "a@x.test"), contract_id: agr(), sealed_terms: sealed, note: Some("half".into()) })).await;
         assert_eq!(r.status(), StatusCode::ACCEPTED);
         (issuer_kp, chain, app, seal)
     }

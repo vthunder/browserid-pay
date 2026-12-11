@@ -237,8 +237,10 @@ fn money(v: &Value, what: &str) -> Result<i64, EscrowError> {
 #[derive(Deserialize)]
 pub struct LockRequest {
     pub presentation: String,
+    /// The proposal payload, as posted. The agreement's id is its hash, and
+    /// the lock acts on the copy the record holds under that id.
     pub proposal: Value,
-    /// The money part of the terms, opened (agreement-v1, "Terms"): `v`, `id`,
+    /// The money part of the terms, opened (agreement-v1, "Terms"): `v`,
     /// `salt`, `price`, `fees`, `contribution`, `latest_deadline_at`.
     /// Checked against the proposal's commitment together with `rest_hash`,
     /// so the amounts charged are the ones both parties signed. Ignored for a
@@ -263,7 +265,7 @@ pub struct LockRequest {
 /// commitment proposal it is the caller's opened part, accepted only when it
 /// and `rest_hash` hash to the proposal's commitment. For a public proposal it
 /// is read from the terms on the ledger.
-fn agreed_money(id: &str, p: &Value, req: &LockRequest) -> Result<Value, EscrowError> {
+fn agreed_money(p: &Value, req: &LockRequest) -> Result<Value, EscrowError> {
     let money = if let Some(terms) = p.get("terms").filter(|t| t.is_object()) {
         chain::terms::money_part(terms)
     } else {
@@ -280,9 +282,6 @@ fn agreed_money(id: &str, p: &Value, req: &LockRequest) -> Result<Value, EscrowE
         }
         req.money.clone()
     };
-    if money.get("id").and_then(|v| v.as_str()) != Some(id) {
-        return Err(err("terms_mismatch", "the money part is for another agreement"));
-    }
     // Fees and contribution are also in the clear on the proposal, where a
     // chain policy can read them. They must say the same thing.
     for k in ["fees", "contribution"] {
@@ -385,26 +384,27 @@ pub async fn lock(
     reader: &dyn chain::ChainReader,
     req: LockRequest,
 ) -> Result<Escrow, EscrowError> {
-    let id = proposal_str(&req.proposal, &["id"])?.to_string();
-    if !id.starts_with("agr_") || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        return Err(err("bad_request", "proposal.id"));
+    if !req.proposal.is_object() {
+        return Err(err("bad_request", "proposal"));
     }
-    // The LEDGER is the source of truth, not what the caller handed us. Both
-    // objects are read back and their attribution is the proof of who made
-    // them — the same guarantee that made the embedded presentations
-    // redundant. A caller cannot lock against a proposal it invented.
-    let path = format!("/agreements/{id}/");
-    let proposal_obj = reader.get_object(&path, "proposal").await
+    // The agreement's id is the hash of its proposal.
+    let id = chain::agreement::agreement_id(&req.proposal);
+    // The LEDGER is the source of truth, not what the caller handed us. The
+    // proposal counts only where its proposer wrote it, attributed to that
+    // proposer and hashing to this id; the acceptance only where the acceptor
+    // wrote it. A caller cannot lock against a proposal it invented, and
+    // nothing a stranger writes under the agreement stands in for either.
+    let proposal_obj = chain::agreement::find_proposal(reader, &id).await
         .map_err(|e| err("chain_unavailable", e.to_string()))?
         .ok_or_else(|| err("no_proposal", id.clone()))?;
-    let acceptance_obj = reader.get_object(&path, "acceptance").await
-        .map_err(|e| err("chain_unavailable", e.to_string()))?
-        .ok_or_else(|| err("not_accepted", "no acceptance on chain yet"))?;
     let p = &proposal_obj.value;
     let payer = proposal_str(p, &["roles", "payer"])?.to_string();
     let payee = proposal_str(p, &["roles", "payee"])?.to_string();
     let proposer = proposal_str(p, &["parties", "proposer"])?;
     let acceptor = proposal_str(p, &["parties", "acceptor"])?;
+    let acceptance_obj = chain::agreement::read_entry(reader, &id, acceptor, "acceptance").await
+        .map_err(|e| err("chain_unavailable", e.to_string()))?
+        .ok_or_else(|| err("not_accepted", "no acceptance on chain yet"))?;
     let adjudicator = proposal_str(p, &["adjudicator"])?.to_string();
     let paymaster = proposal_str(p, &["paymaster"])?;
     if paymaster.trim_end_matches('/') != origin.trim_end_matches('/') {
@@ -426,18 +426,10 @@ pub async fn lock(
     let grant = contract_grant(&pc.scopes)?;
     // Who made each object is settled by the chain's attribution: the daemon
     // will not accept a write attributed to an identity the writer cannot act
-    // for. So the proposal proves the proposer, the acceptance proves the
-    // acceptor, and neither needs to carry a credential.
-    if proposal_obj.creator != proposer {
-        return Err(err("bad_attribution", format!("proposal was written by {}, not {proposer}", proposal_obj.creator)));
-    }
-    if acceptance_obj.creator != acceptor {
-        return Err(err("bad_attribution", format!("acceptance was written by {}, not {acceptor}", acceptance_obj.creator)));
-    }
-    // No proposal-hash check: the proposal is read from the chain, and a
-    // (path, id) slot holds exactly one first-valid write, so there is no other
-    // version for the acceptance to have referenced. The hash mattered only
-    // while the caller supplied the proposal.
+    // for. Both reads above required it, so the proposal proves the proposer,
+    // the acceptance proves the acceptor, and neither needs to carry a
+    // credential. The acceptance sits under the id, which is the proposal's
+    // hash, so it can only be an acceptance of this proposal.
     // The payee's account: the human behind the accepting identity. Resolved
     // from a warrant this paymaster has already recorded for them — which is
     // the same as saying they must have an account here to be paid into.
@@ -476,7 +468,7 @@ pub async fn lock(
         }
     }
     let reputation_seen = if seen.is_empty() { None } else { Some(Value::Object(seen).to_string()) };
-    let agreed = agreed_money(&id, p, &req)?;
+    let agreed = agreed_money(p, &req)?;
     let null = Value::Null;
     let price = money(agreed.get("price").unwrap_or(&null), "price")?;
     let fees = agreed.get("fees").unwrap_or(&null);
@@ -567,6 +559,9 @@ pub struct RegisterRequest {
 /// the payee can be paid later without presenting anything (their consent by
 /// then is the attributed acceptance on chain). Idempotent.
 pub async fn register(verify: &Verify, db: &Db, req: RegisterRequest) -> Result<Value, EscrowError> {
+    if req.agreement.as_deref().is_some_and(|id| !chain::agreement::valid_id(id)) {
+        return Err(err("bad_request", "agreement"));
+    }
     let audience = req.agreement.as_deref().map(contract_audience).unwrap_or_else(|| COLLECTION_AUDIENCE.to_string());
     let c = caller_for_contract(verify, &audience, &req.presentation).await?;
     let grant = contract_grant(&c.scopes)?;
@@ -701,8 +696,9 @@ pub async fn replace_adjudicator(
         return Err(err("ruling_window_open", format!("{} has until {until}", e.adjudicator)));
     }
 
-    // Both parties' nominations, read off the ledger and attributed by it.
-    let objs = reader.list_prefix(&format!("/agreements/{id}/evidence/")).await
+    // Both parties' nominations, read off the ledger: each party's own
+    // evidence, attributed to that party, in the record's order.
+    let objs = chain::agreement::read_evidence(reader, id, &[&e.payer, &e.payee]).await
         .map_err(|x| err("chain_unavailable", x.to_string()))?;
     let nomination = |who: &str| -> Option<String> {
         objs.iter()
@@ -1041,6 +1037,8 @@ pub(crate) mod tests {
     use chrono::Duration;
 
     const ORIGIN: &str = "https://pay.test";
+    const ALICE: &str = "alice+agent@x.test";
+    const BOB: &str = "bob+agent@y.test";
     const ISSUER: &str = "idp.test";
 
     fn cfg(issuer_kp: &KeyPair) -> Config {
@@ -1143,19 +1141,19 @@ pub(crate) mod tests {
         // Bob is rated 61: a grant requiring 40 locks; one requiring 80 is refused.
         let (idx, _) = stub_indexer(61, false).await;
         let mut ok = lock_req(&s, "agr_r1", "60.00", None);
-        ok.presentation = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience("agr_r1"), vec![contract_scope_rated("60.00", &idx, 40)], 1);
+        ok.presentation = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience(&aid("agr_r1")), vec![contract_scope_rated("60.00", &idx, 40)], 1);
         let e = lock_t(&s, &rep, ok).await.unwrap();
         let seen: Value = serde_json::from_str(e.reputation_seen.as_deref().unwrap()).unwrap();
         assert_eq!(seen["payee"]["score"], 61, "the card seen is stored with the escrow");
         let mut low = lock_req(&s, "agr_r2", "60.00", None);
-        low.presentation = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience("agr_r2"), vec![contract_scope_rated("60.00", &idx, 80)], 2);
+        low.presentation = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience(&aid("agr_r2")), vec![contract_scope_rated("60.00", &idx, 80)], 2);
         let err = lock_t(&s, &rep, low).await.err().unwrap();
         assert_eq!(err.error, "reputation_below_minimum");
         assert!(err.detail.unwrap().contains("rated 61"));
         // A card signed by the wrong key is unavailable, never a pass.
         let (bad, _) = stub_indexer(99, true).await;
         let mut b = lock_req(&s, "agr_r3", "60.00", None);
-        b.presentation = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience("agr_r3"), vec![contract_scope_rated("60.00", &bad, 10)], 3);
+        b.presentation = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience(&aid("agr_r3")), vec![contract_scope_rated("60.00", &bad, 10)], 3);
         assert_eq!(lock_t(&s, &rep, b).await.err().unwrap().error, "reputation_unavailable");
         // An unreachable indexer is unavailable too: a port the OS just handed
         // out and that nothing listens on any more (not a guessed port, which
@@ -1165,13 +1163,15 @@ pub(crate) mod tests {
             format!("http://{}", l.local_addr().unwrap())
         };
         let mut u = lock_req(&s, "agr_r4", "60.00", None);
-        u.presentation = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience("agr_r4"), vec![contract_scope_rated("60.00", &dead, 10)], 4);
+        u.presentation = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience(&aid("agr_r4")), vec![contract_scope_rated("60.00", &dead, 10)], 4);
         assert_eq!(lock_t(&s, &rep, u).await.err().unwrap().error, "reputation_unavailable");
     }
 
     /// The money part every test agreement uses unless it says otherwise.
-    fn money_part(id: &str, latest_deadline_at: Option<i64>) -> Value {
-        let mut m = json!({ "v": 1, "id": id, "salt": "money-salt", "price": { "amount": "50.00", "currency": "USD" },
+    /// Tests name their agreements with a `tag`; it goes into the salt, so
+    /// each tag is a different proposal and therefore a different id.
+    fn money_part(tag: &str, latest_deadline_at: Option<i64>) -> Value {
+        let mut m = json!({ "v": 1, "salt": format!("money-salt-{tag}"), "price": { "amount": "50.00", "currency": "USD" },
             "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
             "contribution": { "recipient": "fund@dsp.test", "percentage": 1.0 } });
         if let Some(t) = latest_deadline_at { m["latest_deadline_at"] = json!(t); }
@@ -1179,10 +1179,13 @@ pub(crate) mod tests {
     }
     const REST_HASH: &str = "sha256:rest";
 
-    fn proposal(id: &str) -> Value { proposal_for(id, &money_part(id, None)) }
+    fn proposal(tag: &str) -> Value { proposal_for(&money_part(tag, None)) }
 
-    fn proposal_for(id: &str, money: &Value) -> Value {
-        json!({ "v": 1, "id": id, "mode": "commitment",
+    /// The id of the agreement `proposal(tag)` opens.
+    fn aid(tag: &str) -> String { chain::agreement::agreement_id(&proposal(tag)) }
+
+    fn proposal_for(money: &Value) -> Value {
+        json!({ "v": 1, "mode": "commitment",
             "commitment": chain::terms::combine(&chain::terms::hash(money), REST_HASH),
             "parties": { "proposer": "alice+agent@x.test", "acceptor": "bob+agent@y.test" },
             "roles": { "payer": "alice+agent@x.test", "payee": "bob+agent@y.test" },
@@ -1218,22 +1221,20 @@ pub(crate) mod tests {
                 path: path.into(), id: id.into(), creator: creator.into(), value, confirmed: true, block: Some(block), time: Some(time),
             });
         }
-        /// The usual pair: alice proposed it, bob accepted it.
-        fn agreement(id: &str) -> Self {
-            let c = Self::default();
-            let path = format!("/agreements/{id}/");
-            c.put(&path, "proposal", "alice+agent@x.test", proposal(id));
-            c.put(&path, "acceptance", "bob+agent@y.test", json!({ "v": 1, "id": id }));
-            c
-        }
+        /// The usual pair: alice proposed it, bob accepted it, each under
+        /// their own name.
+        fn agreement(tag: &str) -> Self { Self::agreement_with(proposal(tag)) }
         /// The same pair around a proposal the test built itself.
         fn agreement_with(proposal: Value) -> Self {
             let c = Self::default();
-            let path = format!("/agreements/{}/", proposal["id"].as_str().unwrap());
-            let id = proposal["id"].clone();
-            c.put(&path, "proposal", "alice+agent@x.test", proposal);
-            c.put(&path, "acceptance", "bob+agent@y.test", json!({ "v": 1, "id": id }));
+            let id = chain::agreement::agreement_id(&proposal);
+            c.put(&chain::agreement::writer_path(&id, ALICE), "proposal", ALICE, proposal);
+            c.put(&chain::agreement::writer_path(&id, BOB), "acceptance", BOB, json!({ "v": 1, "id": id }));
             c
+        }
+        /// One piece of evidence, under its writer's own name.
+        fn evidence(&self, id: &str, eid: &str, who: &str, value: Value) {
+            self.put(&chain::agreement::evidence_path(id, who), eid, who, value);
         }
     }
     #[async_trait::async_trait]
@@ -1275,12 +1276,18 @@ pub(crate) mod tests {
         Setup { issuer, db, verify }
     }
 
-    fn lock_req(s: &Setup, id: &str, cap: &str, counterparties: Option<Vec<&str>>) -> LockRequest {
-        let aud = contract_audience(id);
+    fn lock_req(s: &Setup, tag: &str, cap: &str, counterparties: Option<Vec<&str>>) -> LockRequest {
+        lock_req_for(s, proposal(tag), money_part(tag, None), cap, counterparties)
+    }
+
+    /// A lock request for a proposal the test built itself. The payer's
+    /// warrant is for that proposal's own id, so build the proposal first.
+    fn lock_req_for(s: &Setup, proposal: Value, money: Value, cap: &str, counterparties: Option<Vec<&str>>) -> LockRequest {
+        let aud = contract_audience(&chain::agreement::agreement_id(&proposal));
         LockRequest {
             presentation: presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &aud, vec![contract_scope(cap, counterparties)], 1),
             acceptance_bundle: Some(presentation(&s.issuer, "bob@y.test", "bob+agent@y.test", &aud, vec![contract_scope("60.00", None)], 9)),
-            proposal: proposal(id), money: money_part(id, None), rest_hash: Some(REST_HASH.into()),
+            proposal, money, rest_hash: Some(REST_HASH.into()),
             sealed_terms: Some("sealed".into()),
         }
     }
@@ -1288,11 +1295,9 @@ pub(crate) mod tests {
     /// Lock against a chain carrying the proposal and acceptance for whatever
     /// agreement the request names — the arrangement every test wants.
     async fn lock_t(s: &Setup, rep: &crate::reputation::Reputation, req: LockRequest) -> Result<Escrow, EscrowError> {
-        let id = req.proposal.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
         // The payee registers once, the way a real acceptor does at accept
         // time, so the paymaster knows which account its earnings belong to.
         register_payee(s, "bob@y.test", "bob+agent@y.test").await;
-        let _ = id;
         lock(&s.verify, &s.db, &Log, rep, ORIGIN, "USD", &FakeChain::agreement_with(req.proposal.clone()), req).await
     }
 
@@ -1310,8 +1315,9 @@ pub(crate) mod tests {
         other.rest_hash = Some("sha256:other".into());
         assert_eq!(lock_t(&s, &rep, other).await.err().unwrap().error, "terms_mismatch");
         // Fees in the clear that differ from the committed ones.
-        let mut fees = lock_req(&s, "agr_m3", "60.00", None);
-        fees.proposal["fees"] = json!({ "paymaster": "0.00", "adjudicator": "5.00" });
+        let mut p = proposal("agr_m3");
+        p["fees"] = json!({ "paymaster": "0.00", "adjudicator": "5.00" });
+        let fees = lock_req_for(&s, p, money_part("agr_m3", None), "60.00", None);
         assert_eq!(lock_t(&s, &rep, fees).await.err().unwrap().error, "terms_mismatch");
         // Nothing opened at all.
         let mut none = lock_req(&s, "agr_m4", "60.00", None);
@@ -1327,16 +1333,15 @@ pub(crate) mod tests {
     async fn a_public_proposal_is_locked_at_the_price_on_the_ledger() {
         let s = setup();
         let rep = crate::reputation::Reputation::new(true);
-        let mut req = lock_req(&s, "agr_pub", "60.00", None);
         let mut p = proposal("agr_pub");
         p["mode"] = json!("public");
         p.as_object_mut().unwrap().remove("commitment");
-        p["terms"] = json!({ "v": 1, "id": "agr_pub", "salt": "s", "money_salt": "m", "title": "t",
+        p["terms"] = json!({ "v": 1, "salt": "s", "money_salt": "m", "title": "t",
             "price": { "amount": "40.00", "currency": "USD" },
             "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
             "contribution": { "recipient": "fund@dsp.test", "percentage": 1.0 } });
         p["fees"] = json!({ "paymaster": "0.50", "adjudicator": "5.00" });
-        req.proposal = p;
+        let mut req = lock_req_for(&s, p, money_part("agr_pub", None), "60.00", None);
         req.money["price"]["amount"] = json!("1.00");
         let e = lock_t(&s, &rep, req).await.unwrap();
         assert_eq!(e.price_minor, 4_000);
@@ -1363,11 +1368,11 @@ pub(crate) mod tests {
         })
     }
 
-    fn standing_lock_req(s: &Setup, id: &str, cap: &str, window: Option<&str>) -> LockRequest {
+    fn standing_lock_req(s: &Setup, tag: &str, cap: &str, window: Option<&str>) -> LockRequest {
         LockRequest {
             presentation: presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", COLLECTION_AUDIENCE, vec![standing_scope(cap, window, None)], 1),
             acceptance_bundle: Some(presentation(&s.issuer, "bob@y.test", "bob+agent@y.test", COLLECTION_AUDIENCE, vec![standing_scope("500.00", window, None)], 9)),
-            proposal: proposal(id), money: money_part(id, None), rest_hash: Some(REST_HASH.into()),
+            proposal: proposal(tag), money: money_part(tag, None), rest_hash: Some(REST_HASH.into()),
             sealed_terms: Some("sealed".into()),
         }
     }
@@ -1409,14 +1414,14 @@ pub(crate) mod tests {
         lock_t(&s, &rep, standing_lock_req(&s, "agr_life", "500.00", Some("P30D"))).await.unwrap();
         // Settle with a presentation minted for the COLLECTION audience.
         let ack = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", COLLECTION_AUDIENCE, vec![standing_scope("500.00", Some("P30D"), None)], 1);
-        let e = acknowledge(&s.verify, &s.db, &Log, "agr_life", &ack).await.unwrap();
+        let e = acknowledge(&s.verify, &s.db, &Log, &aid("agr_life"), &ack).await.unwrap();
         assert_eq!(e.state, "settled");
         assert_eq!(bal(&s, "bob@y.test"), 5_000);
 
         // And a dispute under the same standing authority.
         lock_t(&s, &rep, standing_lock_req(&s, "agr_life2", "500.00", Some("P30D"))).await.unwrap();
         let d = presentation(&s.issuer, "bob@y.test", "bob+agent@y.test", COLLECTION_AUDIENCE, vec![standing_scope("500.00", Some("P30D"), None)], 9);
-        let (e2, sealed) = dispute(&s.verify, &s.db, &FakeChain::default(), "agr_life2", &d).await.unwrap();
+        let (e2, sealed) = dispute(&s.verify, &s.db, &FakeChain::default(), &aid("agr_life2"), &d).await.unwrap();
         assert_eq!(e2.state, "disputed");
         assert_eq!(sealed.as_deref(), Some("sealed"));
     }
@@ -1453,18 +1458,6 @@ pub(crate) mod tests {
         assert_eq!(lock_t(&s, &rep, r).await.unwrap().state, "locked");
     }
 
-    /// A chain carrying an agreement plus whatever evidence a test needs.
-    fn chain_with(id: &str, evidence: Vec<(&str, &str, i64, Value)>) -> FakeChain {
-        let c = FakeChain::agreement(id);
-        let path = format!("/agreements/{id}/evidence/");
-        for (eid, creator, at, extra) in evidence {
-            let mut v = extra.as_object().cloned().unwrap_or_default();
-            v.insert("at".into(), json!(at));
-            c.put(&path, eid, creator, Value::Object(v));
-        }
-        c
-    }
-
     #[tokio::test]
     async fn an_unresponsive_adjudicator_can_be_replaced_but_only_by_both_parties() {
         let s = setup();
@@ -1475,9 +1468,8 @@ pub(crate) mod tests {
         let nominate = |id: &str, who: &str, pick: &str| (id.to_string(), who.to_string(), pick.to_string());
         let chain_for = |id: &str, noms: Vec<(String, String, String)>| {
             let c = FakeChain::agreement(id);
-            let path = format!("/agreements/{id}/evidence/");
             for (i, (_, who, pick)) in noms.iter().enumerate() {
-                c.put(&path, &format!("ev_{i}"), who, json!({ "kind": "replace_adjudicator", "adjudicator": pick, "at": 1 }));
+                c.evidence(&aid(id), &format!("ev_{i}"), who, json!({ "kind": "replace_adjudicator", "adjudicator": pick, "at": 1 }));
             }
             c
         };
@@ -1485,20 +1477,20 @@ pub(crate) mod tests {
         // Not disputed at all: there is no adjudicator to replace.
         lock_t(&s, &rep, lock_req(&s, "agr_j1", "600.00", None)).await.unwrap();
         let c1 = chain_for("agr_j1", vec![]);
-        assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &c1, "agr_j1", &payer).await.err().unwrap().error, "bad_state");
+        assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &c1, &aid("agr_j1"), &payer).await.err().unwrap().error, "bad_state");
 
         // Disputed, but the ruling window is still open: a judge that is merely
         // deliberating must not be swapped out.
         lock_t(&s, &rep, lock_req(&s, "agr_j2", "600.00", None)).await.unwrap();
-        dispute(&s.verify, &s.db, &FakeChain::default(), "agr_j2", &payer).await.unwrap();
+        dispute(&s.verify, &s.db, &FakeChain::default(), &aid("agr_j2"), &payer).await.unwrap();
         let c2 = chain_for("agr_j2", vec![nominate("agr_j2", "alice+agent@x.test", "judge2@dsp.test"), nominate("agr_j2", "bob+agent@y.test", "judge2@dsp.test")]);
-        assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &c2, "agr_j2", &payer).await.err().unwrap().error, "ruling_window_open");
+        assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &c2, &aid("agr_j2"), &payer).await.err().unwrap().error, "ruling_window_open");
 
         // The record reaching the end of the window exactly is not past it.
         c2.advance(RULING_WINDOW_SECS);
-        assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &c2, "agr_j2", &payer).await.err().unwrap().error, "ruling_window_open");
+        assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &c2, &aid("agr_j2"), &payer).await.err().unwrap().error, "ruling_window_open");
         // A record whose time cannot be read settles nothing: refused.
-        assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &NoClock(chain_for("agr_j2", vec![])), "agr_j2", &payer).await.err().unwrap().error, "chain_unavailable");
+        assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &NoClock(chain_for("agr_j2", vec![])), &aid("agr_j2"), &payer).await.err().unwrap().error, "chain_unavailable");
 
         // Let the record run past the window and try the interesting cases.
         c2.advance(60);
@@ -1508,20 +1500,20 @@ pub(crate) mod tests {
         // for a friendlier judge on its own.
         let only_one = chain_for("agr_j2", vec![nominate("agr_j2", "alice+agent@x.test", "judge2@dsp.test")]);
         only_one.advance(past);
-        assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &only_one, "agr_j2", &payer).await.err().unwrap().error, "not_agreed");
+        assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &only_one, &aid("agr_j2"), &payer).await.err().unwrap().error, "not_agreed");
 
         // Both, but naming DIFFERENT replacements, is also no agreement.
         let disagree = chain_for("agr_j2", vec![nominate("agr_j2", "alice+agent@x.test", "judge2@dsp.test"), nominate("agr_j2", "bob+agent@y.test", "judge3@dsp.test")]);
         disagree.advance(past);
-        assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &disagree, "agr_j2", &payer).await.err().unwrap().error, "not_agreed");
+        assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &disagree, &aid("agr_j2"), &payer).await.err().unwrap().error, "not_agreed");
 
         // Both agreeing, after the window: the swap takes effect.
-        let e = replace_adjudicator(&s.verify, &s.db, &Log, &c2, "agr_j2", &payer).await.unwrap();
+        let e = replace_adjudicator(&s.verify, &s.db, &Log, &c2, &aid("agr_j2"), &payer).await.unwrap();
         assert_eq!(e.adjudicator, "judge2@dsp.test");
 
         // And the fee follows the work: the replacement is who gets paid.
         let ruling_by_new = presentation(&s.issuer, "judge2@dsp.test", "judge2@dsp.test", ORIGIN, vec![ScopeEntry::Bare("ruling".into())], 5);
-        let r = ruling(&s.verify, &s.db, &Log, ORIGIN, "agr_j2", RulingRequest {
+        let r = ruling(&s.verify, &s.db, &Log, ORIGIN, &aid("agr_j2"), RulingRequest {
             presentation: ruling_by_new, ruling: json!({ "outcome": "payee", "fee": "escrow" }),
         }).await.unwrap();
         assert_eq!(r.state, "settled");
@@ -1551,20 +1543,20 @@ pub(crate) mod tests {
         s.db.with(|c| Db::adjust(c, "alice@x.test", "USD", 100_000, "credit", None)).unwrap();
         let payer = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", COLLECTION_AUDIENCE, vec![standing_scope("600.00", None, None)], 1);
         lock_t(&s, &rep, lock_req(&s, "agr_rec", "600.00", None)).await.unwrap();
-        dispute(&s.verify, &s.db, &FakeChain::default(), "agr_rec", &payer).await.unwrap();
+        dispute(&s.verify, &s.db, &FakeChain::default(), &aid("agr_rec"), &payer).await.unwrap();
 
         // The record runs past the ruling window.
         let c = FakeChain::agreement("agr_rec");
         c.advance(RULING_WINDOW_SECS + 60);
         for (i, who) in ["alice+agent@x.test", "bob+agent@y.test"].iter().enumerate() {
-            c.put("/agreements/agr_rec/evidence/", &format!("ev_{i}"), who,
+            c.evidence(&aid("agr_rec"), &format!("ev_{i}"), who,
                 json!({ "kind": "replace_adjudicator", "adjudicator": "judge2@dsp.test", "at": 1 }));
         }
         let rec = Recorder::default();
         let seen = rec.0.clone();
-        replace_adjudicator(&s.verify, &s.db, &rec, &c, "agr_rec", &payer).await.unwrap();
+        replace_adjudicator(&s.verify, &s.db, &rec, &c, &aid("agr_rec"), &payer).await.unwrap();
         let got = seen.lock().unwrap().clone();
-        assert_eq!(got, vec![("agr_rec".into(), "judge+agent@dsp.test".into(), "judge2@dsp.test".into())],
+        assert_eq!(got, vec![(aid("agr_rec"), "judge+agent@dsp.test".into(), "judge2@dsp.test".into())],
             "the swap is published with both the old and the new adjudicator");
     }
 
@@ -1627,9 +1619,8 @@ pub(crate) mod tests {
         // A ten-day agreement: its latest deadline is ten days after the
         // record's time at the lock.
         let ten_days = 10 * 86_400;
-        let mut req = lock_req(&s, "agr_long", "600.00", None);
-        req.money = money_part("agr_long", Some(T0 + ten_days));
-        req.proposal = proposal_for("agr_long", &req.money);
+        let money = money_part("agr_long", Some(T0 + ten_days));
+        let req = lock_req_for(&s, proposal_for(&money), money, "600.00", None);
         let ch = FakeChain::agreement_with(req.proposal.clone());
         register_payee(&s, "bob@y.test", "bob+agent@y.test").await;
         let e = lock(&s.verify, &s.db, &Log, &rep, ORIGIN, "USD", &ch, req).await.unwrap();
@@ -1658,13 +1649,15 @@ pub(crate) mod tests {
             cap: Some(Cap { amount: "60.00".into(), currency: "USD".into(), window: None }),
             counterparties: None, max_duration: Some("P1D".into()), min_reputation: None,
         });
-        let req = |id: &str, deadline: i64| {
-            let mut r = lock_req(&s, id, "60.00", None);
-            r.presentation = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience(id), vec![one_day.clone()], 1);
-            r.money = money_part(id, Some(deadline));
-            r.proposal = proposal_for(id, &r.money);
+        let req = |tag: &str, deadline: i64| {
+            let money = money_part(tag, Some(deadline));
+            let mut r = lock_req_for(&s, proposal_for(&money), money, "60.00", None);
+            let id = chain::agreement::agreement_id(&r.proposal);
+            r.presentation = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience(&id), vec![one_day.clone()], 1);
             r
         };
+        // The agreement that ends up locked below.
+        let d1 = chain::agreement::agreement_id(&req("agr_d1", T0 + 86_400 + 1).proposal);
         let try_lock = |r: LockRequest, late_by: i64| {
             let (s, rep) = (&s, &rep);
             async move {
@@ -1683,9 +1676,9 @@ pub(crate) mod tests {
         let r = req("agr_d2", T0 + 3600);
         let blind = NoClock(FakeChain::agreement_with(r.proposal.clone()));
         assert_eq!(lock(&s.verify, &s.db, &Log, &rep, ORIGIN, "USD", &blind, r).await.err().unwrap().error, "chain_unavailable");
-        let payer = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience("agr_d1"), vec![one_day.clone()], 1);
-        assert_eq!(dispute(&s.verify, &s.db, &blind, "agr_d1", &payer).await.err().unwrap().error, "chain_unavailable");
-        assert_eq!(get_state(&s, "agr_d1"), "locked");
+        let payer = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience(&d1), vec![one_day.clone()], 1);
+        assert_eq!(dispute(&s.verify, &s.db, &blind, &d1, &payer).await.err().unwrap().error, "chain_unavailable");
+        assert_eq!(get_state(&s, &d1), "locked");
     }
 
     #[tokio::test]
@@ -1700,7 +1693,7 @@ pub(crate) mod tests {
         for id in ["agr_fresh", "agr_old", "agr_disputed"] {
             lock_t(&s, &rep, lock_req(&s, id, "600.00", None)).await.unwrap();
         }
-        dispute(&s.verify, &s.db, &FakeChain::default(), "agr_disputed", &payer).await.unwrap();
+        dispute(&s.verify, &s.db, &FakeChain::default(), &aid("agr_disputed"), &payer).await.unwrap();
         // All three locked when the record said T0. With no deadline of their
         // own the backstop is the one-day floor, so on the record's clock it
         // falls due at T0 + a day. Exactly then it has not yet passed.
@@ -1708,19 +1701,19 @@ pub(crate) mod tests {
         assert!(sweep_due(&s.db, &Log, due).await.is_empty(), "due is not yet past");
         // The fresh one has a deadline still ahead, so its clock has not run out.
         s.db.with(|c| {
-            c.execute("UPDATE escrows SET latest_deadline_at=?1 WHERE id='agr_fresh'", params![due + 3600])?;
+            c.execute("UPDATE escrows SET latest_deadline_at=?1 WHERE id=?2", params![due + 3600, aid("agr_fresh")])?;
             Ok(())
         }).unwrap_or_else(|e: anyhow::Error| panic!("{e}"));
 
         // The service's own clock plays no part: only the record's time is passed in.
         let now = due + 1;
         let swept = sweep_due(&s.db, &Log, now).await;
-        assert_eq!(swept, vec!["agr_old".to_string()], "only the abandoned one");
-        assert_eq!(get_state(&s, "agr_fresh"), "locked", "a live escrow is untouched");
-        assert_eq!(get_state(&s, "agr_old"), "settled");
+        assert_eq!(swept, vec![aid("agr_old")], "only the abandoned one");
+        assert_eq!(get_state(&s, &aid("agr_fresh")), "locked", "a live escrow is untouched");
+        assert_eq!(get_state(&s, &aid("agr_old")), "settled");
         // THE SAFETY PROPERTY: a dispute suspends the backstop, so attacking the
         // adjudicator cannot run the clock out and collect half.
-        assert_eq!(get_state(&s, "agr_disputed"), "disputed", "a dispute is never swept");
+        assert_eq!(get_state(&s, &aid("agr_disputed")), "disputed", "a dispute is never swept");
 
         // Running it again is a no-op — sweeping is not repeatable.
         assert!(sweep_due(&s.db, &Log, now).await.is_empty());
@@ -1733,7 +1726,7 @@ pub(crate) mod tests {
         lock_t(&s, &rep, lock_req(&s, "agr_ab", "600.00", None)).await.unwrap();
         let (payer_before, payee_before) = (bal(&s, "alice@x.test"), bal(&s, "bob@y.test"));
 
-        let e = sweep_abandoned(&s.db, &Log, "agr_ab").await.unwrap();
+        let e = sweep_abandoned(&s.db, &Log, &aid("agr_ab")).await.unwrap();
         assert_eq!(e.state, "settled");
         assert_eq!(e.outcome.as_deref(), Some("abandoned"));
 
@@ -1746,7 +1739,7 @@ pub(crate) mod tests {
         assert_eq!(bal(&s, "fund@dsp.test"), 50);
 
         // It is a settlement like any other: it cannot happen twice.
-        assert_eq!(sweep_abandoned(&s.db, &Log, "agr_ab").await.err().unwrap().error, "bad_state");
+        assert_eq!(sweep_abandoned(&s.db, &Log, &aid("agr_ab")).await.err().unwrap().error, "bad_state");
     }
 
     #[tokio::test]
@@ -1763,12 +1756,12 @@ pub(crate) mod tests {
         lock_t(&s, &rep, lock_req(&s, "agr_s1", "600.00", None)).await.unwrap();
 
         // The payee cannot settle in their own favour by any route.
-        assert_eq!(acknowledge(&s.verify, &s.db, &Log, "agr_s1", &payee).await.err().unwrap().error, "not_payer");
-        assert_eq!(get_state(&s, "agr_s1"), "locked", "still locked however long nobody answers");
+        assert_eq!(acknowledge(&s.verify, &s.db, &Log, &aid("agr_s1"), &payee).await.err().unwrap().error, "not_payer");
+        assert_eq!(get_state(&s, &aid("agr_s1")), "locked", "still locked however long nobody answers");
         let before = bal(&s, "bob@y.test");
 
         // What they CAN do is put it to the adjudicator.
-        let (e, sealed) = dispute(&s.verify, &s.db, &FakeChain::default(), "agr_s1", &payee).await.unwrap();
+        let (e, sealed) = dispute(&s.verify, &s.db, &FakeChain::default(), &aid("agr_s1"), &payee).await.unwrap();
         assert_eq!(e.state, "disputed");
         assert_eq!(sealed.as_deref(), Some("sealed"), "and the adjudicator gets the terms");
         assert_eq!(bal(&s, "bob@y.test"), before, "nothing has moved yet");
@@ -1784,31 +1777,59 @@ pub(crate) mod tests {
         // The payee's consent is the ACCEPTANCE ON CHAIN, not a bundle in the
         // request: no acceptance object, no lock.
         let rep = crate::reputation::Reputation::new(true);
+        let id9 = aid("agr_9");
+        let (alice_path, bob_path) = (chain::agreement::writer_path(&id9, ALICE), chain::agreement::writer_path(&id9, BOB));
+        let try9 = |c: FakeChain| {
+            let (s, rep) = (&s, &rep);
+            async move { lock(&s.verify, &s.db, &Log, rep, ORIGIN, "USD", &c, lock_req(s, "agr_9", "60.00", None)).await.err().unwrap().error }
+        };
         let bare = FakeChain::default();
-        bare.put("/agreements/agr_9/", "proposal", "alice+agent@x.test", proposal("agr_9"));
-        let e9 = lock(&s.verify, &s.db, &Log, &rep, ORIGIN, "USD", &bare, lock_req(&s, "agr_9", "60.00", None)).await.err().unwrap();
-        assert_eq!(e9.error, "not_accepted");
-        // And an acceptance written by somebody who is not the named acceptor
-        // is refused on attribution, which is what replaced the bundle check.
+        bare.put(&alice_path, "proposal", ALICE, proposal("agr_9"));
+        assert_eq!(try9(bare).await, "not_accepted");
+        // An acceptance counts only under the acceptor's own name. Somebody
+        // else's, under theirs, is not one...
+        let stranger = FakeChain::default();
+        stranger.put(&alice_path, "proposal", ALICE, proposal("agr_9"));
+        stranger.put(&chain::agreement::writer_path(&id9, "carol+agent@z.test"), "acceptance", "carol+agent@z.test", json!({ "v": 1, "id": id9 }));
+        assert_eq!(try9(stranger).await, "not_accepted");
+        // ...and neither is one at the acceptor's place that the record
+        // attributes to somebody else.
         let forged = FakeChain::default();
-        forged.put("/agreements/agr_9/", "proposal", "alice+agent@x.test", proposal("agr_9"));
-        forged.put("/agreements/agr_9/", "acceptance", "carol+agent@z.test", json!({ "v": 1, "id": "agr_9" }));
-        let ef = lock(&s.verify, &s.db, &Log, &rep, ORIGIN, "USD", &forged, lock_req(&s, "agr_9", "60.00", None)).await.err().unwrap();
-        assert_eq!(ef.error, "bad_attribution");
-        // A proposal not written by the identity it names is refused too.
+        forged.put(&alice_path, "proposal", ALICE, proposal("agr_9"));
+        forged.put(&bob_path, "acceptance", "carol+agent@z.test", json!({ "v": 1, "id": id9 }));
+        assert_eq!(try9(forged).await, "not_accepted");
+        // A proposal not written by the identity it names is not the
+        // proposal, wherever it sits.
         let spoof = FakeChain::default();
-        spoof.put("/agreements/agr_9/", "proposal", "mallory@evil.test", proposal("agr_9"));
-        spoof.put("/agreements/agr_9/", "acceptance", "bob+agent@y.test", json!({ "v": 1, "id": "agr_9" }));
-        let es = lock(&s.verify, &s.db, &Log, &rep, ORIGIN, "USD", &spoof, lock_req(&s, "agr_9", "60.00", None)).await.err().unwrap();
-        assert_eq!(es.error, "bad_attribution");
+        spoof.put(&chain::agreement::writer_path(&id9, "mallory@evil.test"), "proposal", "mallory@evil.test", proposal("agr_9"));
+        spoof.put(&alice_path, "proposal", "mallory@evil.test", proposal("agr_9"));
+        spoof.put(&bob_path, "acceptance", BOB, json!({ "v": 1, "id": id9 }));
+        assert_eq!(try9(spoof).await, "no_proposal");
+        // A stranger who got there first with junk blocks nobody: the real
+        // pair is still found beside it.
+        let noisy = FakeChain::default();
+        noisy.put(&chain::agreement::writer_path(&id9, "mallory@evil.test"), "proposal", "mallory@evil.test", json!({ "junk": true }));
+        noisy.put(&chain::agreement::writer_path(&id9, "mallory@evil.test"), "acceptance", "mallory@evil.test", json!({ "junk": true }));
+        noisy.put(&alice_path, "proposal", ALICE, proposal("agr_9"));
+        noisy.put(&bob_path, "acceptance", BOB, json!({ "v": 1, "id": id9 }));
+        let s2 = setup();
+        register_payee(&s2, "bob@y.test", "bob+agent@y.test").await;
+        let n = lock(&s2.verify, &s2.db, &Log, &rep, ORIGIN, "USD", &noisy, lock_req(&s2, "agr_9", "60.00", None)).await.unwrap();
+        assert_eq!(n.id, id9);
+        // The caller's copy of the proposal only names the agreement; a copy
+        // the record does not hold names one that is not there.
+        let mut invented = proposal("agr_9");
+        invented["roles"] = json!({ "payer": BOB, "payee": ALICE });
+        let inv = lock_req_for(&s, invented, money_part("agr_9", None), "60.00", None);
+        assert_eq!(lock(&s.verify, &s.db, &Log, &rep, ORIGIN, "USD", &FakeChain::agreement("agr_9"), inv).await.err().unwrap().error, "no_proposal");
         // 50 + 0.50 + 5 + 1% of 50 (0.50) = 56.00 locked
         assert_eq!(bal(&s, "alice@x.test"), 10_000 - 5_600);
         // Locking twice is refused.
         assert_eq!(lock_t(&s, &crate::reputation::Reputation::new(true), lock_req(&s, "agr_1", "60.00", None)).await.err().unwrap().error, "already_locked");
 
-        let aud = contract_audience("agr_1");
+        let aud = contract_audience(&aid("agr_1"));
         let ack = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &aud, vec![contract_scope("60.00", None)], 1);
-        let e = acknowledge(&s.verify, &s.db, &Log, "agr_1", &ack).await.unwrap();
+        let e = acknowledge(&s.verify, &s.db, &Log, &aid("agr_1"), &ack).await.unwrap();
         assert_eq!(e.state, "settled");
         assert_eq!(e.outcome.as_deref(), Some("acknowledged"));
         assert_eq!(bal(&s, "bob@y.test"), 5_000, "the price lands on bob's human");
@@ -1825,7 +1846,7 @@ pub(crate) mod tests {
         lock_t(&s, &crate::reputation::Reputation::new(true), lock_req(&s, "agr_b", "60.00", Some(vec!["bob+agent@y.test"]))).await.unwrap();
         // Alice (the payer's human) sees her agent's agreement cap with the lock spent against it.
         let alice = s.db.warrants_for("alice@x.test").unwrap();
-        let g = alice.iter().find(|w| w.agreement_id.as_deref() == Some("agr_b")).expect("payer grant recorded");
+        let g = alice.iter().find(|w| w.agreement_id.as_deref() == Some(aid("agr_b").as_str())).expect("payer grant recorded");
         assert_eq!(g.scope, CONTRACT_SCOPE);
         assert_eq!(g.grantee, "alice+agent@x.test");
         assert_eq!(g.cap_minor, 6_000);
@@ -1848,7 +1869,7 @@ pub(crate) mod tests {
         assert_eq!(lock_t(&s, &crate::reputation::Reputation::new(true), lock_req(&s, "agr_2", "60.00", Some(vec!["*@z.test"]))).await.err().unwrap().error, "counterparty_not_allowed");
         lock_t(&s, &crate::reputation::Reputation::new(true), lock_req(&s, "agr_2", "60.00", Some(vec!["*@y.test"]))).await.unwrap();
         // The payee cannot lock (not the payer), even with a grant.
-        let aud = contract_audience("agr_3");
+        let aud = contract_audience(&aid("agr_3"));
         let mut r = lock_req(&s, "agr_3", "60.00", None);
         r.presentation = presentation(&s.issuer, "bob@y.test", "bob+agent@y.test", &aud, vec![contract_scope("60.00", None)], 2);
         assert_eq!(lock_t(&s, &crate::reputation::Reputation::new(true), r).await.err().unwrap().error, "not_payer");
@@ -1858,9 +1879,9 @@ pub(crate) mod tests {
     async fn dispute_then_ruling_only_from_the_named_adjudicator() {
         let s = setup();
         lock_t(&s, &crate::reputation::Reputation::new(true), lock_req(&s, "agr_4", "60.00", None)).await.unwrap();
-        let aud = contract_audience("agr_4");
+        let aud = contract_audience(&aid("agr_4"));
         let bob = presentation(&s.issuer, "bob@y.test", "bob+agent@y.test", &aud, vec![contract_scope("60.00", None)], 3);
-        let (e, sealed) = dispute(&s.verify, &s.db, &FakeChain::default(), "agr_4", &bob).await.unwrap();
+        let (e, sealed) = dispute(&s.verify, &s.db, &FakeChain::default(), &aid("agr_4"), &bob).await.unwrap();
         assert_eq!(e.state, "disputed");
         assert_eq!(sealed.as_deref(), Some("sealed"));
         // A stranger's ruling is refused; the named adjudicator's is honored once.
@@ -1868,18 +1889,18 @@ pub(crate) mod tests {
         // The judge's HUMAN (its grantor) is not the adjudicator either — the acting identity is.
         let judges_human = presentation(&s.issuer, "dan@dsp.test", "dan@dsp.test", ORIGIN, vec![ScopeEntry::Bare("login".into())], 6);
         let rr = |p: &str| RulingRequest { presentation: p.into(), ruling: json!({ "outcome": "split", "split": { "payee": "30.00", "payer": "20.00" }, "fee": "escrow", "reasoning": "partial delivery" }) };
-        assert_eq!(ruling(&s.verify, &s.db, &Log, ORIGIN, "agr_4", rr(&stranger)).await.err().unwrap().error, "not_adjudicator");
-        assert_eq!(ruling(&s.verify, &s.db, &Log, ORIGIN, "agr_4", rr(&judges_human)).await.err().unwrap().error, "not_adjudicator");
+        assert_eq!(ruling(&s.verify, &s.db, &Log, ORIGIN, &aid("agr_4"), rr(&stranger)).await.err().unwrap().error, "not_adjudicator");
+        assert_eq!(ruling(&s.verify, &s.db, &Log, ORIGIN, &aid("agr_4"), rr(&judges_human)).await.err().unwrap().error, "not_adjudicator");
         // The judge is a delegated agent: dan@dsp.test granted judge+agent@dsp.test.
         let judge = presentation(&s.issuer, "dan@dsp.test", "judge+agent@dsp.test", ORIGIN, vec![ScopeEntry::Bare("ruling".into())], 5);
-        let e = ruling(&s.verify, &s.db, &Log, ORIGIN, "agr_4", rr(&judge)).await.unwrap();
+        let e = ruling(&s.verify, &s.db, &Log, ORIGIN, &aid("agr_4"), rr(&judge)).await.unwrap();
         assert_eq!(e.state, "settled");
         assert_eq!(e.outcome.as_deref(), Some("ruled:split"));
         assert_eq!(bal(&s, "bob@y.test"), 3_000, "payee share to bob's human");
         assert_eq!(bal(&s, "judge+agent@dsp.test"), 500, "the adjudicator is paid as named");
         assert_eq!(bal(&s, "dan@dsp.test"), 0);
         assert_eq!(bal(&s, "alice@x.test"), 10_000 - 5_600 + 2_000, "payer share to alice's human");
-        assert_eq!(ruling(&s.verify, &s.db, &Log, ORIGIN, "agr_4", rr(&judge)).await.err().unwrap().error, "bad_state");
+        assert_eq!(ruling(&s.verify, &s.db, &Log, ORIGIN, &aid("agr_4"), rr(&judge)).await.err().unwrap().error, "bad_state");
     }
 
     #[tokio::test]
@@ -1905,8 +1926,8 @@ pub(crate) mod tests {
         ];
         for (outcome, split, fee, bob, alice) in cases {
             let s = setup();
-            let id = "agr_fee";
-            lock_t(&s, &crate::reputation::Reputation::new(true), lock_req(&s, id, "60.00", None)).await.unwrap();
+            lock_t(&s, &crate::reputation::Reputation::new(true), lock_req(&s, "agr_fee", "60.00", None)).await.unwrap();
+            let id = &aid("agr_fee");
             let aud = contract_audience(id);
             let d = presentation(&s.issuer, "bob@y.test", "bob+agent@y.test", &aud, vec![contract_scope("60.00", None)], 3);
             dispute(&s.verify, &s.db, &FakeChain::default(), id, &d).await.unwrap();

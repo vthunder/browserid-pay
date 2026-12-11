@@ -1,11 +1,11 @@
 ---
 # browserid-pay-ntd0
 title: 'Agreements: one place per writer, and the proposal''s hash as the id'
-status: todo
+status: in-progress
 type: feature
 priority: normal
 created_at: 2026-12-10T13:40:19Z
-updated_at: 2026-12-10T14:26:19Z
+updated_at: 2026-12-11T21:50:52Z
 ---
 
 Decided with Dan 2026-12-10 while walking the demo through Dulybound (browserid-ng docs/plans/2026-11-13-managed-agents-design-draft.md, bean browserid-ng-kw2g).
@@ -24,7 +24,11 @@ Today every entry of an agreement sits at `/agreements/<id>/` under a fixed id (
 ## Todo
 
 - [x] Reproduce the blocked-slot case in a test (not needed: Dan accepts the hole exists, 2026-12-10)
-- [ ] Check the sbo policy matcher accepts `*` and `$user` in one pattern
-- [ ] agreement-v1.md: paths, id derivation
-- [ ] SDK, custodian, indexer, judge: write and read the new paths
+- [x] Check the sbo policy matcher accepts `*` and `$user` in one pattern
+- [x] agreement-v1.md: paths, id derivation
+- [x] SDK, custodian, indexer, judge: write and read the new paths
 - [ ] Policy layer in crates/genesis, and the policy update on the live record
+
+## Built 2026-12-11 (not released)
+
+Paths per writer, id = agr_ + base64url(sha256(JCS(proposal))), proposal and terms without id, acceptance without proposal_hash. Policy grant /agreements/*/$user/** in both genesis literals; the contribution floor restriction moved to /agreements/*/*/. Workspace tests, 54 SDK tests and make demo-local pass. Left: the policy update on the live record (a release step), and deploy/GENESIS.md.

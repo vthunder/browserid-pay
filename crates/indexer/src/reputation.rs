@@ -332,24 +332,37 @@ mod tests {
         let w = format!("{}.{}.sig", b64("{}"), b64(&json!({ "grantor": grantor }).to_string()));
         format!("ac~as~{w}~cc")
     }
-    fn contract(id: &str, block: u64, payer: &str, payee: &str, pg: &str, ag: &str, ruling: Option<Value>) -> Vec<Obj> {
-        let base = format!("/agreements/{id}/");
-        let mut v = vec![obj(&base, "proposal", block, "agreement.proposal.v1", json!({ "id": id, "parties": { "proposer": payer, "acceptor": payee }, "roles": { "payer": payer, "payee": payee }, "adjudicator": "judge@d", "paymaster": "https://pay", "bundle": bundle(pg) }))];
-        v.push(obj(&base, "acceptance", block + 1, "agreement.acceptance.v1", json!({ "id": id, "proposal_hash": format!("sha256:h-{base}proposal"), "bundle": bundle(ag) })));
-        v.push(obj(&base, "lock", block + 2, "agreement.lock.v1", json!({ "id": id })));
+    /// One agreement's entries in the layout the record uses: each writer in
+    /// its own place under the id the proposal hashes to. Returns the id too;
+    /// `tag` only makes one proposal differ from another. `ruling` is given
+    /// the id, since a ruling names the agreement it rules on.
+    fn contract(tag: &str, block: u64, payer: &str, payee: &str, pg: &str, ag: &str, ruling: Option<Value>) -> (String, Vec<Obj>) {
+        let proposal = json!({ "tag": tag, "parties": { "proposer": payer, "acceptor": payee }, "roles": { "payer": payer, "payee": payee }, "adjudicator": "judge@d", "paymaster": "https://pay", "bundle": bundle(pg) });
+        let id = crate::index::agreement_id(&proposal);
+        let entry = |who: &str, dir: &str, name: &str, block: u64, schema: &str, v: Value| {
+            let mut o = obj(&format!("/agreements/{id}/{who}/{dir}"), name, block, schema, v);
+            o.creator = who.into();
+            o
+        };
+        let mut v = vec![entry(payer, "", "proposal", block, "agreement.proposal.v1", proposal.clone())];
+        v.push(entry(payee, "", "acceptance", block + 1, "agreement.acceptance.v1", json!({ "id": id, "bundle": bundle(ag) })));
+        v.push(entry("escrow@d", "", "lock", block + 2, "agreement.lock.v1", json!({ "id": id })));
         match ruling {
-            Some(r) => {
-                v.push(obj(&format!("{base}evidence/"), "d", block + 3, "agreement.evidence.v1", json!({ "kind": "dispute", "by": payer })));
-                v.push(obj(&base, "ruling", block + 4, "agreement.ruling.v1", r));
+            Some(mut r) => {
+                r["id"] = json!(id);
+                v.push(entry(payer, "evidence/", "d", block + 3, "agreement.evidence.v1", json!({ "kind": "dispute", "by": payer })));
+                v.push(entry("judge@d", "", "ruling", block + 4, "agreement.ruling.v1", r));
             }
-            None => v.push(obj(&format!("{base}evidence/"), "a", block + 3, "agreement.evidence.v1", json!({ "kind": "acknowledgement", "by": payer }))),
+            None => v.push(entry(payer, "evidence/", "a", block + 3, "agreement.evidence.v1", json!({ "kind": "acknowledgement", "by": payer }))),
         }
-        v
+        (id, v)
     }
 
     fn build(objs: Vec<Obj>, atts: Vec<Obj>) -> Index {
         let ix = Index::open(":memory:").unwrap();
-        ix.rebuild(&objs, &atts, &[], None, &StateRoot { block: 1_000_000, state_root: "r".into(), time: NOW }).unwrap();
+        // The paymaster's listing is how the lock is found.
+        let listing = obj("/providers/paymasters/escrow@d/", "listing", 1, "provider.v1", json!({ "identity": "escrow@d", "origin": "https://pay" }));
+        ix.rebuild(&objs, &atts, &[listing], None, &StateRoot { block: 1_000_000, state_root: "r".into(), time: NOW }).unwrap();
         ix
     }
 
@@ -364,15 +377,16 @@ mod tests {
         let mut objs = vec![];
         // bob delivers for three different accounts, all acknowledged.
         for (i, (payer, pg)) in [("a1@x", "acct-a@x"), ("c1@y", "acct-c@y"), ("d1@z", "acct-d@z")].iter().enumerate() {
-            objs.extend(contract(&format!("agr_{i}"), 10 + i as u64 * 10, payer, "bob+agent@y", pg, "acct-b@y", None));
+            objs.extend(contract(&format!("c{i}"), 10 + i as u64 * 10, payer, "bob+agent@y", pg, "acct-b@y", None).1);
         }
         // one more with bob's own account on both sides: must not count.
-        objs.extend(contract("agr_self", 100, "bobs-other-agent@y", "bob+agent@y", "acct-b@y", "acct-b@y", None));
+        let (self_id, self_objs) = contract("self", 100, "bobs-other-agent@y", "bob+agent@y", "acct-b@y", "acct-b@y", None);
+        objs.extend(self_objs);
         let ix = build(objs, vec![]);
         let card = scorecard(&ix, "bob+agent@y", NOW).unwrap();
         assert_eq!(card["counts"]["counted"], 3);
         assert_eq!(card["n_counterparty_accounts"], 3);
-        let self_input = card["inputs"]["agreements"].as_array().unwrap().iter().find(|i| i["id"] == "agr_self").unwrap();
+        let self_input = card["inputs"]["agreements"].as_array().unwrap().iter().find(|i| i["id"] == self_id.as_str()).unwrap();
         assert_eq!(self_input["counted"], false);
         assert_eq!(self_input["why_not_counted"], "both agents are controlled by the same account");
         // completion (3+1)/(3+2)=0.8; dispute 1; resp 1 → 0.7+0.3=1; breadth 0.5+0.5*log2(4)/4=0.75 → 60
@@ -384,9 +398,9 @@ mod tests {
 
     #[test]
     fn a_lost_ruling_hurts_and_the_judge_flags_are_read() {
-        let ruling = json!({ "id": "agr_r", "outcome": "split", "split": { "payee": "10.00", "payer": "40.00" }, "late_party": "payee", "partial": true });
-        let objs = contract("agr_r", 10, "a1@x", "bob+agent@y", "acct-a@x", "acct-b@y", Some(ruling));
-        let att = obj("/u/judge@d/attestations/bob+agent@y/", "agreement:ruled", 20, "attestation.v1", json!({ "subject": "bob+agent@y", "type": "agreement:ruled", "value": { "contract": "agr_r", "role": "payee", "share": "0.2000", "late": true, "partial": true, "responded": false, "reveals_matched": false }, "issued_at": 1 }));
+        let ruling = json!({ "outcome": "split", "split": { "payee": "10.00", "payer": "40.00" }, "late_party": "payee", "partial": true });
+        let (id, objs) = contract("r", 10, "a1@x", "bob+agent@y", "acct-a@x", "acct-b@y", Some(ruling));
+        let att = obj("/u/judge@d/attestations/bob+agent@y/", "agreement:ruled", 20, "attestation.v1", json!({ "subject": "bob+agent@y", "type": "agreement:ruled", "value": { "contract": id, "role": "payee", "share": "0.2000", "late": true, "partial": true, "responded": false, "reveals_matched": false }, "issued_at": 1 }));
         let ix = build(objs, vec![att]);
         let card = scorecard(&ix, "bob+agent@y", NOW).unwrap();
         let i = &card["inputs"]["agreements"][0];
@@ -406,8 +420,8 @@ mod tests {
 
     #[test]
     fn aggregates_to_the_controlling_account() {
-        let mut objs = contract("agr_1", 10, "a1@x", "bob-a@y", "acct-a@x", "acct-b@y", None);
-        objs.extend(contract("agr_2", 30, "c1@z", "bob-b@y", "acct-c@z", "acct-b@y", None));
+        let mut objs = contract("one", 10, "a1@x", "bob-a@y", "acct-a@x", "acct-b@y", None).1;
+        objs.extend(contract("two", 30, "c1@z", "bob-b@y", "acct-c@z", "acct-b@y", None).1);
         let ix = build(objs, vec![]);
         let card = scorecard(&ix, "acct-b@y", NOW).unwrap();
         assert_eq!(card["counts"]["counted"], 2, "both agents' agreements pooled");
@@ -421,11 +435,11 @@ mod tests {
     /// the fixtures' blocks are far apart and the answer does not move.
     #[test]
     fn tenure_is_measured_in_record_time() {
-        let mut objs = contract("agr_1", 10, "a1@x", "bob@y", "acct-a@x", "acct-b@y", None);
-        objs.extend(contract("agr_2", 900_000, "c1@z", "bob@y", "acct-c@z", "acct-b@y", None));
-        // agr_1's proposal landed at T0; agr_2's a day later.
+        let (first, mut objs) = contract("one", 10, "a1@x", "bob@y", "acct-a@x", "acct-b@y", None);
+        objs.extend(contract("two", 900_000, "c1@z", "bob@y", "acct-c@z", "acct-b@y", None).1);
+        // The first proposal landed at T0; the second a day later.
         for o in objs.iter_mut().filter(|o| o.id == "proposal") {
-            o.time = Some(if o.path.contains("agr_1") { T0 } else { T0 + DAY });
+            o.time = Some(if o.path.contains(&first) { T0 } else { T0 + DAY });
         }
         let ix = build(objs.clone(), vec![]);
         let card = scorecard(&ix, "bob@y", Some(T0 + 45 * DAY)).unwrap();
@@ -437,7 +451,7 @@ mod tests {
 
         // A proposal the record kept no time for is skipped, not guessed:
         // tenure then runs from the next one that has a time.
-        for o in objs.iter_mut().filter(|o| o.id == "proposal" && o.path.contains("agr_1")) {
+        for o in objs.iter_mut().filter(|o| o.id == "proposal" && o.path.contains(&first)) {
             o.time = None;
         }
         let ix = build(objs, vec![]);

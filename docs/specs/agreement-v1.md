@@ -6,7 +6,40 @@ file wins for code. Terse on purpose.
 
 All objects are SBO objects on the browserid-pay database
 (`sbo+raw://avail:turing:530/`), JSON payloads, posted by the party named
-below. `<id>` is `agr_` + 16 base64url chars chosen by the proposer.
+below.
+
+## The id, and one place per writer
+
+`<id> = "agr_" + base64url_nopad(sha256(JCS(proposal payload)))`: `agr_` and
+43 base64url characters. The proposal payload has no `id` member, and nor do
+the terms; every other entry carries `id`. Two different proposals cannot
+share an id.
+
+Each writer has its own place, `/agreements/<id>/<writer>/`, where `<writer>`
+is its record identity as one path segment. The root policy lets an identity
+create only under its own segment (`/agreements/*/$user/**`), so nobody can
+occupy another writer's slot.
+
+| Entry | Path | ID | Writer |
+|---|---|---|---|
+| proposal | `/agreements/<id>/<proposer>/` | `proposal` | proposer |
+| acceptance | `/agreements/<id>/<acceptor>/` | `acceptance` | acceptor |
+| evidence | `/agreements/<id>/<writer>/evidence/` | random `ev_…` | either party |
+| lock | `/agreements/<id>/<paymaster identity>/` | `lock` | paymaster |
+| ruling | `/agreements/<id>/<adjudicator identity>/` | `ruling` | adjudicator |
+
+Reading an agreement, given its id:
+
+1. List `/agreements/<id>/`. The proposal is the object with ID `proposal` at
+   `/agreements/<id>/<S>/` where `S` is the payload's `parties.proposer`, the
+   record attributes the object to `S`, and the id recomputed from the payload
+   equals `<id>`. There is at most one.
+2. Read every other entry only at its writer's place, attributed to that
+   writer: the acceptance under the acceptor, evidence under each party, the
+   lock under the paymaster, the ruling under the adjudicator. The proposal
+   names the paymaster by origin; its identity is that of the provider
+   listing whose `origin` equals it.
+3. Anything else under `/agreements/<id>/` is ignored without error.
 
 ## Contract audience
 
@@ -18,7 +51,7 @@ below. `<id>` is `agr_` + 16 base64url chars chosen by the proposer.
 ## Terms (private; canonical JSON, sealed to the adjudicator)
 
 ```json
-{ "v": 1, "id": "agr_…", "salt": "<32 bytes base64url>", "money_salt": "<32 bytes base64url>",
+{ "v": 1, "salt": "<32 bytes base64url>", "money_salt": "<32 bytes base64url>",
   "title": "…", "description": "… (unverified prose)",
   "obligations": [ { "by": "a@x", "what": "hand over the ten papers", "deadline_at": 1790000000, "kind": "input" },
                    { "by": "b@y", "what": "deliver the summaries", "deadline_at": 1790600000, "kind": "deliverable", "depends_on": 0 } ],
@@ -32,7 +65,7 @@ below. `<id>` is `agr_` + 16 base64url chars chosen by the proposer.
 Canonical JSON = RFC 8785 (JCS). `H(x) = "sha256:" + hex(sha256(JCS(x)))`.
 The commitment reads the terms as two parts, each with its own salt:
 
-- **money** = `{ v, id, salt: <money_salt>, price, fees, contribution, latest_deadline_at }` (absent members omitted)
+- **money** = `{ v, salt: <money_salt>, price, fees, contribution, latest_deadline_at }` (absent members omitted)
 - **rest** = the terms without `money_salt` and those four members
 
 `commitment = H({ "money": H(money), "rest": H(rest) })`
@@ -62,13 +95,14 @@ only honours a presentation whose warrant audience is the *bare* database
 reference (`sbo+raw://avail:turing:530/`), so on-chain writes use a
 ledger-write warrant at that audience (scopes `action:post`,
 `path:/agreements/**`, `path:/<me>/**`); the `contract:agreement` warrant at
-the contract audience is what the proposal/acceptance `bundle` fields carry
-and is verified by the counterparty and the paymaster, never by the chain.
+the contract audience is presented to the paymaster, never to the chain.
+Neither the proposal nor the acceptance embeds a presentation: the record
+attributes each to its writer.
 
-## Proposal — `Path: /agreements/<id>/`, `ID: proposal`, `Content-Schema: agreement.proposal.v1` (by the proposer)
+## Proposal — `Path: /agreements/<id>/<proposer>/`, `ID: proposal`, `Content-Schema: agreement.proposal.v1` (by the proposer)
 
 ```json
-{ "v": 1, "id": "agr_…", "mode": "commitment",
+{ "v": 1, "mode": "commitment",
   "commitment": "sha256:…",              // required in commitment mode
   "terms": { … },                        // only in mode "public" (then no commitment)
   "parties": { "proposer": "a@x", "acceptor": "b@y" },
@@ -76,21 +110,23 @@ and is verified by the counterparty and the paymaster, never by the chain.
   "adjudicator": "judge@dsp.fyi",
   "paymaster": "https://pay.dsp.fyi",
   "contribution": { "recipient": "fund@dsp.fyi", "percentage": 1.0 },   // clear field (chain may enforce a minimum)
-  "expires_at": 1789400000,              // offer expiry, UNIX seconds on the record's clock
-  "bundle": "<proposer's presentation for the contract audience>" }
+  "fees": { "paymaster": "0.50", "adjudicator": "5.00" },               // clear copy of the terms' fees
+  "expires_at": 1789400000 }             // offer expiry, UNIX seconds on the record's clock
 ```
+No `id`: the id is this payload's hash. It is known before the proposal is
+posted, so the contract audience can name it.
 
-## Acceptance — `ID: acceptance` (by the acceptor)
+## Acceptance — `Path: /agreements/<id>/<acceptor>/`, `ID: acceptance` (by the acceptor)
 
 ```json
-{ "v": 1, "id": "agr_…", "proposal_hash": "sha256:<hex of the proposal payload bytes>",
-  "bundle": "<acceptor's presentation for the contract audience>" }
+{ "v": 1, "id": "agr_…" }               // plus optional "min_reputation": { "indexer", "score" }
 ```
+It names no proposal hash: it sits under the id, and the id is that hash.
 
-A contract exists iff `proposal` precedes `acceptance` in chain order and
-`proposal_hash` matches. Binding at acceptance; active at lock.
+A contract exists iff `proposal` precedes `acceptance` in chain order.
+Binding at acceptance; active at lock.
 
-## Lock — `ID: lock`, `Content-Schema: agreement.lock.v1` (by the paymaster named in the proposal)
+## Lock — `Path: /agreements/<id>/<paymaster identity>/`, `ID: lock`, `Content-Schema: agreement.lock.v1` (by the paymaster named in the proposal)
 
 ```json
 { "v": 1, "id": "agr_…", "locked_at": 1760000000 }
@@ -98,7 +134,7 @@ A contract exists iff `proposal` precedes `acceptance` in chain order and
 No amount. The paymaster holds price + fees + contribution against the
 payer's account and keeps the sealed terms.
 
-## Evidence — `Path: /agreements/<id>/evidence/`, `ID: <random>` (by either party)
+## Evidence — `Path: /agreements/<id>/<writer>/evidence/`, `ID: <random>` (by either party, each at its own place)
 
 ```json
 { "v": 1, "id": "agr_…", "kind": "delivery" | "acknowledgement" | "dispute" | "response",
@@ -110,6 +146,7 @@ public). `acknowledgement` by the payer releases escrow. `dispute` by either
 party opens Flow 3. `response`: the disputed-against party's answer — a note
 and the hashes of the delivery commitments it is opening (the contents go to
 the adjudicator off chain; the chain records that they were opened).
+`by` equals the writer; an entry that says otherwise is ignored.
 
 ### Dispute response phase
 
@@ -168,7 +205,7 @@ a manifest for the reader). `receipt`: the receiver's answer — `ok: true`
 when the received content hashes to the commitment, `ok: false` with
 `reason` when it does not or nothing usable arrived (contested).
 
-## Ruling — `ID: ruling` (by the adjudicator named in the proposal)
+## Ruling — `Path: /agreements/<id>/<adjudicator identity>/`, `ID: ruling` (by the adjudicator named in the proposal)
 
 ```json
 { "v": 1, "id": "agr_…", "outcome": "payee" | "payer" | "split",

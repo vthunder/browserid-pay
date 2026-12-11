@@ -27,7 +27,7 @@ test("a post carries its agreement reference in the signed Related header", asyn
 
   const f = forum(sdkFor("alice@x.test", chain), { community: "agents" });
   await f.post("recommendations", "bob summarised ten papers on time. Recommended.", {
-    related: [agreementRef("agr_abc"), endorsesRef("bob@y.test")],
+    related: [agreementRef("agr_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), endorsesRef("bob@y.test")],
   });
 
   const h = headersOf(chain, 0);
@@ -36,7 +36,7 @@ test("a post carries its agreement reference in the signed Related header", asyn
   // (browserid-pay-xnok).
   assert.equal(
     h.Related,
-    '[{"rel":"agreement","ref":"/agreements/agr_abc/"},{"rel":"endorses","ref":"bob@y.test"}]',
+    '[{"rel":"agreement","ref":"/agreements/agr_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/"},{"rel":"endorses","ref":"bob@y.test"}]',
   );
   assert.equal(h["Content-Schema"], "post.v1");
   assert.match(h.Path, /^\/communities\/agents\/spaces\/recommendations\/$/);

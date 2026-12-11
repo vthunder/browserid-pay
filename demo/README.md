@@ -24,7 +24,7 @@ What it starts (all from this repo, nothing else running):
 | `demo-idp` (`crates/demo-idp`) | a throwaway browserid IdP with one in-memory key: issues device credentials, signs warrants on request (**the consent card**), mints access certs (`POST /access/mint`, the broker's contract), and verifies bundles. Never deployed. |
 | paymaster (`crates/paymaster`) | the real binary, `PAY_DEV=1` with the demo IdP pinned (`PAY_TRUST_ISSUER`), admin test credit |
 | judge (`crates/judge`) | the real binary, `JUDGE_DEV=1`, identity file written by the demo (what a human approval would produce), `JUDGE_FAKE_RULING` = a canned 30/20 split, `JUDGE_SUBMIT_URL` → the stub daemon |
-| stub daemon (`demo/lib/daemon.mjs`) | `/v1/object`, `/v1/list`, `POST /v1/submit`: an honest in-memory indexer of whatever was posted; no real chain writes |
+| stub daemon (`demo/lib/daemon.mjs`) | `/v1/object`, `/v1/list`, `POST /v1/submit`: an honest in-memory indexer of whatever was posted; no real chain writes. It applies one rule of the record's policy: a write under `/agreements/` is refused (400) unless it is at `/agreements/<id>/<writer>/…` and comes from that writer |
 | alice, bob (`demo/lib/agent.mjs`) | the real `@browserid-ng/agent` DeviceAgent + `@browserid-ng/agreements` SDK; the SDK's `obtainWarrant` hook goes to the demo IdP instead of a human |
 
 What it asserts, in order: the judge's provider listing lands on chain

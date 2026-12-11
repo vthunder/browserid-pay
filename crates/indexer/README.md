@@ -44,22 +44,46 @@ An agreement row carries `expires_at` (from the proposal), and for each of the
 proposal, acceptance, lock and ruling both `<name>_block` and `<name>_time`.
 Each evidence entry carries `block` and `time`.
 
+## Which entries make an agreement
+
+Every writer has its own place inside an agreement, and the agreement's id is
+the hash of its proposal: `agr_` + base64url (no padding) of the SHA-256 of the
+proposal payload's canonical JSON (sorted keys, no whitespace).
+
+| entry | path | id | counted when written by |
+|---|---|---|---|
+| proposal | `/agreements/<id>/<proposer>/` | `proposal` | the proposer the payload names, and the payload hashes to `<id>` |
+| acceptance | `/agreements/<id>/<acceptor>/` | `acceptance` | the acceptor |
+| evidence | `/agreements/<id>/<party>/evidence/` | any | that party (proposer or acceptor) |
+| lock | `/agreements/<id>/<paymaster identity>/` | `lock` | the paymaster |
+| ruling | `/agreements/<id>/<adjudicator>/` | `ruling` | the adjudicator |
+
+An agreement exists once its proposal does. Every other entry is read only at
+its writer's own place and only when the record attributes it to that writer
+(`creator`); anything else under `/agreements/` is ignored. Identities are
+compared here exactly as written, since they are path segments.
+
+The proposal names its paymaster by origin, so the paymaster's identity comes
+from the provider listing (`/providers/paymasters/<identity>/listing`) whose
+`origin` equals it (a trailing `/` aside). With no such listing the agreement
+has no lock yet. If several listings declare the same origin, the one listed
+first is used.
+
+An agreement is referred to by its container, `/agreements/<id>/`: that is the
+`ref` to pass to `/v1/referencing`, and what a post's `Related` header carries.
+A row's `references` give the real path of each entry.
+
 ## Agreement state (derived, first match wins)
 
 | state | rule |
 |---|---|
-| `ruled` | a `ruling` object exists, not ordered before the proposal |
-| `settled` | an `acknowledgement` evidence object exists, or an `agreement:settled` attestation names the contract |
+| `ruled` | a `ruling` exists, not ordered before the proposal |
+| `settled` | an `acknowledgement` evidence object exists, or an `agreement:settled` attestation names the agreement |
 | `disputed` | a `dispute` evidence object exists |
-| `locked` | a `lock` object exists, not ordered before the acceptance |
-| `accepted` | an `acceptance`, not ordered before the proposal, whose `proposal_hash` equals `sha256:<the daemon's object_hash of the proposal>` |
+| `locked` | a `lock` exists, not ordered before the acceptance |
+| `accepted` | an `acceptance` exists, not ordered before the proposal |
 | `expired` | no acceptance and the record's time is past the proposal's `expires_at` |
 | `proposed` | otherwise |
-
-An acceptance with no preceding proposal is ignored (dangling paper). *Who*
-wrote a lock or ruling is not checked here — the daemon exposes creators as
-key hashes, not identities; the paymaster and adjudicator enforce that on their
-side (the root policy cannot, see `deploy/GENESIS.md`).
 
 ## Reputation: the scorecard (`/v1/reputation?subject=…`)
 
@@ -117,7 +141,8 @@ each result — and, for enumerations, the whole subtree — to `state_root`.
 This indexer serves the cheap version: references + the root it indexed
 against. Adding proofs means fetching each object with `proof=1` (SBOQ
 inclusion proof) and, for `/v1/agreements/<id>`, a subtree proof for
-`/agreements/<id>/` so the client can verify completeness. The daemon
+`/agreements/<id>/` so the client can verify completeness (it covers every
+writer's place). The daemon
 already serves `proof=1`; the subtree proof endpoint does not exist yet.
 
 ## Config (env)
