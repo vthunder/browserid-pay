@@ -59,3 +59,23 @@ test("envelope: canonical header order, hash, signature verifies", () => {
   assert.equal(back.payload.toString(), '{"v":1}');
   assert.throws(() => buildEnvelope({ path: "/x", id: "y", publicKeyHex: "k", sign: () => new Uint8Array(64) }), /end with/);
 });
+
+test("terms commitment: two parts, one value, pinned against the Rust services", async () => {
+  const { termsParts, termsCommitment, combineParts } = await import("../src/jcs.mjs");
+  // The same terms as crates/chain/src/terms.rs `the_commitment_matches_the_sdk`.
+  const terms = { v: 1, id: "agr_t", salt: "r", money_salt: "m", title: "ten summaries",
+    obligations: [{ by: "b@y", what: "deliver", deadline_block: 9 }],
+    price: { amount: "50.00", currency: "USD" }, fees: { paymaster: "0.50", adjudicator: "5.00" },
+    contribution: { recipient: "fund@dsp.fyi", percentage: 1.5 }, latest_deadline_block: 9, evidence: "ten files" };
+  const { money, rest } = termsParts(terms);
+  assert.deepEqual(Object.keys(money).sort(), ["contribution", "fees", "id", "latest_deadline_block", "price", "salt", "v"]);
+  assert.equal(money.salt, "m");
+  assert.equal(rest.salt, "r");
+  assert.equal(rest.price, undefined);
+  assert.equal(rest.money_salt, undefined);
+  const c = termsCommitment(terms);
+  assert.equal(combineParts(commitment(money), commitment(rest)), c);
+  assert.notEqual(termsCommitment({ ...terms, title: "eleven" }), c);
+  assert.notEqual(termsCommitment({ ...terms, price: { amount: "60.00", currency: "USD" } }), c);
+  assert.equal(c, "sha256:fac62a8e53eb065fdd101ee8e2f239d826b73ce96875fbef3dbcdd526ed574ce");
+});

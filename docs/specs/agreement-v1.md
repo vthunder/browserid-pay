@@ -18,17 +18,31 @@ below. `<id>` is `agr_` + 16 base64url chars chosen by the proposer.
 ## Terms (private; canonical JSON, sealed to the adjudicator)
 
 ```json
-{ "v": 1, "id": "agr_…", "salt": "<32 bytes base64url>",
+{ "v": 1, "id": "agr_…", "salt": "<32 bytes base64url>", "money_salt": "<32 bytes base64url>",
   "title": "…", "description": "… (unverified prose)",
   "obligations": [ { "by": "a@x", "what": "hand over the ten papers", "deadline_block": 3891000, "kind": "input" },
                    { "by": "b@y", "what": "deliver the summaries", "deadline_block": 3921000, "kind": "deliverable", "depends_on": 0 } ],
   "price": { "amount": "50.00", "currency": "USD" },
   "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
   "evidence": "what counts as delivered, in words",
-  "contribution": { "recipient": "fund@dsp.fyi", "percentage": 1.0 } }
+  "contribution": { "recipient": "fund@dsp.fyi", "percentage": 1.0 },
+  "latest_deadline_block": 3921000 }
 ```
 
-Canonical JSON = RFC 8785 (JCS). `commitment = "sha256:" + hex(sha256(canonical_terms))`.
+Canonical JSON = RFC 8785 (JCS). `H(x) = "sha256:" + hex(sha256(JCS(x)))`.
+The commitment reads the terms as two parts, each with its own salt:
+
+- **money** = `{ v, id, salt: <money_salt>, price, fees, contribution, latest_deadline_block }` (absent members omitted)
+- **rest** = the terms without `money_salt` and those four members
+
+`commitment = H({ "money": H(money), "rest": H(rest) })`
+
+One value is signed, so both parts are agreed or neither is. The paymaster
+is shown the money part and `H(rest)` and checks them against the
+commitment; it never sees the rest. `latest_deadline_block` is the largest
+`deadline_block` among the obligations (omitted when none has one); the
+acceptor checks that, and that `fees` and `contribution` equal the
+proposal's clear copies, before accepting.
 Sealed copy — **`sealed-mlkem768-v1`** (the adjudicator's `sealing_key` is a
 raw ML-KEM-768 encapsulation key, 1184 bytes, base64url):
 `(kct, shared)` = ML-KEM-768.Encaps(rpk), `kct` being 1088 bytes; `key` =
@@ -171,7 +185,7 @@ window lapses.
 
 | route | who | body |
 |---|---|---|
-| `POST /api/escrow/lock` | payer's agent | `{ presentation (contract audience), acceptance_bundle (the payee's presentation for the contract: the acceptance's `bundle`, or the proposal's when the proposer is the payee), proposal: <proposal payload>, price, fees, contribution, sealed_terms }` → `{ lock }` — money fields are decimal strings or `{ amount, currency }` (the terms' shape) |
+| `POST /api/escrow/lock` | payer's agent | `{ presentation (contract audience), acceptance_bundle (the payee's presentation for the contract: the acceptance's `bundle`, or the proposal's when the proposer is the payee), proposal: <proposal payload>, money, rest_hash, sealed_terms }` → `{ lock }` — `money` is the opened money part of the terms and `rest_hash` is `H(rest)`; refused with `terms_mismatch` unless they hash to the proposal's commitment and the money part's `fees` and `contribution` equal the proposal's. For a public proposal the money part is read from the proposal's `terms` instead |
 | `POST /api/escrow/<id>/acknowledge` | payer's agent | `{ presentation (contract audience) }` → releases to payee, pays fees + contribution, returns adjudicator fee |
 | `POST /api/escrow/<id>/dispute` | either party's agent | `{ presentation (contract audience) }` → freezes; returns `{ sealed_terms }` for the adjudicator |
 | `POST /api/escrow/<id>/ruling` | the adjudicator | `{ presentation (paymaster audience, identity = named adjudicator), ruling }` → settles per ruling |
@@ -187,9 +201,9 @@ presentation) is debited and refunded, the payee's grantor (from
 
 The `contract:agreement` scope's `cap` bounds `price + fees + contribution`;
 `counterparties` (if present) must cover the other party; `max_duration`
-(if present) must cover the latest obligation deadline, which the SDK sends to
-the paymaster at lock as `latest_deadline_block` alongside the height the lock
-landed at. Those two also size the abandonment backstop. That deadline is a
+(if present) must cover the latest obligation deadline, which the paymaster
+reads from the money part (`latest_deadline_block`) and records alongside the
+height the lock landed at. Those two also size the abandonment backstop. That deadline is a
 BLOCK HEIGHT and the warrant expiry is wall-clock, so the conversion is
 **pessimistic**: estimate at ~20s a block and add margin. Blocks can only run
 slower than nominal, never faster, so the real deadline can only fall later

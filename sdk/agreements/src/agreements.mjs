@@ -1,6 +1,6 @@
 // The five verbs (plus fund and status). Wire shapes: docs/specs/agreement-v1.md.
-import { randomBytes } from "node:crypto";
-import { canonicalize, commitment, sha256hex } from "./jcs.mjs";
+import { randomBytes, createHash } from "node:crypto";
+import { canonicalize, commitment, sha256hex, termsParts, termsCommitment } from "./jcs.mjs";
 import { buildEnvelope, chainKey } from "./envelope.mjs";
 import { seal } from "./seal.mjs";
 import { scopeEntryEq } from "@browserid-ng/agent";
@@ -406,8 +406,15 @@ export class Agreements {
       ob.kind === "payment" || ob.deadline_block != null
         ? ob
         : { ...ob, deadline_block: head + windowBlocks(DEFAULT_OBLIGATION_DEADLINE) }));
-    const full = { v: 1, id, salt, ...terms, obligations: bounded, fees, contribution: contributionOut };
-    const com = commitment(full);
+    // The money part has its own salt, so the paymaster, which is shown that
+    // part, cannot guess at the rest from its hash. Derived from `salt` so a
+    // resumed proposal needs only the one value back.
+    const money_salt = createHash("sha256").update("agreement.v1 money salt").update(salt).digest("base64url");
+    // The latest deadline is stated in the money part: the paymaster sizes the
+    // abandonment backstop from it, and must not take one party's word for it.
+    const latest = latestDeadline(bounded);
+    const full = { v: 1, id, salt, money_salt, ...terms, obligations: bounded, fees, contribution: contributionOut, ...(latest != null ? { latest_deadline_block: latest } : {}) };
+    const com = termsCommitment(full);
     const totalMinor = totalOf(full);
     const currency = full.price.currency;
     // Obtain the warrants (this is the human's consent card) but do NOT embed
@@ -455,8 +462,15 @@ export class Agreements {
     if (p.expires_block && p.expires_block < (await this.chain.head())) throw new AgreementError("expired");
     const full = p.mode === "public" ? p.terms : terms;
     if (!full) throw new AgreementError("terms_required");
-    if (p.mode !== "public" && commitment(full) !== p.commitment) throw new AgreementError("commitment_mismatch");
+    if (p.mode !== "public" && termsCommitment(full) !== p.commitment) throw new AgreementError("commitment_mismatch");
     if (full.id !== id) throw new AgreementError("terms_id_mismatch");
+    // The money part is all the paymaster sees, so what it says has to agree
+    // with the rest: the deadline it states, and the fees and contribution the
+    // proposal shows in the clear.
+    if ((full.latest_deadline_block ?? null) !== latestDeadline(full.obligations)) throw new AgreementError("terms_inconsistent", "latest_deadline_block is not the latest obligation deadline");
+    for (const k of ["fees", "contribution"]) {
+      if (p[k] !== undefined && canonicalize(p[k]) !== canonicalize(full[k] ?? null)) throw new AgreementError("terms_inconsistent", `proposal.${k} differs from the terms`);
+    }
     const totalMinor = totalOf(full);
     const currency = full.price.currency;
     // Learn early whether I even qualify, so I do not take on work the
@@ -500,17 +514,13 @@ export class Agreements {
     const adjudicator = st.adjudicator?.sealing_key ? st.adjudicator : await this.#adjudicatorFor(p);
     const sealed_terms = adjudicator?.sealing_key ? seal(canonicalize(st.terms), adjudicator.sealing_key) : null;
     const presentation = await this.#contractAssertion(id);
-    // The payee's bundle: its grantor is the account the price is released to.
-    // The latest obligation deadline, so the paymaster can check `max_duration`
-    // and size the abandonment backstop without opening the sealed terms.
-    // WITHOUT this the backstop falls back to its floor and fires a day after
-    // the lock on every agreement, however long (browserid-pay-usj3).
-    const deadlines = (st.terms.obligations || []).map((o) => o.deadline_block).filter(Number.isFinite);
-    const body = {
-      presentation, proposal: p,
-      price: st.terms.price, fees: st.terms.fees, contribution: p.contribution, sealed_terms,
-      ...(deadlines.length ? { latest_deadline_block: Math.max(...deadlines) } : {}),
-    };
+    // The paymaster is shown the money part of the terms and the hash of the
+    // rest. It checks them against the proposal's commitment, so the price,
+    // fees and deadline it acts on are the ones both parties signed. The
+    // deadline is in there: without it the abandonment backstop falls back to
+    // its floor and fires a day after the lock (browserid-pay-usj3).
+    const { money, rest } = termsParts(st.terms);
+    const body = { presentation, proposal: p, money, rest_hash: commitment(rest), sealed_terms };
     return this.#paymaster(p.paymaster, "/api/escrow/lock", body);
   }
 
@@ -1159,6 +1169,12 @@ export class Agreements {
 }
 
 /** price + fees + contribution, in minor units. */
+/** The latest obligation deadline (a block height), or null when none has one. */
+export function latestDeadline(obligations) {
+  const d = (obligations || []).map((o) => o.deadline_block).filter(Number.isFinite);
+  return d.length ? Math.max(...d) : null;
+}
+
 export function totalOf(terms) {
   const price = money(terms.price.amount);
   const fees = money(terms.fees?.paymaster ?? "0") + money(terms.fees?.adjudicator ?? "0");

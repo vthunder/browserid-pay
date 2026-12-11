@@ -351,10 +351,12 @@ dependencies = [
  "base64",
  "browserid-agent",
  "browserid-core",
+ "hex",
  "reqwest",
  "sbo-core",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
 ]

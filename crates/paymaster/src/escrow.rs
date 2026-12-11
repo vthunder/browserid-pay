@@ -228,11 +228,16 @@ fn money(v: &Value, what: &str) -> Result<i64, EscrowError> {
 pub struct LockRequest {
     pub presentation: String,
     pub proposal: Value,
-    pub price: Value,
+    /// The money part of the terms, opened (agreement-v1, "Terms"): `v`, `id`,
+    /// `salt`, `price`, `fees`, `contribution`, `latest_deadline_block`.
+    /// Checked against the proposal's commitment together with `rest_hash`,
+    /// so the amounts charged are the ones both parties signed. Ignored for a
+    /// public proposal, whose terms are on the ledger.
     #[serde(default)]
-    pub fees: Value,
+    pub money: Value,
+    /// The hash of the other part of the terms, which the paymaster never sees.
     #[serde(default)]
-    pub contribution: Value,
+    pub rest_hash: Option<String>,
     #[serde(default)]
     pub sealed_terms: Option<String>,
     /// Ignored. The payee's consent and identity now come from the ACCEPTANCE
@@ -242,13 +247,42 @@ pub struct LockRequest {
     /// still parse.
     #[serde(default)]
     pub acceptance_bundle: Option<String>,
-    /// The latest obligation deadline, as a BLOCK HEIGHT, so `max_duration` can
-    /// be checked and the abandonment backstop sized without opening the sealed
-    /// terms. Renamed with the type change (browserid-pay-e1ou): a height and a
-    /// unix timestamp are both integers, so an old client's value would be read
-    /// as a block in the distant past and silently misjudged.
-    #[serde(default)]
-    pub latest_deadline_block: Option<i64>,
+}
+
+/// The money part this lock is for, tied to what both parties signed. For a
+/// commitment proposal it is the caller's opened part, accepted only when it
+/// and `rest_hash` hash to the proposal's commitment. For a public proposal it
+/// is read from the terms on the ledger.
+fn agreed_money(id: &str, p: &Value, req: &LockRequest) -> Result<Value, EscrowError> {
+    let money = if let Some(terms) = p.get("terms").filter(|t| t.is_object()) {
+        chain::terms::money_part(terms)
+    } else {
+        let committed = proposal_str(p, &["commitment"])?;
+        let rest_hash = req.rest_hash.as_deref().ok_or_else(|| err("bad_request", "rest_hash required"))?;
+        if !req.money.is_object() {
+            return Err(err("bad_request", "money (the opened money part of the terms) required"));
+        }
+        if req.money.get("salt").and_then(|s| s.as_str()).is_none_or(str::is_empty) {
+            return Err(err("bad_request", "money.salt required"));
+        }
+        if chain::terms::combine(&chain::terms::hash(&req.money), rest_hash) != committed {
+            return Err(err("terms_mismatch", "the money part does not match the proposal's commitment"));
+        }
+        req.money.clone()
+    };
+    if money.get("id").and_then(|v| v.as_str()) != Some(id) {
+        return Err(err("terms_mismatch", "the money part is for another agreement"));
+    }
+    // Fees and contribution are also in the clear on the proposal, where a
+    // chain policy can read them. They must say the same thing.
+    for k in ["fees", "contribution"] {
+        if let (Some(clear), Some(agreed)) = (p.get(k), money.get(k)) {
+            if chain::terms::canonical(clear) != chain::terms::canonical(agreed) {
+                return Err(err("terms_mismatch", format!("proposal.{k} differs from the terms")));
+            }
+        }
+    }
+    Ok(money)
 }
 
 fn proposal_str<'a>(p: &'a Value, path: &[&str]) -> Result<&'a str, EscrowError> {
@@ -432,11 +466,16 @@ pub async fn lock(
         }
     }
     let reputation_seen = if seen.is_empty() { None } else { Some(Value::Object(seen).to_string()) };
-    let price = money(&req.price, "price")?;
-    let paymaster_fee = req.fees.get("paymaster").map(|v| money(v, "fees.paymaster")).transpose()?.unwrap_or(0);
-    let adjudicator_fee = req.fees.get("adjudicator").map(|v| money(v, "fees.adjudicator")).transpose()?.unwrap_or(0);
-    let contribution_recipient = req.contribution.get("recipient").and_then(|v| v.as_str()).map(String::from);
-    let contribution = contribution_minor(&req.contribution, price)?;
+    let agreed = agreed_money(&id, p, &req)?;
+    let null = Value::Null;
+    let price = money(agreed.get("price").unwrap_or(&null), "price")?;
+    let fees = agreed.get("fees").unwrap_or(&null);
+    let paymaster_fee = fees.get("paymaster").map(|v| money(v, "fees.paymaster")).transpose()?.unwrap_or(0);
+    let adjudicator_fee = fees.get("adjudicator").map(|v| money(v, "fees.adjudicator")).transpose()?.unwrap_or(0);
+    let agreed_contribution = agreed.get("contribution").unwrap_or(&null);
+    let contribution_recipient = agreed_contribution.get("recipient").and_then(|v| v.as_str()).map(String::from);
+    let contribution = contribution_minor(agreed_contribution, price)?;
+    let latest_deadline_block = agreed.get("latest_deadline_block").and_then(|v| v.as_i64());
     let total = price + paymaster_fee + adjudicator_fee + contribution;
     if price <= 0 {
         return Err(err("bad_request", "price must be positive"));
@@ -445,7 +484,7 @@ pub async fn lock(
     // cannot read the chain must not guess how long the money is committed for.
     let head = reader.head_block().await
         .map_err(|e| err("chain_unavailable", format!("chain head: {e}")))? as i64;
-    if let (Some(max), Some(deadline_block)) = (grant.max_duration_secs, req.latest_deadline_block) {
+    if let (Some(max), Some(deadline_block)) = (grant.max_duration_secs, latest_deadline_block) {
         // Blocks can only run SLOWER than nominal, so the real duration can only
         // exceed this estimate. Inflate it before comparing: the grant is the
         // payer's protection, and erring the other way would admit an agreement
@@ -486,7 +525,7 @@ pub async fn lock(
             tx.execute(
                 "INSERT INTO escrows(id, state, payer, payee, adjudicator, price_minor, paymaster_fee_minor, adjudicator_fee_minor, contribution_minor, contribution_recipient, currency, sealed_terms, proposal, warrant_key, locked_at, payer_account, payee_account, reputation_seen, latest_deadline_block, locked_block)
                  VALUES(?1,'locked',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
-                params![id, payer, payee, adjudicator, price, paymaster_fee, adjudicator_fee, contribution, contribution_recipient, deployment_currency, req.sealed_terms, p.to_string(), warrant_key, now, payer_account, payee_account, reputation_seen, req.latest_deadline_block, head],
+                params![id, payer, payee, adjudicator, price, paymaster_fee, adjudicator_fee, contribution, contribution_recipient, deployment_currency, req.sealed_terms, p.to_string(), warrant_key, now, payer_account, payee_account, reputation_seen, latest_deadline_block, head],
             )?;
             Db::insert_receipt(
                 &tx,
@@ -1105,8 +1144,21 @@ pub(crate) mod tests {
         assert_eq!(lock_t(&s, &rep, u).await.err().unwrap().error, "reputation_unavailable");
     }
 
-    fn proposal(id: &str) -> Value {
-        json!({ "v": 1, "id": id, "mode": "commitment", "commitment": "sha256:00",
+    /// The money part every test agreement uses unless it says otherwise.
+    fn money_part(id: &str, latest_deadline_block: Option<i64>) -> Value {
+        let mut m = json!({ "v": 1, "id": id, "salt": "money-salt", "price": { "amount": "50.00", "currency": "USD" },
+            "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
+            "contribution": { "recipient": "fund@dsp.test", "percentage": 1.0 } });
+        if let Some(b) = latest_deadline_block { m["latest_deadline_block"] = json!(b); }
+        m
+    }
+    const REST_HASH: &str = "sha256:rest";
+
+    fn proposal(id: &str) -> Value { proposal_for(id, &money_part(id, None)) }
+
+    fn proposal_for(id: &str, money: &Value) -> Value {
+        json!({ "v": 1, "id": id, "mode": "commitment",
+            "commitment": chain::terms::combine(&chain::terms::hash(money), REST_HASH),
             "parties": { "proposer": "alice+agent@x.test", "acceptor": "bob+agent@y.test" },
             "roles": { "payer": "alice+agent@x.test", "payee": "bob+agent@y.test" },
             "adjudicator": "judge+agent@dsp.test", "paymaster": ORIGIN,
@@ -1132,6 +1184,15 @@ pub(crate) mod tests {
             let c = Self::default();
             let path = format!("/agreements/{id}/");
             c.put(&path, "proposal", "alice+agent@x.test", proposal(id));
+            c.put(&path, "acceptance", "bob+agent@y.test", json!({ "v": 1, "id": id }));
+            c
+        }
+        /// The same pair around a proposal the test built itself.
+        fn agreement_with(proposal: Value) -> Self {
+            let c = Self::default();
+            let path = format!("/agreements/{}/", proposal["id"].as_str().unwrap());
+            let id = proposal["id"].clone();
+            c.put(&path, "proposal", "alice+agent@x.test", proposal);
             c.put(&path, "acceptance", "bob+agent@y.test", json!({ "v": 1, "id": id }));
             c
         }
@@ -1165,8 +1226,8 @@ pub(crate) mod tests {
         LockRequest {
             presentation: presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &aud, vec![contract_scope(cap, counterparties)], 1),
             acceptance_bundle: Some(presentation(&s.issuer, "bob@y.test", "bob+agent@y.test", &aud, vec![contract_scope("60.00", None)], 9)),
-            proposal: proposal(id), price: json!("50.00"), fees: json!({ "paymaster": "0.50", "adjudicator": "5.00" }),
-            contribution: json!({ "recipient": "fund@dsp.test", "percentage": 1.0 }), sealed_terms: Some("sealed".into()), latest_deadline_block: None,
+            proposal: proposal(id), money: money_part(id, None), rest_hash: Some(REST_HASH.into()),
+            sealed_terms: Some("sealed".into()),
         }
     }
 
@@ -1177,7 +1238,54 @@ pub(crate) mod tests {
         // The payee registers once, the way a real acceptor does at accept
         // time, so the paymaster knows which account its earnings belong to.
         register_payee(s, "bob@y.test", "bob+agent@y.test").await;
-        lock(&s.verify, &s.db, &Log, rep, ORIGIN, "USD", &FakeChain::agreement(&id), req).await
+        let _ = id;
+        lock(&s.verify, &s.db, &Log, rep, ORIGIN, "USD", &FakeChain::agreement_with(req.proposal.clone()), req).await
+    }
+
+    /// The amounts come from what both parties signed, not from the caller.
+    #[tokio::test]
+    async fn a_lock_is_refused_when_the_money_part_is_not_the_one_committed_to() {
+        let s = setup();
+        let rep = crate::reputation::Reputation::new(true);
+        // A cheaper price than the proposal committed to.
+        let mut cheap = lock_req(&s, "agr_m1", "60.00", None);
+        cheap.money["price"]["amount"] = json!("5.00");
+        assert_eq!(lock_t(&s, &rep, cheap).await.err().unwrap().error, "terms_mismatch");
+        // The right money part against another rest.
+        let mut other = lock_req(&s, "agr_m2", "60.00", None);
+        other.rest_hash = Some("sha256:other".into());
+        assert_eq!(lock_t(&s, &rep, other).await.err().unwrap().error, "terms_mismatch");
+        // Fees in the clear that differ from the committed ones.
+        let mut fees = lock_req(&s, "agr_m3", "60.00", None);
+        fees.proposal["fees"] = json!({ "paymaster": "0.00", "adjudicator": "5.00" });
+        assert_eq!(lock_t(&s, &rep, fees).await.err().unwrap().error, "terms_mismatch");
+        // Nothing opened at all.
+        let mut none = lock_req(&s, "agr_m4", "60.00", None);
+        none.money = Value::Null;
+        assert_eq!(lock_t(&s, &rep, none).await.err().unwrap().error, "bad_request");
+        // And the matching one locks.
+        let e = lock_t(&s, &rep, lock_req(&s, "agr_m5", "60.00", None)).await.unwrap();
+        assert_eq!(e.price_minor, 5_000);
+    }
+
+    /// A public proposal carries its terms; the caller's figures are ignored.
+    #[tokio::test]
+    async fn a_public_proposal_is_locked_at_the_price_on_the_ledger() {
+        let s = setup();
+        let rep = crate::reputation::Reputation::new(true);
+        let mut req = lock_req(&s, "agr_pub", "60.00", None);
+        let mut p = proposal("agr_pub");
+        p["mode"] = json!("public");
+        p.as_object_mut().unwrap().remove("commitment");
+        p["terms"] = json!({ "v": 1, "id": "agr_pub", "salt": "s", "money_salt": "m", "title": "t",
+            "price": { "amount": "40.00", "currency": "USD" },
+            "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
+            "contribution": { "recipient": "fund@dsp.test", "percentage": 1.0 } });
+        p["fees"] = json!({ "paymaster": "0.50", "adjudicator": "5.00" });
+        req.proposal = p;
+        req.money["price"]["amount"] = json!("1.00");
+        let e = lock_t(&s, &rep, req).await.unwrap();
+        assert_eq!(e.price_minor, 4_000);
     }
 
     async fn register_payee(s: &Setup, account: &str, identity: &str) {
@@ -1205,8 +1313,8 @@ pub(crate) mod tests {
         LockRequest {
             presentation: presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", COLLECTION_AUDIENCE, vec![standing_scope(cap, window, None)], 1),
             acceptance_bundle: Some(presentation(&s.issuer, "bob@y.test", "bob+agent@y.test", COLLECTION_AUDIENCE, vec![standing_scope("500.00", window, None)], 9)),
-            proposal: proposal(id), price: json!("50.00"), fees: json!({ "paymaster": "0.50", "adjudicator": "5.00" }),
-            contribution: json!({ "recipient": "fund@dsp.test", "percentage": 1.0 }), sealed_terms: Some("sealed".into()), latest_deadline_block: None,
+            proposal: proposal(id), money: money_part(id, None), rest_hash: Some(REST_HASH.into()),
+            sealed_terms: Some("sealed".into()),
         }
     }
 
@@ -1465,11 +1573,13 @@ pub(crate) mod tests {
 
         // A ten-day agreement, expressed as a deadline ten days of blocks ahead
         // of the head this chain reports.
-        let ch = FakeChain::agreement("agr_long");
-        let head = chain::ChainReader::head_block(&ch).await.unwrap() as i64;
         let ten_days = 10 * 86_400 / chain::NOMINAL_BLOCK_SECS;
+        // Two objects go on the chain, so the head it reports is known ahead.
+        let head = chain::ChainReader::head_block(&FakeChain::agreement("agr_long")).await.unwrap() as i64;
         let mut req = lock_req(&s, "agr_long", "600.00", None);
-        req.latest_deadline_block = Some(head + ten_days);
+        req.money = money_part("agr_long", Some(head + ten_days));
+        req.proposal = proposal_for("agr_long", &req.money);
+        let ch = FakeChain::agreement_with(req.proposal.clone());
         register_payee(&s, "bob@y.test", "bob+agent@y.test").await;
         let e = lock(&s.verify, &s.db, &Log, &rep, ORIGIN, "USD", &ch, req).await.unwrap();
 

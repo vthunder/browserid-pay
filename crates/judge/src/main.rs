@@ -342,7 +342,7 @@ fn content_commitment(content: &Value) -> String {
     use sha2::{Digest, Sha256};
     let bytes = match content {
         Value::String(s) => s.clone(),
-        other => canonical(other),
+        other => chain::terms::canonical(other),
     };
     format!("sha256:{}", hex::encode(Sha256::digest(bytes.as_bytes())))
 }
@@ -456,25 +456,9 @@ async fn api_cases_list(State(app): State<App>, axum::extract::Query(q): axum::e
     }
 }
 
-/// `sha256:` + hex over the canonical (JCS) terms. JCS for the subset we
-/// produce = serde_json with sorted keys and no whitespace.
+/// The two-part commitment over the terms (agreement-v1, "Terms").
 pub fn commitment(terms: &Value) -> String {
-    use sha2::{Digest, Sha256};
-    let canon = canonical(terms);
-    format!("sha256:{}", hex::encode(Sha256::digest(canon.as_bytes())))
-}
-
-fn canonical(v: &Value) -> String {
-    match v {
-        Value::Object(m) => {
-            let mut keys: Vec<_> = m.keys().collect();
-            keys.sort();
-            let parts: Vec<String> = keys.iter().map(|k| format!("{}:{}", serde_json::to_string(k).unwrap(), canonical(&m[*k]))).collect();
-            format!("{{{}}}", parts.join(","))
-        }
-        Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
-        other => serde_json::to_string(other).unwrap(),
-    }
+    chain::terms::commitment(terms)
 }
 
 /// `payer` | `payee` | `party` (a proposal that names no roles) for an identity.

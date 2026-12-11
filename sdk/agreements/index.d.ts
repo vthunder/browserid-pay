@@ -7,7 +7,7 @@ export interface Terms {
   fees?: { paymaster?: string; adjudicator?: string };
   evidence?: string;
 }
-export interface FullTerms extends Terms { v: 1; id: string; salt: string; fees: { paymaster: string; adjudicator: string }; contribution: { recipient: string | null; percentage: number } }
+export interface FullTerms extends Terms { v: 1; id: string; salt: string; money_salt: string; latest_deadline_block?: number; fees: { paymaster: string; adjudicator: string }; contribution: { recipient: string | null; percentage: number } }
 
 export interface Chain {
   get(path: string, id: string): Promise<{ path: string; id: string; payload: any; author: string | null; block: number | null } | null>;
@@ -56,6 +56,12 @@ export function parseEnvelope(wire: Buffer | Uint8Array): { headers: Record<stri
 export function chainKey(typedKey: string): string;
 export function canonicalize(v: any): string;
 export function commitment(v: any): string;
+/** The terms read as the two parts the commitment covers. The paymaster is shown `money` and the hash of `rest`. */
+export function termsParts(terms: FullTerms): { money: any; rest: any };
+/** The agreement commitment: one hash over the two parts' hashes. */
+export function termsCommitment(terms: FullTerms): string;
+export function combineParts(money_hash: string, rest_hash: string): string;
+export const MONEY_KEYS: string[];
 export function seal(plaintext: string | Buffer, recipientPublicKeyB64: string): string;
 export function open(sealed: string, recipientSecretKeyB64: string): Buffer;
 export function generateSealingKey(): { publicKey: string; secretKey: string };

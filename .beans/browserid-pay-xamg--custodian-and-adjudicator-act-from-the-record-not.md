@@ -5,7 +5,7 @@ status: draft
 type: feature
 priority: normal
 created_at: 2026-12-10T14:10:02Z
-updated_at: 2026-12-11T14:44:38Z
+updated_at: 2026-12-11T15:50:19Z
 ---
 
 Direction agreed with Dan 2026-12-10 (custodian: his pick of option 2 in the Dulybound walk-through; adjudicator: he called its public API a weird design, the same treatment was proposed and not objected to, confirm before building). Context: browserid-ng docs/plans/2026-11-13-managed-agents-design-draft.md, section 'Resources that read the record'; bean browserid-ng-kw2g.
@@ -91,3 +91,7 @@ Term changed again on 2026-12-11: **paymaster**, not payment provider (bean brow
 - The paymaster refuses a commit whose payee has no payout account with it.
 - The direct mode (an agent presenting its own grant to the paymaster: lock, acknowledge, dispute, register, and caps in the person's grant) is deferred and can be removed; only the manager-presents model is in scope for now.
 - Next: write the paymaster interface (docs/plans/2026-12-11-paymaster-interface-design-draft.md), then the adjudicator design.
+
+Interface draft written 2026-12-11: docs/plans/2026-12-11-paymaster-interface-design-draft.md (for Dan's review; three open questions at its end).
+
+2026-12-11 review of the interface draft (Dan): name the paymaster by identity (email) in the agreement, not URL; identity -> endpoints via its record listing, origin -> identity via /.well-known/paymaster, both must agree; a custom paymaster can be added by typing its email. One commitment over two salted parts (money, rest) so the paymaster sees only the money part. Ceiling counting as proposed. Backstop-with-card-charges question deferred.

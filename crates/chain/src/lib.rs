@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod identity;
 pub mod listing;
 pub mod provision;
+pub mod terms;
 
 pub use daemon::{ChainReader, ChainWriter, DaemonReader, DaemonWriter, LogWriter, ObjectView};
 pub use identity::{assemble_device_wire, Identity, ProvisionSpec, SetupState, StoredGrant, StoredIdentity, WriteSpec};

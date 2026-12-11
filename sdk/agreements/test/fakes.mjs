@@ -74,7 +74,7 @@ export async function fakeServers() {
     if (req.url === "/api/escrow/register") return json(200, { registered: true });
     if (req.url === "/api/escrow/lock") {
       const id = body.proposal.id;
-      escrows.set(id, { id, state: "locked", sealed_terms: body.sealed_terms, price: body.price });
+      escrows.set(id, { id, state: "locked", sealed_terms: body.sealed_terms, price: body.money?.price });
       return json(200, { lock: { v: 1, id, locked_at: 1 }, state: "locked" });
     }
     if ((m = /^\/api\/escrow\/([^/]+)\/(acknowledge|dispute)$/.exec(req.url))) {
