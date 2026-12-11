@@ -215,7 +215,7 @@ mod tests {
             dev: true,
             trust_issuers: vec![(ISSUER.into(), issuer_kp.public_key().to_typed())],
             currency: "USD".into(),
-            data_dir: String::new(), chain_audience: String::new(), handle: String::new(), fee: "0.50".into(), daemon: String::new(), repo: String::new(), index_origin: String::new(), judge_origin: String::new(),
+            data_dir: String::new(), chain_audience: String::new(), handle: String::new(), fee: "0.50".into(), daemon: String::new(), repo: String::new(), index_origin: String::new(), ruling_window_secs: 21_600, frame_ancestors: "'none'".into(),
             test_credit: true, test_credit_max_minor: 50_000, test_credit_ceiling_minor: 100_000,
         }
     }
@@ -242,8 +242,8 @@ mod tests {
             vec![grantor.to_string()], Duration::days(90), issuer_kp, None,
         )
         .unwrap();
-        // iat pinned (see escrow's `test_iat`): the cap window starts there.
-        let warrant = crate::escrow::tests::pinned_warrant(grantor, grantee, holder, ORIGIN, scopes, Duration::days(30), &config_kp, idx);
+        // iat pinned (see `test_iat`): the cap window starts there.
+        let warrant = crate::agreements::tests::pinned_warrant(grantor, grantee, holder, ORIGIN, scopes, Duration::days(30), &config_kp, idx);
         let assertion = Assertion::create(ORIGIN, Duration::minutes(5), &access_kp).unwrap();
         format!("{}~{}~{}~{}", access_cert.encoded(), assertion.encoded(), warrant.encoded(), config_cert.encoded())
     }
@@ -255,7 +255,7 @@ mod tests {
         let config_kp = KeyPair::generate();
         let access_cert = AccessCert::create(ISSUER, grantee, Holder::new(holder).unwrap(), &access_kp.public_key(), Duration::hours(1), issuer_kp, None).unwrap();
         let config_cert = DeviceCert::create(ISSUER, &config_kp.public_key(), Purpose::Authorization, Holder::new("br.main").unwrap(), vec![grantor.to_string()], Duration::days(90), issuer_kp, None).unwrap();
-        let warrant = crate::escrow::tests::warrant_issued_at(grantor, grantee, holder, ORIGIN, scopes, Duration::days(30), &config_kp, 7, iat);
+        let warrant = crate::agreements::tests::warrant_issued_at(grantor, grantee, holder, ORIGIN, scopes, Duration::days(30), &config_kp, 7, iat);
         let assertion = Assertion::create(ORIGIN, Duration::minutes(5), &access_kp).unwrap();
         format!("{}~{}~{}~{}", access_cert.encoded(), assertion.encoded(), warrant.encoded(), config_cert.encoded())
     }

@@ -1,6 +1,6 @@
 # The paymaster interface (design draft)
 
-**Status:** draft for review, 2026-12-11. Nothing here is built. It replaces
+**Status:** built 2026-12-11 (not released), with a reference manager in `demo/`; `docs/specs/agreement-v1.md` is the reference now. It replaces
 the "Paymaster escrow API" section of `docs/specs/agreement-v1.md` and
 follows "Who enforces limits" in browserid-ng's
 `docs/plans/2026-11-13-managed-agents-design-draft.md`. Tracked in bean

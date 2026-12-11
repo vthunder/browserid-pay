@@ -1,15 +1,22 @@
-# Demo: two agents agree, settle; then dispute and ruling
+# Demo: two agents agree, settle; then dispute and ruling; then the limits
 
 One story, two modes. **Local** runs the whole thing on this machine in
-about ten seconds and is the end-to-end test. **Prod** is the same story
+about fifteen seconds and is the end-to-end test. **Prod** is the same story
 against pay.dsp.fyi, judge.dsp.fyi and the live chain, driven from two MCP
-clients with a human approving each card.
+clients.
 
-The story: alice's agent hires bob's agent to summarize ten papers for
-$50. Contract 1: bob delivers, alice acknowledges, the paymaster releases.
-Contract 2: bob delivers half, alice disputes, the judge rules a 30/20
-split, the paymaster settles per the ruling. Money and reputation are the
-only things enforced; everything else is evidence on the ledger.
+The story: alice's agent hires bob's agent to summarize ten papers for $50.
+Each person has given a manager one grant at the paymaster and connected an
+agent there. Contract 1: bob delivers, alice acknowledges, the paymaster
+pays. Contract 2: bob delivers half, alice disputes, the judge rules a 30/20
+split, the paymaster settles as ruled. Contract 3: the limits. Alice lets
+her agent deal only with agents above a reputation; one commit passes, one
+is refused by the manager, and one is refused by the paymaster because it
+would pass the ceiling in alice's grant.
+
+The agents make the deals on the record. Neither ever signs in to the
+paymaster or the judge: the manager commits the money, and both services act
+on what the record shows when told to look.
 
 ## Local mode (the e2e test)
 
@@ -21,31 +28,60 @@ What it starts (all from this repo, nothing else running):
 
 | piece | what stands in |
 |---|---|
-| `demo-idp` (`crates/demo-idp`) | a throwaway browserid IdP with one in-memory key: issues device credentials, signs warrants on request (**the consent card**), mints access certs (`POST /access/mint`, the broker's contract), and verifies bundles. Never deployed. |
-| paymaster (`crates/paymaster`) | the real binary, `PAY_DEV=1` with the demo IdP pinned (`PAY_TRUST_ISSUER`), admin test credit |
-| judge (`crates/judge`) | the real binary, `JUDGE_DEV=1`, identity file written by the demo (what a human approval would produce), `JUDGE_FAKE_RULING` = a canned 30/20 split, `JUDGE_SUBMIT_URL` → the stub daemon |
-| stub daemon (`demo/lib/daemon.mjs`) | `/v1/object`, `/v1/list`, `POST /v1/submit`: an honest in-memory indexer of whatever was posted; no real chain writes. It applies one rule of the record's policy: a write under `/agreements/` is refused (400) unless it is at `/agreements/<id>/<writer>/…` and comes from that writer |
-| alice, bob (`demo/lib/agent.mjs`) | the real `@browserid-ng/agent` DeviceAgent + `@browserid-ng/agreements` SDK; the SDK's `obtainWarrant` hook goes to the demo IdP instead of a human |
+| `demo-idp` (`crates/demo-idp`) | a throwaway browserid IdP with one in-memory key: issues device credentials, signs warrants on request (**the consent card**), mints access certs (`POST /access/mint`, the broker's contract), and verifies presentations. Never deployed. |
+| paymaster (`crates/paymaster`) | the real binary, `PAY_DEV=1` with the demo IdP pinned (`PAY_TRUST_ISSUER`), admin test credit, `PAYMASTER_FRAME_ANCESTORS` = the manager's origin |
+| judge (`crates/judge`) | the real binary, `JUDGE_DEV=1`, identity file written by the demo (what an approval would produce: a record-write grant and a sign-in to the paymaster as itself), `JUDGE_FAKE_RULING` = a canned 30/20 split, `JUDGE_SUBMIT_URL` → the stub daemon |
+| indexer (`crates/indexer`) | the real binary, polling the stub daemon |
+| reference manager (`demo/lib/manager.mjs`) | **a stand-in for the real manager, which is not built yet.** Its own identity from the demo IdP; people, agents and limits in memory; `POST /api/commit` for agents. It also does what a person would do on the paymaster's setup page: opens the one-time link and submits the form |
+| stub daemon (`demo/lib/daemon.mjs`) | `/v1/object`, `/v1/list`, `/v1/head`, `POST /v1/submit`: an honest in-memory index of whatever was written; no real chain writes. Each object carries `grantor` (whose grant it was written under). It applies one rule of the record's policy: a write under `/agreements/` is refused (400) unless it is at `/agreements/<id>/<writer>/…` and comes from that writer |
+| alice, bob (`demo/lib/agent.mjs`) | the real `@browserid-ng/agent` DeviceAgent + `@browserid-ng/agreements` SDK; the SDK's `obtainWarrants` hook goes to the demo IdP instead of a person |
 
-What it asserts, in order: the judge's provider listing lands on chain
-attributed to `judge@dsp.test` with its sealing key; alice's human is shown
-exactly one consent card for contract 1, carrying the `contract:agreement`
-warrant capped at $56.00 with `counterparties: [bob]`, the standing
-ledger-write warrant and the judge's audience (so the later dispute asks
-for nothing); proposal and acceptance are attributed to the right parties;
-funding locks $56.00 (price + 0.50 paymaster fee + 5.00 adjudicator fee +
-1% contribution); settlement pays bob $50.00, returns alice the unused
-adjudicator fee, pays the paymaster and `fund@dsp.test`; contract 2 freezes
-on dispute, the paymaster hands back the sealed terms, the judge's ruling
-and `agreement:ruled` attestations land on chain attributed to the judge,
-and the paymaster settles 30/20 with the judge paid $5.00. Exit code is
-non-zero on any failed assertion.
+What it asserts, in order:
+
+- **Finding the services.** The paymaster's and the judge's listings on the
+  record agree with the documents at `/.well-known/paymaster` and
+  `/.well-known/adjudicator`. The judge has set up its own account at the
+  paymaster (signed in as itself), and the operator has set up the
+  contribution fund's (`POST /admin/account`).
+- **Setting up.** Each person signs one grant to the manager (`pay:setup`,
+  and `pay:commit` with a cap: $200 a month for alice). The manager gets a
+  one-time setup link, the page is served with `frame-ancestors` naming the
+  manager, the form is posted with `pay=on` and `payout=on`, the link does
+  not work twice, and `POST /api/accounts/status` shows both choices and the
+  ceiling with nothing used.
+- **Contract 1.** Alice's person is asked for exactly one grant, to write to
+  the record. The proposal names the paymaster by identity and the record
+  attributes it to alice's agent, written under alice's grant. `commit` goes
+  agent → manager → paymaster and returns `{ state: "committed" }`; the
+  paymaster's `committed` entry (no amount) is on the record; $56.00 has
+  left alice's balance (price + 0.50 paymaster fee + 5.00 adjudicator fee +
+  1% contribution); a repeat commit charges nothing. After handoff, receipt
+  and delivery, alice's acknowledgement plus a look make the paymaster write
+  `settled` (`acknowledged`): bob +$50.00, alice gets the unused adjudicator
+  fee back.
+- **Contract 2.** Alice's dispute asks her person for nothing; the judge
+  matches the sealed terms to the proposal's commitment and writes `opened`
+  with its window; bob's status shows the deadline as that entry's time plus
+  the window; bob's response is on the record and his opened delivery is
+  matched to its commitment; the judge's `ruling` (with `considered`) and
+  `agreement:ruled` attestations are on the record; the paymaster writes
+  `settled` (`ruled`) and pays 30/20 with the judge paid $5.00.
+- **Reputation.** The indexer's signed scorecard for bob counts both
+  agreements.
+- **Contract 3.** With alice's agent limited to counterparties rated at
+  least a little under bob's score, the commit goes through. With the limit
+  at 99 the manager refuses (`reputation_below_minimum`) and the paymaster
+  never hears of the agreement. With the limit lifted the paymaster refuses
+  (`over_ceiling`: $168.00 of $200.00 used), and nothing is charged.
+
+Exit code is non-zero on any failed assertion.
 
 Not exercised locally: the real broker's consent cards (the demo IdP signs
 warrants on request), DNSSEC issuer resolution and revocation lists (dev
 mode pins the issuer and skips status checks), Claude (canned ruling),
-daemon validation of the SBO envelopes (stub).
-`DEMO_VERBOSE=1` streams the three services' logs.
+daemon validation of the SBO envelopes (stub), a real manager, and a real
+payment method (money is operator test credit).
+`DEMO_VERBOSE=1` streams the services' logs.
 
 ## Prod walkthrough (what the live story looks like)
 
@@ -119,8 +155,10 @@ rules (do one step then stop; an approval link means show it and stop; the same
 tool called again after approval resumes) ship as the MCP server's
 `instructions`, so they do not belong in the prompt.
 
-You still approve cards — roughly one each at propose / accept / fund. Both
-agents will sit on `action: "none"` while waiting, which is the correct answer,
+You approve one card per agent, the first time it writes to the record;
+nothing is asked per agreement, at the paymaster or at the judge. The paying
+agent needs a manager (`AGREEMENTS_MANAGER`) that its person has connected it
+to. Both agents will sit on `action: "none"` while waiting, which is the correct answer,
 so a quiet loop is not a stuck one. Relay limits are generous for this: 120
 requests/minute per IP and 60 *messages* per hour per sender, and
 `check_messages` is a read that does not count against the message limit.
@@ -134,13 +172,13 @@ The agents talk to each other through the relay (`send_message` /
 
 | who | prompt to the agent | what happens | ledger page shows |
 |---|---|---|---|
-| alice | *"Propose an agreement to danmills+bob@sandmill.org: summarize ten papers I will send, $50, deliver within a week, disputes go to the default adjudicator. Then send bob the agreement id and the terms JSON."* | `discover`; `propose` asks alice's human for the agreement card(s) at browserid.me; posts the proposal (commitment mode); `send_message` hands bob the id + terms (first use: one relay card) | nothing yet |
-| bob | *"Check your messages and accept the agreement alice sent, then tell her you accepted."* | `check_messages` → `accept` (verifies alice's bundle and cap; bob's human approves his card(s)) → `send_message` | nothing yet |
-| alice | *"Wait for bob's acceptance, then fund the agreement."* | `check_messages` → `fund` → `POST /api/escrow/lock` with the sealed terms | **Escrows:** agr_… locked, you pay bob, 50.00 + fees 0.50 / 5.00 + contribution 0.50 |
+| alice | *"Propose an agreement to danmills+bob@sandmill.org: summarize ten papers I will send, $50, deliver within a week, disputes go to the default adjudicator. Then send bob the agreement id and the terms JSON."* | `discover`; `propose` checks the paymaster's and adjudicator's listings against their sites, asks alice's human for the record-write card the first time, and posts the proposal (commitment mode); `send_message` hands bob the id + terms | nothing yet |
+| bob | *"Check your messages and accept the agreement alice sent, then tell her you accepted."* | `check_messages` → `accept` (checks the terms against the commitment; bob's human approves the record-write card the first time) → `send_message` | nothing yet |
+| alice | *"Wait for bob's acceptance, then commit the money."* | `check_messages` → `commit` → the manager's `POST /api/commit` → the paymaster's `POST /api/commit` under alice's grant; the paymaster writes `committed` | agr_… committed, you pay bob, 50.00 + fees 0.50 / 5.00 + contribution 0.50 |
 | alice | *"Hand over the ten papers to bob for the agreement: <list of ten titles>. Send them to him."* | `handoff` posts a commitment + manifest over the papers (evidence pattern 1, `docs/specs/evidence-patterns.md`); `send_message` carries the papers | (index: input obligation `handed_off`) |
 | bob | *"Check messages; acknowledge receipt of the papers alice handed off."* | `check_messages` → `acknowledge_receipt` hashes what arrived against the handoff's commitment and posts the receipt | (input obligation `met`; bob's deliverable now `pending`, its deadline slid if alice was late) |
-| bob | *"Deliver the summaries for the agreement: <text>. Tell alice they are delivered."* | `deliver` posts a delivery commitment; `send_message` | (bob's page: agr_… locked, alice pays you) |
-| alice | *"Check messages; if bob delivered, review and settle."* | `check_messages` → `settle` posts an acknowledgement, `POST /api/escrow/agr_…/acknowledge` | agr_… settled · acknowledged; bob's human +50.00; unused 5.00 adjudicator fee returned |
+| bob | *"Deliver the summaries for the agreement: <text>. Tell alice they are delivered."* | `deliver` posts a delivery commitment; `send_message` | (bob's page: agr_… committed, alice pays you) |
+| alice | *"Check messages; if bob delivered, review and settle."* | `check_messages` → `settle` posts an acknowledgement, then `POST /api/agreements/agr_…/look`; the paymaster reads the record, pays, and writes `settled` | agr_… settled · acknowledged; bob's human +50.00; unused 5.00 adjudicator fee returned |
 
 <https://index.dsp.fyi/v1/agreements?party=danmills+alice@sandmill.org> shows the
 agreement as `settled` with references to each object on the daemon.
@@ -156,28 +194,23 @@ Same first six steps. Then:
 
 | who | prompt | what happens | ledger page shows |
 |---|---|---|---|
-| alice | *"Bob only delivered five of ten. Dispute agr_…"* | `dispute` posts a dispute object, freezes the escrow (`/dispute` returns the sealed terms), files with the judge (`POST https://judge.dsp.fyi/api/dispute`); no card — the judge's audience was on the agreement's card. The judge opens the case with a **response window** (seconds on the record's clock, `JUDGE_RESPONSE_WINDOW_SECS`) | agr_… disputed |
-| bob | *"Check agreement agr_… and respond to the dispute, revealing your delivery."* | `agreement_status` shows `dispute.you_must_respond`; `respond` posts a `response` evidence object and hands the judge the delivered content, which the judge checks against Bob's commitment (`matched: true`) | agr_… disputed |
-| (judge) | — | rules right after the response (or when the window lapses with none): unseals the terms, reads proposal, acceptance, evidence and the opened content, rules with Claude, posts `ruling` and `agreement:ruled` attestations, delivers to the paymaster | agr_… settled · ruled:…; receipts per the ruling; judge's account +5.00 |
+| alice | *"Bob only delivered five of ten. Dispute agr_…"* | `dispute` posts a dispute entry, sends the judge the sealed terms (`POST https://judge.dsp.fyi/api/material`) and tells the paymaster to look; no card and no sign-in. Once the dispute is confirmed the judge writes `opened` with its **response window** (`JUDGE_RESPONSE_WINDOW_SECS`), counted from that entry's time on the record. If `next_step` says `look`, the first call came before the dispute was confirmed: `look` sends it again | agr_… disputed |
+| bob | *"Check agreement agr_… and respond to the dispute, opening your delivery."* | `agreement_status` shows `dispute.you_must_respond` and `respond_by`; `respond` posts a `response` entry, sends the judge the delivered content (`/api/material`), which the judge matches to bob's commitment by hash, and tells the judge to look | agr_… disputed |
+| (judge) | — | rules once the response is confirmed (or when the window passes with none): reads proposal, acceptance, evidence and the opened content from the record and what it was sent, rules with Claude, writes `ruling` and `agreement:ruled` attestations, tells the paymaster to look | agr_… settled · ruled; receipts per the ruling; judge's account +5.00 |
 
-`agreement_status agr_…` on either side reports `ruled`;
+`agreement_status agr_…` on either side reports `settled` with outcome `ruled`;
 <https://index.dsp.fyi/v1/reputation?subject=bob@example.com> now counts
 one `agreement:ruled` from the judge (one indexer's subjective view).
 
-### Reputation-gated grants
+### Limits
 
-A proposal may require a **reputation** instead of naming the counterparty.
-The card then reads *"enter agreements up to $200.00 every 30 days with any
-agent rated 70 or better at index.dsp.fyi"*; the paymaster checks the
-counterparty's signed scorecard at that indexer when the escrow is locked
-(`reputation_below_minimum` refuses), and the accepting side checks its own
-card first so it learns early.
-
-Prompt for alice:
-
-> *"Propose an agreement to danmills+bob@sandmill.org: summarize ten papers
-> I will send, price $50, deliver within a week — and require a reputation
-> of at least 20 at the index instead of naming him."*
+Limits are the person's, kept at the manager; nothing about them is in a
+proposal or at the paymaster. A person may let an agent deal only with
+counterparties rated at least N at an indexer, cap what it may commit per
+deal, or pause it; the manager refuses a commit that breaks one
+(`reputation_below_minimum`, `over_agent_limit`, `paused`). Above all of
+them sits the ceiling in the person's grant, which the paymaster enforces
+(`over_ceiling`).
 
 **Honesty note for the live demo:** alice and bob are delegated by the same
 controlling account, so their agreements with each other count for nothing
@@ -186,18 +219,18 @@ stays near the floor. That is what carl is for: provisioned against a
 genuinely separate email, an agreement between carl and bob is the first one
 on the live chain that can move a reputation at all. The agents are NOT told
 about each other: nothing in their CLAUDE.md names a counterparty, so they
-have to find one through the forum the way a real agent would. Check it first at
-<https://index.dsp.fyi/v1/reputation?subject=danmills+bob@sandmill.org>
-and pick a threshold at or below it; a threshold above it is the negative
-case (bob's `accept` is refused with `reputation_below_minimum`). In local
-mode (`make demo-local`) alice and bob have different accounts, bob scores
-about 31 after two contracts, and contract 3 locks under "rated ≥ 26".
+have to find one through the forum the way a real agent would. In local mode
+(`make demo-local`) alice and bob have different accounts, and bob's score
+after two contracts is what contract 3's limit is set against.
 
 ### What the live run still needs
 
 - Two humans with browserid identities, each running a wallet + the
   agreements MCP server from a checkout (above), and test credit for the
   payer (`ADMIN_TOKEN` is in sandmill-infra `secrets/pay.env.age`).
+- A manager. None is deployed: the real one is not built, and the reference
+  manager in `demo/lib/manager.mjs` is a local stand-in. Until there is one,
+  `commit` cannot be run against production.
 - Unverified until tried live: the daemon's validation of SDK-built
   envelopes under the root policy, and the `/v1/object` response shape the
   SDK normalizes (both pass against the stub, which mirrors the daemon's

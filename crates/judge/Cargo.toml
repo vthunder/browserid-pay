@@ -7,8 +7,6 @@ license.workspace = true
 
 [dependencies]
 browserid-core.workspace = true
-browserid-rp.workspace = true
-browserid-dnssec.workspace = true
 browserid-agent.workspace = true
 sbo-core.workspace = true
 chain = { path = "../chain" }

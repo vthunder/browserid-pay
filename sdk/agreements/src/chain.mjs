@@ -1,8 +1,10 @@
 // Record access through an sbo-daemon: reads (`/v1/object`, `/v1/list`), the
 // record's clock (`/v1/head`) and writes (`POST /v1/submit`), always with
 // `repo=`. Every object comes back with `block` (its place in the record's
-// order: sort by it, never do arithmetic on it) and `time` (UNIX seconds, the
-// time the record included it; null until it is confirmed). The daemon holds the repo's
+// order: sort by it, never do arithmetic on it), `time` (UNIX seconds, the
+// time the record included it; null until it is confirmed) and `grantor`
+// (whose grant the entry was written under, when that is not the writer
+// itself; null otherwise). The daemon holds the repo's
 // TurboDA credentials and refreshes issuer DNSSEC evidence ahead of any write
 // that needs it, so agents carry no chain keys of their own.
 import { parseEnvelope } from "./envelope.mjs";
@@ -90,7 +92,9 @@ export function normalizeView(v) {
   // A time is honoured only on a confirmed entry: a pending one has not been
   // included, so it has no time and has met no deadline.
   const time = v.confirmed === true && Number.isFinite(v.time) ? v.time : null;
-  return { path, id, payload, author, block: v.block ?? v.confirmed_block ?? null, time, raw: v };
+  // Whose grant the entry was written under, when the writer acted for someone else.
+  const grantor = typeof v.grantor === "string" && v.grantor && v.grantor !== author ? v.grantor : null;
+  return { path, id, payload, author, grantor, block: v.block ?? v.confirmed_block ?? null, time, raw: v };
 }
 
 /**
@@ -134,29 +138,38 @@ export class MemoryChain {
     const { headers, payload } = parseEnvelope(wire);
     const k = this.#key(headers.Path, headers.ID);
     this.submissions++;
-    const author = headers.Owner || (headers["Auth-Cert"] ? authorFromPresentation(headers["Auth-Cert"]) : headers["Public-Key"]);
+    const warrant = headers["Auth-Cert"] ? warrantOf(headers["Auth-Cert"]) : null;
+    const author = headers.Owner || (headers["Auth-Cert"] ? (warrant?.grantee || warrant?.agent || null) : headers["Public-Key"]);
+    // Whose grant the write was made under, when that is not the writer. Read
+    // off the presentation without checking it: this record is a test double.
+    const grantor = warrant?.grantor && warrant.grantor !== author ? warrant.grantor : null;
     if (!agreementWriteAllowed(headers.Path, author)) throw new Error(`policy: ${author} may not write ${headers.Path}`);
     if (this.objects.some((o) => this.#key(o.path, o.id) === k)) return `dup-${this.submissions}`; // slot taken: disregarded
     let parsed = payload.toString("utf8");
     try { parsed = JSON.parse(parsed); } catch {}
-    this.objects.push({ path: headers.Path, id: headers.ID, payload: parsed, author, ...this.#stamp(), headers, raw: null });
+    this.objects.push({ path: headers.Path, id: headers.ID, payload: parsed, author, grantor, ...this.#stamp(), headers, raw: null });
     return `sub-${this.submissions}`;
   }
-  /** Put an object directly (fixtures). The agreements rule still applies. */
-  put(path, id, payload, author = "sys", { schema = null, related = [] } = {}) {
+  /**
+   * Put an object directly (fixtures, and the test doubles for the services).
+   * The agreements rule still applies, and so does first-write-wins: a second
+   * write to a taken slot is disregarded and returns false.
+   */
+  put(path, id, payload, author = "sys", { schema = null, related = [], grantor = null } = {}) {
     if (!agreementWriteAllowed(path, author)) throw new Error(`policy: ${author} may not write ${path}`);
+    if (this.objects.some((o) => o.path === path && o.id === id)) return false;
     this.objects.push({
-      path, id, payload, author, ...this.#stamp(),
+      path, id, payload, author, grantor: grantor && grantor !== author ? grantor : null, ...this.#stamp(),
       headers: schema ? { "Content-Schema": schema } : {},
       raw: schema || related.length ? { content_schema: schema, related, confirmed: true } : null,
     });
+    return true;
   }
 }
 
-function authorFromPresentation(p) {
+/** The claims of the warrant inside a four-part presentation, or null. */
+function warrantOf(p) {
   try {
-    const warrant = p.split("~")[2];
-    const claims = JSON.parse(Buffer.from(warrant.split(".")[1], "base64url").toString("utf8"));
-    return claims.grantee || claims.agent || null;
+    return JSON.parse(Buffer.from(p.split("~")[2].split(".")[1], "base64url").toString("utf8"));
   } catch { return null; }
 }

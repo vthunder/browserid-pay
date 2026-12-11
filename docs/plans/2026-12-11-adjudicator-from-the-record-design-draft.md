@@ -1,6 +1,6 @@
 # The adjudicator acts from the record (design draft)
 
-**Status:** draft for review, 2026-12-11. Nothing here is built. Companion
+**Status:** built 2026-12-11 (not released); `docs/specs/agreement-v1.md` is the reference now. Companion
 to `2026-12-11-paymaster-interface-design-draft.md`; it replaces "Dispute
 response phase" and the delivery of a ruling in `docs/specs/agreement-v1.md`.
 Tracked in bean `browserid-pay-xamg`.
@@ -47,9 +47,10 @@ presentation. Four authenticated calls; all four go away.
    - a `dispute` entry by one of the two parties is final;
    - the paymaster's `committed` entry is final (no money, no case);
    - the terms it was sent hash to the proposal's commitment.
-4. It writes `opened { v, id, respond_by }` under its own place in
-   the agreement. `respond_by` is that entry's own record time plus the
-   response window in its listing.
+4. It writes `opened { v, id, window_secs }` under its own place in
+   the agreement. The response deadline is that entry's own record time
+   plus `window_secs`; nobody writes the deadline itself, because the
+   adjudicator cannot know the entry's time before it is included.
 
 A public proposal needs no step 2: the terms are on the record.
 
@@ -74,7 +75,7 @@ The answer to a material call is `{ matched: [<entry ids>] }`, or
 ## Flow 3: ruling
 
 The adjudicator rules when the `response` entry is final and the material
-it names has arrived, or when the record's time passes `respond_by`. As
+it names has arrived, or when the record's time passes that deadline. As
 today: a commitment nobody opened counts as not delivered; record order is
 the only clock.
 
@@ -100,7 +101,7 @@ today stay.
 
 | ID | Payload | When |
 |---|---|---|
-| `opened` | `{ v, id, respond_by }` | it has the terms and a dispute |
+| `opened` | `{ v, id, window_secs }` | it has the terms and a dispute |
 | `ruling` | as above | after the answer, or the window |
 
 `opened` replaces `GET /api/cases/<id>`: the other party learns from the

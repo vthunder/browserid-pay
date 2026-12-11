@@ -1,11 +1,11 @@
 ---
 # browserid-pay-xamg
 title: Custodian and adjudicator act from the record, not from presentations
-status: draft
+status: in-progress
 type: feature
 priority: normal
 created_at: 2026-12-10T14:10:02Z
-updated_at: 2026-12-11T21:19:24Z
+updated_at: 2026-12-11T22:14:29Z
 ---
 
 Direction agreed with Dan 2026-12-10 (custodian: his pick of option 2 in the Dulybound walk-through; adjudicator: he called its public API a weird design, the same treatment was proposed and not objected to, confirm before building). Context: browserid-ng docs/plans/2026-11-13-managed-agents-design-draft.md, section 'Resources that read the record'; bean browserid-ng-kw2g.
@@ -99,3 +99,16 @@ Interface draft written 2026-12-11: docs/plans/2026-12-11-paymaster-interface-de
 2026-12-11: adjudicator draft written, docs/plans/2026-12-11-adjudicator-from-the-record-design-draft.md. Rule: every input is a record entry or private material whose hash is on the record, so no presentations to or from the adjudicator. Four open questions at its end, awaiting Dan.
 
 2026-12-11 review of the adjudicator draft (Dan): pings direct from the writing agent to adjudicator and paymaster, no authority in them; window starts at opened; response entry kept with note, list of reveals dropped; private material direct; no manager approval to dispute; adjudicator must hold a paymaster account, checked at commit, paid at ruling. Timestamps: browserid-pay-m0zt.
+
+## Built 2026-12-11 (not released)
+
+Both designs are built in three commits' worth of work: deadlines as record times (m0zt), per-writer paths and hash ids (ntd0), then the paymaster interface and the adjudicator from the record.
+
+- Paymaster: accounts (setup link, status), POST /api/commit with the eight checks, look, settlement from confirmed record entries, committed/settled entries, well-known document; /api/escrow/* and the contract:agreement scope removed.
+- Adjudicator: POST /api/material and /api/look, opened { window_secs } (the deadline is the entry's record time plus the window), ruling with considered, then it tells the paymaster to look; the case routes removed.
+- A service signs in to the paymaster as itself with a grant that is its own or carries login; the account is the acting identity's.
+- SDK/MCP: commit via a manager, look, material; status from the record. demo/lib/manager.mjs is a reference manager standing in for Dulybound.
+- Workspace tests, 62 SDK tests and make demo-local pass.
+
+Not built: pointers for large material (URL, hash, sealed key); the real manager (Dulybound) and managed agents in browserid-ng (kw2g, still a draft); card processing. Open from the build: ceiling windows run on the paymaster's own clock; the reference manager does not verify scorecard signatures; a 15 s gap where a ruling can start between a confirmed response and its last material (send material before the response entry to close it).
+Release: needs sbo b0be560 or later in the daemon (entry time, /v1/head, grantor), the record policy update, then SDK and services together.

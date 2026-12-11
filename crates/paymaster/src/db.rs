@@ -19,6 +19,10 @@ pub struct Account {
     pub currency: String,
     pub balance_minor: i64,
     pub created_at: i64,
+    /// The person chose to pay from this account (set on the setup page).
+    pub can_pay: bool,
+    /// The person chose to be paid into this account (set on the setup page).
+    pub can_be_paid: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -34,9 +38,8 @@ pub struct WarrantRow {
     pub exp: i64,
     pub first_seen: i64,
     pub revoked_at: Option<i64>,
-    /// Set for a per-agreement `contract:agreement` grant.
+    /// Unused columns from an earlier grant shape; always `None` now.
     pub agreement_id: Option<String>,
-    /// JSON array of the grant's `counterparties` parameter, if any.
     pub counterparties: Option<String>,
 }
 
@@ -78,7 +81,9 @@ impl Db {
                identity TEXT PRIMARY KEY,
                currency TEXT NOT NULL,
                balance_minor INTEGER NOT NULL DEFAULT 0,
-               created_at INTEGER NOT NULL
+               created_at INTEGER NOT NULL,
+               can_pay INTEGER NOT NULL DEFAULT 0,
+               can_be_paid INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE IF NOT EXISTS warrants (
                key TEXT PRIMARY KEY,
@@ -124,9 +129,12 @@ impl Db {
              );
              CREATE INDEX IF NOT EXISTS ledger_identity ON ledger(identity, at);",
         )?;
-        // Per-agreement grants (added after the first deploy): ignore "duplicate column".
+        // Columns added after the first deploy: ignore "duplicate column".
         for col in ["agreement_id TEXT", "counterparties TEXT"] {
             let _ = conn.execute(&format!("ALTER TABLE warrants ADD COLUMN {col}"), []);
+        }
+        for col in ["can_pay INTEGER NOT NULL DEFAULT 0", "can_be_paid INTEGER NOT NULL DEFAULT 0"] {
+            let _ = conn.execute(&format!("ALTER TABLE accounts ADD COLUMN {col}"), []);
         }
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
@@ -139,7 +147,7 @@ impl Db {
     pub fn account(&self, identity: &str) -> Result<Option<Account>> {
         self.with(|c| {
             Ok(c.query_row(
-                "SELECT identity, currency, balance_minor, created_at FROM accounts WHERE identity=?1",
+                "SELECT identity, currency, balance_minor, created_at, can_pay, can_be_paid FROM accounts WHERE identity=?1",
                 params![identity],
                 |r| {
                     Ok(Account {
@@ -147,6 +155,8 @@ impl Db {
                         currency: r.get(1)?,
                         balance_minor: r.get(2)?,
                         created_at: r.get(3)?,
+                        can_pay: r.get(4)?,
+                        can_be_paid: r.get(5)?,
                     })
                 },
             )
@@ -333,38 +343,9 @@ pub fn with_running_balance(rows: &[LedgerRow]) -> Vec<(LedgerRow, i64)> {
         .collect()
 }
 
-/// Rolling window start for a warrant: windows tile from `iat` in steps of
+/// The start of the current window: windows tile from `anchor` in steps of
 /// `window_secs`; the current one is the latest boundary at or before `now`.
-/// No window ⇒ lifetime (start = iat).
-/// Total committed under a warrant since `since`: every escrow it locked that
-/// has not been refunded outright. A settled escrow still counts — the money
-/// was spent — which is what makes a rolling cap a spending limit rather than
-/// a concurrency limit.
-/// The account an agent identity acts for: the grantor of any warrant this
-/// paymaster has recorded for it. This is how the payee's account is resolved
-/// when only the chain's attribution is available — the acceptance object names
-/// the accepting IDENTITY, and the money belongs to the human behind it.
-///
-/// Requires that the payee has presented a warrant here at least once, which is
-/// the same as saying they must have an account to be paid into.
-pub fn account_for_identity(c: &Connection, grantee: &str) -> rusqlite::Result<Option<String>> {
-    c.query_row(
-        "SELECT grantor FROM warrants WHERE grantee = ?1 ORDER BY first_seen DESC LIMIT 1",
-        rusqlite::params![grantee],
-        |r| r.get(0),
-    )
-    .optional()
-}
-
-pub fn locked_since(c: &Connection, warrant_key: &str, since: i64) -> rusqlite::Result<i64> {
-    c.query_row(
-        "SELECT COALESCE(SUM(price_minor + paymaster_fee_minor + adjudicator_fee_minor + contribution_minor), 0)
-           FROM escrows WHERE warrant_key = ?1 AND locked_at >= ?2",
-        rusqlite::params![warrant_key, since],
-        |r| r.get(0),
-    )
-}
-
+/// No window means one window for ever (start = anchor).
 pub fn window_start(iat: i64, window_secs: Option<i64>, now: i64) -> i64 {
     match window_secs {
         Some(w) if w > 0 && now >= iat => iat + ((now - iat) / w) * w,

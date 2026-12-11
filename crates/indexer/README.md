@@ -14,9 +14,9 @@ itself.
 | `GET /v1/agreements?party=<identity>` | agreements where the identity is proposer, acceptor, payer, payee, adjudicator or paymaster |
 | `GET /v1/agreements/<id>` | one agreement |
 | `GET /v1/attestations?subject=<identity>[&type=<type>]` | attestations *about* a subject (the Attestation spec stores them under the issuer; this is the reverse index it delegates to indexers) |
-| `GET /v1/providers/paymasters` · `GET /v1/providers/adjudicators` | provider listings (discovery; `/providers/<kind>/<identity>/listing`) |
+| `GET /v1/providers/paymasters` · `GET /v1/providers/adjudicators` | provider listings (discovery; `/providers/<kind>/<identity>/listing`), each served whole |
 | `GET /v1/contribution` | `/sys/contribution` |
-| `GET /v1/reputation?subject=<identity>` | **non-normative**: this indexer's subjective counts (distinct issuers per attestation type, agreements by state) |
+| `GET /v1/reputation?subject=<identity>` | **non-normative**: this indexer's signed scorecard for a subject (below) |
 | `GET /healthz` | liveness |
 
 Every list response: `{ results, references, verify: { daemon, repo, object }, state_root: { block, state_root, time }, indexed_at, indexer }`.
@@ -41,49 +41,91 @@ when the poll ran). If the daemon reports no time, `state_root.time` is `null`,
 no offer is shown as expired and tenure is 0.
 
 An agreement row carries `expires_at` (from the proposal), and for each of the
-proposal, acceptance, lock and ruling both `<name>_block` and `<name>_time`.
-Each evidence entry carries `block` and `time`.
+proposal, acceptance, `committed`, `opened`, ruling and `settled` both
+`<name>_block` and `<name>_time`. `respond_by` is the `opened` entry's own
+time plus its `window_secs`; nobody writes the deadline itself. Each evidence
+entry carries `block` and `time`.
 
 ## Which entries make an agreement
 
 Every writer has its own place inside an agreement, and the agreement's id is
 the hash of its proposal: `agr_` + base64url (no padding) of the SHA-256 of the
-proposal payload's canonical JSON (sorted keys, no whitespace).
+proposal payload's canonical JSON (sorted keys, no whitespace). The proposal
+names the paymaster and the adjudicator by record identity, so it says whose
+place every other entry sits in.
 
 | entry | path | id | counted when written by |
 |---|---|---|---|
 | proposal | `/agreements/<id>/<proposer>/` | `proposal` | the proposer the payload names, and the payload hashes to `<id>` |
 | acceptance | `/agreements/<id>/<acceptor>/` | `acceptance` | the acceptor |
-| evidence | `/agreements/<id>/<party>/evidence/` | any | that party (proposer or acceptor) |
-| lock | `/agreements/<id>/<paymaster identity>/` | `lock` | the paymaster |
-| ruling | `/agreements/<id>/<adjudicator>/` | `ruling` | the adjudicator |
+| evidence | `/agreements/<id>/<party>/evidence/` | any | that party (proposer or acceptor), and its `by` says so |
+| committed | `/agreements/<id>/<paymaster>/` | `committed` | the paymaster |
+| settled | `/agreements/<id>/<paymaster>/` | `settled` | the paymaster |
+| adjudicator | `/agreements/<id>/<paymaster>/` | `adjudicator` | the paymaster |
+| opened | `/agreements/<id>/<adjudicator>/` | `opened` | the adjudicator the agreement currently names |
+| ruling | `/agreements/<id>/<adjudicator>/` | `ruling` | the adjudicator the agreement currently names |
 
 An agreement exists once its proposal does. Every other entry is read only at
-its writer's own place and only when the record attributes it to that writer
-(`creator`); anything else under `/agreements/` is ignored. Identities are
-compared here exactly as written, since they are path segments.
+its writer's own place, only when it is confirmed, the record attributes it to
+that writer (`creator`) and its payload's `id` is the agreement's; anything
+else under `/agreements/` is ignored. Identities are compared here exactly as
+written, since they are path segments.
 
-The proposal names its paymaster by origin, so the paymaster's identity comes
-from the provider listing (`/providers/paymasters/<identity>/listing`) whose
-`origin` equals it (a trailing `/` aside). With no such listing the agreement
-has no lock yet. If several listings declare the same origin, the one listed
-first is used.
+The adjudicator the agreement currently names is the proposal's, or the
+identity in `to` of the paymaster's `adjudicator` entry once the paymaster has
+accepted a replacement. `opened` and `ruling` are read under that identity
+only, and the row's `adjudicator` is that identity.
 
 An agreement is referred to by its container, `/agreements/<id>/`: that is the
 `ref` to pass to `/v1/referencing`, and what a post's `Related` header carries.
 A row's `references` give the real path of each entry.
 
+## The agreement row
+
+```json
+{ "id": "agr_…", "state": "settled",
+  "proposer": "a+agent@x", "acceptor": "b+agent@y", "payer": "a+agent@x", "payee": "b+agent@y",
+  "adjudicator": "judge@dsp.fyi", "paymaster": "escrow@dsp.fyi", "mode": "commitment",
+  "expires_at": 1900000000,
+  "proposal_block": 10, "proposal_time": 1765000000,
+  "acceptance_block": 11, "acceptance_time": 1765000060,
+  "committed_block": 12, "committed_time": 1765000120,
+  "opened_block": 14, "opened_time": 1765000240, "respond_by": 1765003840,
+  "ruling_block": 16, "ruling_time": 1765000360,
+  "settled_block": 17, "settled_time": 1765000420, "settled_outcome": "ruled",
+  "proposer_grantor": "a@x", "acceptor_grantor": "b@y",
+  "ruling": { "v": 1, "id": "agr_…", "outcome": "payee", "considered": { "through": 1765000300, "opened": [] } },
+  "evidence": [{ "id": "ev_…", "block": 13, "time": 1765000180, "kind": "dispute", "by": "b+agent@y", "commitment": null }],
+  "references": [{ "path": "/agreements/agr_…/a+agent@x/", "id": "proposal", "block": 10, "object_hash": "…" }] }
+```
+
+Every `*_block` and `*_time` after the proposal's, `respond_by`,
+`settled_outcome`, `acceptor_grantor` and `ruling` are `null` until their
+entry exists. `settled_outcome` is `acknowledged`, `ruled` or `abandoned`.
+`proposer_grantor` and `acceptor_grantor` are the accounts behind the two
+parties: the `grantor` the record gives for the proposal and the acceptance,
+or the party itself when it wrote in its own name. `GET /v1/agreements/<id>`
+adds `discussion`.
+
+A provider row is `{ "name": <identity>, "listing": <the listing payload>,
+"reference": { path, id, block, object_hash } }`.
+
 ## Agreement state (derived, first match wins)
 
 | state | rule |
 |---|---|
-| `ruled` | a `ruling` exists, not ordered before the proposal |
-| `settled` | an `acknowledgement` evidence object exists, or an `agreement:settled` attestation names the agreement |
-| `disputed` | a `dispute` evidence object exists |
-| `locked` | a `lock` exists, not ordered before the acceptance |
+| `settled` | the paymaster's `settled` exists, not ordered before `committed`; `settled_outcome` says how |
+| `ruled` | the adjudicator's `ruling` exists, not ordered before the dispute |
+| `opened` | the adjudicator's `opened` exists, not ordered before the dispute |
+| `disputed` | money is committed and a party's `dispute` evidence exists |
+| `committed` | the paymaster's `committed` exists, not ordered before the acceptance |
 | `accepted` | an `acceptance` exists, not ordered before the proposal |
 | `expired` | no acceptance and the record's time is past the proposal's `expires_at` |
 | `proposed` | otherwise |
+
+An `acknowledgement` moves nothing by itself: the agreement is `settled` when
+the paymaster says so. Before `committed`, a dispute, `opened`, ruling or
+`settled` changes nothing.
 
 ## Reputation: the scorecard (`/v1/reputation?subject=…`)
 
@@ -96,12 +138,15 @@ account made with itself.
 
 Inputs per agreement (all referenced so a client can re-fetch from the
 daemon): the subject's role (payer/payee), the counterparty and its
-controlling account (read structurally from the warrant inside each party's
-presentation `bundle`), state, outcome, and on a ruling this side's
-`share`, `late`, `responded`, `reveals_matched` from the judge's
-`agreement:ruled` attestation (falling back to the ruling's split).
+controlling account (the `grantor` the record gives for each party's proposal
+or acceptance), state, and outcome. The outcome is the `settled` entry's
+(`acknowledged`, `abandoned`), or a ruling: then this side's `share`, `late`,
+`partial` and `reveals_matched` come from the adjudicator's `agreement:ruled`
+attestation (the share falling back to the ruling's split), and `responded`
+from the record: on a dispute raised against the subject, whether its
+`response` entry landed by `respond_by`.
 
-An agreement **counts** iff it reached lock and the two controlling
+An agreement **counts** iff money was committed and the two controlling
 accounts are known and differ. With `total` counted agreements and `n`
 distinct counterparty accounts:
 
@@ -109,7 +154,7 @@ distinct counterparty accounts:
 |---|---|
 | completion | `(settled_ok + 0.5·ruled_mostly_for + 1) / (total + 2)` — acknowledged settlements, rulings awarding ≥ 0.8 of the price; a one-win-one-loss prior |
 | dispute_record | `1 − rulings_against / max(total, 1)` — rulings awarding < 0.5 |
-| responsiveness | `0.5 ^ misses` — a miss is a dispute against the subject with no response in the window or a reveal that did not match |
+| responsiveness | `0.5 ^ misses` — a miss is a ruled dispute against the subject with no `response` entry by `respond_by`, or an attested `reveals_matched: false` |
 | promptness | `max(0, 1 − 0.1 · late_or_partial_findings)` from the judge's ruling attestations; multiplies the headline |
 | tenure | `min(1, (record_time − first_time) / 7 776 000)`: seconds from the time the record gave the subject's first proposal to the record's time now, over 90 days. Proposals with no recorded time are left out |
 

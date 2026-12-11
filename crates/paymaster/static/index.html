@@ -90,7 +90,7 @@
   .agr-head { display:flex; justify-content:space-between; align-items:baseline; gap:10px; flex-wrap:wrap; }
   .sid { font:11px ui-monospace, Menlo, monospace; background:var(--chip); border-radius:4px; padding:2px 6px; color:var(--sec); }
   .pill { font:600 11px system-ui, sans-serif; letter-spacing:.05em; text-transform:uppercase; border-radius:4px; padding:2px 7px; }
-  .pill.locked { background:var(--lockbg); color:var(--lockfg); }
+  .pill.committed { background:var(--lockbg); color:var(--lockfg); }
   .pill.disputed { background:var(--dispbg); color:var(--dispfg); }
   .pill.settled { background:var(--setbg); color:var(--setfg); }
   .headline { font-size:14px; font-weight:600; margin:10px 0 2px; }
@@ -259,7 +259,7 @@
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const BROKER = '{{BROKER}}', INDEX = '{{INDEX}}', JUDGE = '{{JUDGE}}', CURRENCY = '{{CURRENCY}}';
+const BROKER = '{{BROKER}}', INDEX = '{{INDEX}}', CURRENCY = '{{CURRENCY}}';
 const host = u => String(u || '').replace(/^https?:\/\//, '').replace(/\/+$/, '');
 
 // ---- formatting ------------------------------------------------------------
@@ -287,7 +287,7 @@ function windowWords(s) {
 let me = null;                 // GET /api/me
 let popup = null;              // { kind:'timeline'|'rep', id }
 const chain = new Map();       // agreement id -> public record (index), or null
-const cases = new Map();       // agreement id -> judge case, or null
+const cases = new Map();       // always empty: the adjudicator serves no case view any more; a dispute is read from the public record
 const reps = new Map();        // identity -> reputation card, or null
 let timer = null;
 
@@ -300,12 +300,6 @@ async function chainEntry(id) {
   chain.set(id, null);
   const j = await getJSON(`${INDEX}/v1/agreements/${encodeURIComponent(id)}`);
   const v = (j && j.results) || null; chain.set(id, v); return v;
-}
-async function judgeCase(id) {
-  if (cases.has(id)) return cases.get(id);
-  cases.set(id, null);
-  const j = await getJSON(`${JUDGE}/api/cases/${encodeURIComponent(id)}`);
-  cases.set(id, j); return j;
 }
 async function repCard(identity) {
   if (reps.has(identity)) return reps.get(identity);
@@ -326,7 +320,7 @@ function ledgerWords(row, a) {
     case 'credit': return 'Test credit';
     case 'pay': return 'Payment by your agent';
     case 'receive': return 'Payment received';
-    case 'escrow_lock': return payee ? `Locked for agreement with ${esc(payee)}` : 'Locked for agreement';
+    case 'escrow_lock': return payee ? `Committed to agreement with ${esc(payee)}` : 'Committed to an agreement';
     case 'escrow_release':
       if (ruled) return `Released — ruled ${esc(how)}, payee share`;
       return payer ? `Released — ${esc(payer)} acknowledged` : 'Released from agreement';
@@ -361,12 +355,6 @@ function grantWords(g) {
     const rail = g.scope.slice(4);
     return `may spend up to ${money(g.cap)} ${windowWords(g.window_secs)}${rail === 'transfer' ? '' : ' over ' + esc(rail)}`;
   }
-  if (g.scope === 'contract:agreement') {
-    let w = `agreements up to ${money(g.cap)} ${g.window_secs ? windowWords(g.window_secs) : 'each'}`;
-    if (g.min_reputation) w += ` with any agent rated ${esc(g.min_reputation.score)} or better at ${esc(host(g.min_reputation.indexer))}`;
-    else if (Array.isArray(g.counterparties) && g.counterparties.length) w += ` with ${g.counterparties.map(c => esc(split(c).local)).join(', ')}`;
-    return w;
-  }
   return `${esc(g.scope)} — up to ${money(g.cap)}`;
 }
 // Per-agreement caps repeat with identical terms; one line with a count reads
@@ -387,8 +375,8 @@ function capGroups(grants) {
     return { words: e.words, used };
   });
 }
-// Grants are only recorded from a payment or an escrow lock, so an agent that
-// acted before budget tracking existed has no warrant row. Union the recorded
+// Grants are only recorded from a direct payment, so an agent that only makes
+// agreements has no warrant row. Union the recorded
 // agents with the ones seen in our agreements, so the section is never empty
 // while agreements exist.
 function agentList() {
@@ -482,7 +470,7 @@ function outcomeWords(a) {
 // The headline says what is happening or what happened, in one line.
 function headline(a) {
   const m = moneyRows(a), kase = cases.get(a.id);
-  if (a.state === 'locked') {
+  if (a.state === 'committed') {
     return { t: a.role === 'payee' ? 'Waiting for you to deliver' : `Waiting for ${m.payee} to deliver`, warn: false };
   }
   if (a.state === 'disputed') {
@@ -524,7 +512,7 @@ function evidenceChips(a) {
 }
 function agreementHtml(a) {
   const h = headline(a), m = moneyRows(a), out = outcomeWords(a);
-  const when = a.settled_at ? 'settled ' + F(a.settled_at) : a.locked_at ? 'locked ' + F(a.locked_at) : '';
+  const when = a.settled_at ? 'settled ' + F(a.settled_at) : a.locked_at ? 'committed ' + F(a.locked_at) : '';
   const terms = `price ${money(a.price)} · adjudicator ${esc(split(a.adjudicator).local)}${a.outcome === 'acknowledged' ? ' (not needed)' : ''}` +
     (a.contribution && n(a.contribution.amount) > 0 ? ` · contribution ${money(a.contribution.amount)} to ${esc(a.contribution.recipient || '')}` : '');
   const record = chain.get(a.id);
@@ -554,7 +542,7 @@ function agreementHtml(a) {
 function agreementsHtml() {
   const all = me.agreements || [];
   if (!all.length) return '<div class="card empty">No agreements yet. Agreements your agents fund, or are paid through, appear here.</div>';
-  const rank = a => a.state === 'disputed' ? 0 : a.state === 'locked' ? 1 : 2;
+  const rank = a => a.state === 'disputed' ? 0 : a.state === 'committed' ? 1 : 2;
   const sorted = [...all].sort((x, y) => rank(x) - rank(y) || (y.locked_at || 0) - (x.locked_at || 0));
   const active = sorted.filter(a => a.state !== 'settled'), settled = sorted.filter(a => a.state === 'settled');
   return active.map(agreementHtml).join('') +
@@ -601,7 +589,7 @@ function timelineEvents(a, e, kase) {
   const evs = [];
   if (e.proposal_block) evs.push({ side: sideOf(e.proposer), who: nick(e.proposer), words: `proposed the agreement — ${money(a.price)}`, block: e.proposal_block, sub: '' });
   if (e.acceptance_block) evs.push({ side: sideOf(e.acceptor), who: nick(e.acceptor), words: 'accepted', block: e.acceptance_block, sub: '' });
-  if (e.lock_block) evs.push({ side: 'c', who: 'escrow', words: `locked ${money(a.money && a.money.locked)} — price + fees + contribution`, block: e.lock_block, sub: '' });
+  if (e.committed_block) evs.push({ side: 'c', who: 'escrow', words: `committed ${money(a.money && a.money.locked)} — price + fees + contribution`, block: e.committed_block, sub: '' });
   const opened = new Set(((kase && kase.response && kase.response.reveals) || []).filter(r => r.matched).map(r => r.evidence_id));
   for (const ev of e.evidence || []) {
     let words = EV_WORDS[ev.kind] || esc(ev.kind);
@@ -852,7 +840,6 @@ function hydrate() {
   for (const a of me.agreements || []) {
     const ruled = a.outcome && a.outcome.indexOf('ruled:') === 0;
     if ((a.state === 'disputed' || ruled) && !chain.has(a.id)) jobs.push(chainEntry(a.id).then(render));
-    if ((a.state === 'disputed' || ruled) && !cases.has(a.id)) jobs.push(judgeCase(a.id).then(render));
   }
   return Promise.all(jobs);
 }
@@ -873,7 +860,6 @@ async function openTimeline(id) {
   renderPopup(true);
   const a = (me.agreements || []).find(x => x.id === id);
   await chainEntry(id);
-  if (a && (a.state === 'disputed' || (a.outcome || '').indexOf('ruled:') === 0)) await judgeCase(id);
   if (popup && popup.id === id) renderPopup(true);
 }
 async function openRep(identity) {
@@ -933,7 +919,7 @@ function startPolling() {
   if (timer) clearInterval(timer);
   timer = setInterval(async () => {
     if (document.visibilityState !== 'visible' || !me || !me.email) return;
-    if (popup && popup.kind === 'timeline') { chain.delete(popup.id); cases.delete(popup.id); await chainEntry(popup.id); await judgeCase(popup.id); }
+    if (popup && popup.kind === 'timeline') { chain.delete(popup.id); await chainEntry(popup.id); }
     refresh();
   }, 5000);
 }

@@ -5,10 +5,11 @@
 // agreements: a write under `/agreements/` is refused unless it is at
 // `/agreements/<id>/<writer>/…` and comes from that writer. Each object is given the time it
 // arrived (UNIX seconds, the machine's clock) and `GET /v1/head` reports the
-// record's current time, which never runs behind the newest object. No
-// signature checks: the paymaster
-// and judge verify presentations themselves; the stub only has to behave
-// like an honest indexer of what was posted.
+// record's current time, which never runs behind the newest object. Each
+// object also carries `grantor`: whose grant it was written under, when that
+// is not the writer (read off the presentation's warrant). No signature
+// checks: the stub only has to behave like an honest indexer of what was
+// posted, and the services verify what is presented to them themselves.
 import { createServer } from "node:http";
 import { parseEnvelope, canonicalize, agreementWriteAllowed } from "@browserid-ng/agreements";
 import { createHash } from "node:crypto";
@@ -21,33 +22,36 @@ export class StubDaemon {
   /** The record's clock: wall-clock seconds, never going backwards. */
   now() { return (this.lastTime = Math.max(this.lastTime, Math.floor(Date.now() / 1000))); }
 
-  put(path, id, value, creator = "sys", schema = null) {
+  put(path, id, value, creator = "sys", schema = null, grantor = null) {
     if (!agreementWriteAllowed(path, creator)) throw new Error(`policy: ${creator} may not write ${path}`);
     if (this.objects.some((o) => o.path === path && o.id === id)) return false;
-    this.objects.push({ path, id, creator, value, content_schema: schema, block: 100 + this.objects.length, time: this.now(), confirmed: true });
+    this.objects.push({ path, id, creator, grantor: grantor && grantor !== creator ? grantor : null, value, content_schema: schema, block: 100 + this.objects.length, time: this.now(), confirmed: true });
     return true;
   }
 
   get(path, id) { return this.objects.find((o) => o.path === path && o.id === id) || null; }
 
-  /** Store one wire message. Creator = Owner, else the presentation's grantee, else the key. */
+  /**
+   * Store one wire message. Creator = Owner, else the presentation's grantee,
+   * else the key. Grantor = the grantor of the presentation's warrant.
+   */
   submit(wire) {
     const { headers, payload } = parseEnvelope(wire);
-    let creator = headers.Owner || null;
-    if (!creator && headers["Auth-Cert"]) {
-      try { creator = b64uJson(headers["Auth-Cert"].split("~")[2].split(".")[1]).grantee; } catch {}
+    let warrant = null;
+    if (headers["Auth-Cert"]) {
+      try { warrant = b64uJson(headers["Auth-Cert"].split("~")[2].split(".")[1]); } catch {}
     }
-    if (!creator) creator = headers["Public-Key"];
+    const creator = headers.Owner || warrant?.grantee || headers["Public-Key"];
     let value = payload.toString("utf8");
     try { value = JSON.parse(value); } catch {}
-    const ok = this.put(headers.Path, headers.ID, value, creator, headers["Content-Schema"] || null);
+    const ok = this.put(headers.Path, headers.ID, value, creator, headers["Content-Schema"] || null, warrant?.grantor || null);
     return { ok, path: headers.Path, id: headers.ID, creator };
   }
 
   #view(o) {
     // object_hash: sha256 over the canonical payload, for readers that want one.
     const object_hash = createHash("sha256").update(typeof o.value === "string" ? o.value : canonicalize(o.value)).digest("hex");
-    return { path: o.path, id: o.id, creator: o.creator, value: o.value, payload: o.value, content_schema: o.content_schema, block: o.block, time: o.time, object_hash, confirmed: true };
+    return { path: o.path, id: o.id, creator: o.creator, ...(o.grantor ? { grantor: o.grantor } : {}), value: o.value, payload: o.value, content_schema: o.content_schema, block: o.block, time: o.time, object_hash, confirmed: true };
   }
 
   async listen(port = 0) {

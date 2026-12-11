@@ -66,12 +66,13 @@ for who in "${AGENTS[@]}"; do
     "agreements": {
       "command": "node", "args": ["$SERVER"],
       "env": { "AGREEMENTS_IDENTITY": "$d/state/agent-credential.json",
-               "AGREEMENTS_TERMS_DIR": "$d/state/terms" }
+               "AGREEMENTS_TERMS_DIR": "$d/state/terms",
+               "AGREEMENTS_MANAGER": "${AGREEMENTS_MANAGER:-}" }
     }
   }
 }
 JSON
-  # Claude Code's auto-mode classifier treats propose/fund as real-world
+  # Claude Code's auto-mode classifier treats propose/commit as real-world
   # transactions and blocks them; allow the two MCP servers' tools up front.
   mkdir -p "$d/.claude"
   cat > "$d/.claude/settings.json" <<JSON

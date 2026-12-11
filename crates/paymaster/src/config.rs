@@ -33,16 +33,24 @@ pub struct Config {
     pub chain_audience: String,
     /// The handle the paymaster asks the approver for.
     pub handle: String,
-    /// The paymaster's escrow fee (decimal string), published in its listing.
+    /// The paymaster's fee per agreement (decimal string), published in its
+    /// listing. A commit whose terms pay less is refused.
     pub fee: String,
     /// The sbo-daemon that reads the database and submits writes for it.
     pub daemon: String,
     /// Repo selector passed to the daemon (defaults to the chain audience).
     pub repo: String,
-    /// Where the account page links an agreement's public record and its
-    /// dispute case.
+    /// Where the account page links an agreement's public record.
     pub index_origin: String,
-    pub judge_origin: String,
+    /// How long the named adjudicator has to rule after a dispute before both
+    /// parties may name another, in seconds on the record's clock. Published
+    /// in the listing. Keep it longer than an adjudicator's own window for
+    /// the other party to answer, or the parties could replace it at the
+    /// moment it first becomes able to rule.
+    pub ruling_window_secs: i64,
+    /// Who may show the setup page in a frame: the sources for the page's
+    /// `Content-Security-Policy: frame-ancestors`, space-separated.
+    pub frame_ancestors: String,
     /// Offer test credit as a funding source: the signed-in account may credit
     /// itself from the page. Off in a deployment with a real rail.
     pub test_credit: bool,
@@ -95,7 +103,13 @@ impl Config {
             daemon: get("DAEMON", "https://da.sandmill.org"),
             repo: env::var("REPO").unwrap_or_else(|_| get("PAY_CHAIN_AUDIENCE", chain::DEFAULT_REPO)),
             index_origin: get("PAY_INDEX_ORIGIN", "https://index.dsp.fyi"),
-            judge_origin: get("PAY_JUDGE_ORIGIN", "https://judge.dsp.fyi"),
+            ruling_window_secs: get("PAY_RULING_WINDOW_SECS", "21600").parse().expect("PAY_RULING_WINDOW_SECS"),
+            frame_ancestors: {
+                let v = get("PAYMASTER_FRAME_ANCESTORS", "");
+                // One header value: nothing that could end the directive or the header.
+                let v = v.split_whitespace().filter(|s| !s.contains([';', ','])).collect::<Vec<_>>().join(" ");
+                if v.is_empty() { "'none'".into() } else { v }
+            },
             test_credit: !matches!(get("PAY_TEST_CREDIT", "1").as_str(), "0" | "false" | "no"),
             test_credit_max_minor: money_minor(&get("PAY_TEST_CREDIT_MAX", "500.00"), 50_000),
             test_credit_ceiling_minor: money_minor(&get("PAY_TEST_CREDIT_CEILING", "1000.00"), 100_000),

@@ -1,9 +1,10 @@
-//! The paymaster on the chain: its own delegated identity (provisioned once,
-//! like the judge), its provider listing, and the escrow `Publisher` that
-//! posts lock objects and settlement attestations through the daemon.
+//! The paymaster on the record: its own delegated identity (provisioned once,
+//! like the judge), its provider listing, and the `Publisher` that posts its
+//! `committed` and `settled` entries and settlement attestations through the
+//! daemon.
 
 use crate::config::Config;
-use crate::escrow::Publisher;
+use crate::agreements::Publisher;
 use chain::{ChainWriter, Identity, ProvisionSpec, WriteSpec};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -53,56 +54,46 @@ impl ChainPublisher {
     }
 }
 
+impl ChainPublisher {
+    /// One entry under the paymaster's own place in an agreement, where a
+    /// reader that knows the agreement's paymaster looks for it.
+    async fn post_entry(&self, id: &str, entry: &str, schema: &str, payload: Value) {
+        let Some(me) = self.identity.email().await else {
+            tracing::warn!("{entry} for {id}: not posted (identity not provisioned)");
+            return;
+        };
+        self.post(
+            WriteSpec {
+                path: chain::agreement::writer_path(id, &me),
+                id: entry.into(),
+                schema: schema.into(),
+                payload: serde_json::to_vec(&payload).expect("entry json"),
+            },
+            &format!("{entry} for {id}"),
+        )
+        .await;
+    }
+}
+
 #[async_trait::async_trait]
 impl Publisher for ChainPublisher {
-    async fn lock(&self, contract_id: &str, locked_at: i64, accounts: (&str, &str)) {
-        // The controlling accounts behind the two agent identities. The
-        // paymaster verified both — the payer's from a live presentation, the
-        // payee's from the grant they registered — so this is an attested
-        // statement, not a self-declaration. It replaces the presentation that
-        // used to be embedded in the proposal and acceptance, which could not
-        // survive in a permanent object (browserid-pay-3a8p), and it is what
-        // lets an indexer group reputation by human and spot two agents run by
-        // the same account.
-        // The lock goes under the paymaster's own name, where a reader that
-        // knows the agreement's paymaster looks for it.
-        let Some(me) = self.identity.email().await else {
-            tracing::warn!("escrow lock for {contract_id}: not posted (identity not provisioned)");
-            return;
-        };
-        let payload = json!({ "v": 1, "id": contract_id, "locked_at": locked_at,
-            "payer_account": accounts.0, "payee_account": accounts.1 });
-        self.post(
-            WriteSpec {
-                path: chain::agreement::writer_path(contract_id, &me),
-                id: "lock".into(),
-                schema: "agreement.lock.v1".into(),
-                payload: serde_json::to_vec(&payload).expect("lock json"),
-            },
-            &format!("escrow lock for {contract_id}"),
-        )
-        .await;
+    async fn committed(&self, id: &str) {
+        // No amount and no accounts: it says the paymaster holds the total
+        // the agreed terms imply. Who each agent acts for is on the parties'
+        // own entries.
+        self.post_entry(id, "committed", "agreement.committed.v1", json!({ "v": 1, "id": id })).await;
     }
 
-    async fn adjudicator_replaced(&self, contract_id: &str, from: &str, to: &str) {
-        let Some(me) = self.identity.email().await else {
-            tracing::warn!("adjudicator replacement for {contract_id}: not posted (identity not provisioned)");
-            return;
-        };
-        let payload = json!({ "v": 1, "id": contract_id, "from": from, "to": to, "at": chrono::Utc::now().timestamp() });
-        self.post(
-            WriteSpec {
-                path: chain::agreement::writer_path(contract_id, &me),
-                id: "adjudicator".into(),
-                schema: "agreement.adjudicator.v1".into(),
-                payload: serde_json::to_vec(&payload).expect("adjudicator json"),
-            },
-            &format!("adjudicator replacement for {contract_id}"),
-        )
-        .await;
+    async fn settled(&self, id: &str, outcome: &str) {
+        self.post_entry(id, "settled", "agreement.settled.v1", json!({ "v": 1, "id": id, "outcome": outcome })).await;
     }
 
-    async fn settled(&self, contract_id: &str, parties: (&str, &str), outcome: &str, price_minor: i64, currency: &str) {
+    async fn adjudicator_replaced(&self, id: &str, from: &str, to: &str) {
+        let payload = json!({ "v": 1, "id": id, "from": from, "to": to, "at": chrono::Utc::now().timestamp() });
+        self.post_entry(id, "adjudicator", "agreement.adjudicator.v1", payload).await;
+    }
+
+    async fn attest_settled(&self, contract_id: &str, parties: (&str, &str), outcome: &str, price_minor: i64, currency: &str) {
         // A ruling-driven settlement is a dispute in the reputation record.
         let kind = if outcome.starts_with("ruled:") { "agreement:disputed" } else { "agreement:settled" };
         let band = value_band(price_minor);
@@ -146,13 +137,13 @@ mod tests {
 }
 
 /// What the paymaster asks the approver for: its own delegated identity
-/// (handle `escrow`) and a chain warrant for lock objects, its listing and
-/// settlement attestations.
+/// (handle `escrow`) and a chain warrant for its agreement entries, its
+/// listing and settlement attestations.
 pub fn provision_spec(cfg: &Config) -> ProvisionSpec {
     ProvisionSpec {
         handle: cfg.handle.clone(),
         label: "browserid-pay paymaster".into(),
-        message: "The escrow paymaster for browserid-pay agreements: it posts escrow locks and settlement attestations to the dsp.fyi database. Name it (the handle it asks for is `escrow`) and pick which of your identities delegates; it acts as its own identity, attributed to you.".into(),
+        message: "The escrow paymaster for browserid-pay agreements: it posts what it has committed and settled, and settlement attestations, to the dsp.fyi database. Name it (the handle it asks for is `escrow`) and pick which of your identities delegates; it acts as its own identity, attributed to you.".into(),
         grants: vec![browserid_agent::GrantRequest {
             audience: cfg.chain_audience.clone(),
             scopes: vec![
@@ -165,12 +156,18 @@ pub fn provision_spec(cfg: &Config) -> ProvisionSpec {
     }
 }
 
+/// The paymaster's listing: what it posts at
+/// `/providers/paymasters/<identity>/listing` and serves at
+/// `/.well-known/paymaster`. A client uses the paymaster only when the two
+/// agree on `identity` and `origin`.
 pub fn listing(cfg: &Config, me: &str) -> Value {
     json!({
         "v": 1,
         "identity": me,
         "origin": cfg.origin,
-        "price": { "amount": cfg.fee, "currency": cfg.currency },
-        "conformance": "browserid-pay-paymaster-v1",
+        "fee": { "amount": cfg.fee, "currency": cfg.currency },
+        "currencies": [cfg.currency],
+        "ruling_window_secs": cfg.ruling_window_secs,
+        "conformance": "browserid-pay-paymaster-v2",
     })
 }

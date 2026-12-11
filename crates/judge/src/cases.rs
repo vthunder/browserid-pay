@@ -1,39 +1,69 @@
-//! Case store (SQLite): one row per contract the judge has been asked about.
+//! The adjudicator's own table (SQLite): one row per agreement it holds
+//! something for, and the private material it was sent.
+//!
+//! Nothing here is authority. What decides a case is on the record; this
+//! table only remembers what the record cannot hold (the opened terms and
+//! contents) and what this service has already done (posted `opened`, got a
+//! ruling from the model, posted it, told the paymaster).
 
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub struct Cases(Arc<Mutex<Connection>>);
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct Case {
-    pub contract_id: String,
-    /// `open` (response window running) → `responded` | (window passed) →
-    /// `ruled` → `delivered`; or `failed` (with `error`).
+    pub id: String,
+    /// `idle` (nothing opened yet), `open` (it wrote `opened`), `ruled` (it
+    /// wrote `ruling`).
     pub state: String,
-    pub disputed_by: String,
-    pub dispute_note: Option<String>,
-    pub paymaster: String,
-    pub parties: Vec<String>,
-    pub terms: serde_json::Value,
-    pub proposal: serde_json::Value,
-    pub evidence: serde_json::Value,
-    pub ruling: Option<serde_json::Value>,
-    pub submission: Option<String>,
+    /// The terms it was sent, once they matched the proposal's commitment
+    /// (for a public proposal, the proposal's own terms, kept at opening).
+    pub terms: Option<Value>,
+    /// The paymaster the proposal names, kept at opening so the timer can
+    /// tell it about the ruling.
+    pub paymaster: Option<String>,
+    /// When (this service's clock) it last posted `opened` / `ruling`. Only
+    /// used to post again if the write never shows up on the record.
+    pub opened_posted_at: Option<i64>,
+    pub ruling_posted_at: Option<i64>,
+    pub ruling: Option<Value>,
+    /// The paymaster answered the look call that followed the ruling.
+    pub told_paymaster: bool,
+    /// The last failure to rule (kept for the operator), how many there
+    /// have been, and when (this service's clock) to try again.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub error: Option<String>,
-    pub opened_at: i64,
-    pub updated_at: i64,
-    /// End of the counterparty's response window: a time on the RECORD's
-    /// clock (UNIX seconds), the record's `now()` when the case opened plus the
-    /// window. It has passed once the record's `now()` is past it. This decides
-    /// whether a party forfeited their chance to answer, so it is never
-    /// compared with this service's own clock (browserid-pay-e1ou, -m0zt).
-    pub respond_by: i64,
-    /// The counterparty's response, once filed: `{ by, note, reveals: [{ evidence_id, matched, content? }], at }`.
-    pub response: Option<serde_json::Value>,
+    pub failures: i64,
+    pub retry_at: i64,
+}
+
+impl Case {
+    /// The state as callers are told it: `none` | `waiting` (has the terms,
+    /// cannot open yet) | `open` | `ruled`.
+    pub fn reported(&self) -> &'static str {
+        match self.state.as_str() {
+            "ruled" => "ruled",
+            "open" => "open",
+            _ if self.terms.is_some() => "waiting",
+            _ => "none",
+        }
+    }
+}
+
+/// One opened content: what was sent, its hash, and the evidence entries
+/// whose commitment it matched when it arrived.
+#[derive(Debug, Clone)]
+pub struct Material {
+    pub hash: String,
+    pub content: Value,
+    /// Kept for the operator; a ruling matches contents to entries again,
+    /// by hash, against the record as it then stands.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub evidence_ids: Vec<String>,
 }
 
 pub fn now() -> i64 {
@@ -45,134 +75,194 @@ impl Cases {
         let c = Connection::open(path)?;
         c.execute_batch(
             "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS cases (
-               contract_id TEXT PRIMARY KEY,
-               state TEXT NOT NULL,
-               disputed_by TEXT NOT NULL,
-               dispute_note TEXT,
-               paymaster TEXT NOT NULL,
-               parties TEXT NOT NULL,
-               terms TEXT NOT NULL,
-               proposal TEXT NOT NULL,
-               evidence TEXT NOT NULL,
+             CREATE TABLE IF NOT EXISTS case_files (
+               id TEXT PRIMARY KEY,
+               state TEXT NOT NULL DEFAULT 'idle',
+               terms TEXT,
+               paymaster TEXT,
+               opened_posted_at INTEGER,
+               ruling_posted_at INTEGER,
                ruling TEXT,
                submission TEXT,
+               told_paymaster INTEGER NOT NULL DEFAULT 0,
+               tell_tries INTEGER NOT NULL DEFAULT 0,
                error TEXT,
-               opened_at INTEGER NOT NULL,
+               failures INTEGER NOT NULL DEFAULT 0,
+               retry_at INTEGER NOT NULL DEFAULT 0,
+               created_at INTEGER NOT NULL,
                updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS material (
+               agreement TEXT NOT NULL,
+               hash TEXT NOT NULL,
+               content TEXT NOT NULL,
+               evidence_ids TEXT NOT NULL,
+               received_at INTEGER NOT NULL,
+               PRIMARY KEY (agreement, hash)
              );",
         )?;
-        // Response phase (2026-09-16): added after the first live cases existed.
-        //
-        // `respond_by` defaults to i64::MAX, NOT 0. A row with no window of its
-        // own must never look "due": that would rule it unanswered and move
-        // money on a window that never ran. i64::MAX fails the other way: the
-        // case simply never becomes due, which is visible and harmless.
-        for col in ["respond_by INTEGER NOT NULL DEFAULT 9223372036854775807", "response TEXT"] {
-            let _ = c.execute(&format!("ALTER TABLE cases ADD COLUMN {col}"), []);
-        }
-        // A database from before 2026-09-18 already has a `respond_by` that
-        // defaults to 0, and rows written while the window was a block height
-        // (`respond_by_block`) were left at that 0. Zero is never a real window.
-        let _ = c.execute("UPDATE cases SET respond_by=9223372036854775807 WHERE respond_by=0", []);
         Ok(Self(Arc::new(Mutex::new(c))))
     }
 
-    pub fn insert(&self, case: &Case) -> Result<()> {
-        let c = self.0.lock().unwrap();
-        c.execute(
-            "INSERT INTO cases(contract_id, state, disputed_by, dispute_note, paymaster, parties, terms, proposal, evidence, ruling, submission, error, opened_at, updated_at, respond_by, response)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-            params![
-                case.contract_id, case.state, case.disputed_by, case.dispute_note, case.paymaster,
-                serde_json::to_string(&case.parties)?, case.terms.to_string(), case.proposal.to_string(), case.evidence.to_string(),
-                case.ruling.as_ref().map(|r| r.to_string()), case.submission, case.error, case.opened_at, case.updated_at,
-                case.respond_by, case.response.as_ref().map(|r| r.to_string())
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn update(&self, id: &str, state: &str, ruling: Option<&serde_json::Value>, submission: Option<&str>, error: Option<&str>) -> Result<()> {
-        let c = self.0.lock().unwrap();
-        c.execute(
-            "UPDATE cases SET state=?2, ruling=COALESCE(?3, ruling), submission=COALESCE(?4, submission), error=?5, updated_at=?6 WHERE contract_id=?1",
-            params![id, state, ruling.map(|r| r.to_string()), submission, error, now()],
-        )?;
-        Ok(())
-    }
-
-    /// Record the counterparty's response and move the case to `responded`.
-    pub fn respond(&self, id: &str, response: &serde_json::Value) -> Result<()> {
-        let c = self.0.lock().unwrap();
-        c.execute(
-            "UPDATE cases SET state='responded', response=?2, updated_at=?3 WHERE contract_id=?1",
-            params![id, response.to_string(), now()],
-        )?;
-        Ok(())
-    }
-
-    const COLS: &'static str = "contract_id, state, disputed_by, dispute_note, paymaster, parties, terms, proposal, evidence, ruling, submission, error, opened_at, updated_at, respond_by, response";
+    const COLS: &'static str =
+        "id, state, terms, paymaster, opened_posted_at, ruling_posted_at, ruling, told_paymaster, error, failures, retry_at";
 
     fn row(r: &rusqlite::Row) -> rusqlite::Result<Case> {
-        let j = |i: usize| -> rusqlite::Result<serde_json::Value> {
-            let s: String = r.get(i)?;
-            Ok(serde_json::from_str(&s).unwrap_or(serde_json::Value::Null))
+        let j = |i: usize| -> rusqlite::Result<Option<Value>> {
+            let s: Option<String> = r.get(i)?;
+            Ok(s.and_then(|s| serde_json::from_str(&s).ok()))
         };
-        let ruling: Option<String> = r.get(9)?;
-        let response: Option<String> = r.get(15)?;
         Ok(Case {
-            contract_id: r.get(0)?,
+            id: r.get(0)?,
             state: r.get(1)?,
-            disputed_by: r.get(2)?,
-            dispute_note: r.get(3)?,
-            paymaster: r.get(4)?,
-            parties: serde_json::from_value(j(5)?).unwrap_or_default(),
-            terms: j(6)?,
-            proposal: j(7)?,
-            evidence: j(8)?,
-            ruling: ruling.and_then(|s| serde_json::from_str(&s).ok()),
-            submission: r.get(10)?,
-            error: r.get(11)?,
-            opened_at: r.get(12)?,
-            updated_at: r.get(13)?,
-            respond_by: r.get(14)?,
-            response: response.and_then(|s| serde_json::from_str(&s).ok()),
+            terms: j(2)?,
+            paymaster: r.get(3)?,
+            opened_posted_at: r.get(4)?,
+            ruling_posted_at: r.get(5)?,
+            ruling: j(6)?,
+            told_paymaster: r.get::<_, i64>(7)? != 0,
+            error: r.get(8)?,
+            failures: r.get(9)?,
+            retry_at: r.get(10)?,
         })
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Case>> {
         let c = self.0.lock().unwrap();
-        Ok(c.query_row(&format!("SELECT {} FROM cases WHERE contract_id=?1", Self::COLS), params![id], Self::row).optional()?)
+        Ok(c.query_row(&format!("SELECT {} FROM case_files WHERE id=?1", Self::COLS), params![id], Self::row).optional()?)
     }
 
-    /// Open cases whose response window has passed: due for a ruling.
-    /// `record_now` is the record's current time (`ChainReader::now`), never
-    /// this service's clock. A window has passed once the record is past it.
-    pub fn due(&self, record_now: i64) -> Result<Vec<Case>> {
+    fn ensure(c: &Connection, id: &str) -> Result<()> {
+        c.execute("INSERT OR IGNORE INTO case_files(id, created_at, updated_at) VALUES(?1, ?2, ?2)", params![id, now()])?;
+        Ok(())
+    }
+
+    /// Keep terms that matched the proposal's commitment.
+    pub fn keep_terms(&self, id: &str, terms: &Value) -> Result<()> {
         let c = self.0.lock().unwrap();
-        let mut st = c.prepare(&format!("SELECT {} FROM cases WHERE state='open' AND respond_by<?1", Self::COLS))?;
-        let v = st.query_map(params![record_now], Self::row)?.collect::<Result<Vec<_>, _>>()?;
+        Self::ensure(&c, id)?;
+        c.execute("UPDATE case_files SET terms=?2, updated_at=?3 WHERE id=?1", params![id, terms.to_string(), now()])?;
+        Ok(())
+    }
+
+    /// Keep a content that matched the commitment on `evidence_ids`.
+    pub fn keep_material(&self, id: &str, hash: &str, content: &Value, evidence_ids: &[String]) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        Self::ensure(&c, id)?;
+        c.execute(
+            "INSERT INTO material(agreement, hash, content, evidence_ids, received_at) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(agreement, hash) DO UPDATE SET evidence_ids=excluded.evidence_ids",
+            params![id, hash, content.to_string(), serde_json::to_string(evidence_ids)?, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn material(&self, id: &str) -> Result<Vec<Material>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT hash, content, evidence_ids FROM material WHERE agreement=?1 ORDER BY rowid")?;
+        let v = st
+            .query_map(params![id], |r| {
+                let content: String = r.get(1)?;
+                let ids: String = r.get(2)?;
+                Ok(Material {
+                    hash: r.get(0)?,
+                    content: serde_json::from_str(&content).unwrap_or(Value::Null),
+                    evidence_ids: serde_json::from_str(&ids).unwrap_or_default(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(v)
     }
 
-    /// Cases (any state) where `identity` is a party, newest first.
-    pub fn for_party(&self, identity: &str) -> Result<Vec<Case>> {
+    /// The case is open. `posted_at` is set when `opened` was just posted.
+    pub fn opened(&self, id: &str, terms: &Value, paymaster: &str, posted_at: Option<i64>) -> Result<()> {
         let c = self.0.lock().unwrap();
-        let mut st = c.prepare(&format!("SELECT {} FROM cases ORDER BY opened_at DESC", Self::COLS))?;
-        let v = st.query_map([], Self::row)?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v.into_iter().filter(|k| k.parties.iter().any(|p| p == identity)).collect())
+        Self::ensure(&c, id)?;
+        c.execute(
+            "UPDATE case_files SET state='open', terms=?2, paymaster=?3, opened_posted_at=COALESCE(?4, opened_posted_at), updated_at=?5
+             WHERE id=?1 AND state<>'ruled'",
+            params![id, terms.to_string(), paymaster, posted_at, now()],
+        )?;
+        Ok(())
     }
 
-    #[cfg(test)]
-    pub fn with_conn(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<()>) {
-        f(&self.0.lock().unwrap()).unwrap();
+    /// Another adjudicator was named in this one's place: the case is no
+    /// longer its to rule.
+    pub fn set_aside(&self, id: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE case_files SET state='idle', updated_at=?2 WHERE id=?1 AND state='open'", params![id, now()])?;
+        Ok(())
     }
 
+    /// Keep the ruling before it is posted, so a failed write is retried with
+    /// the same ruling instead of asking the model again.
+    pub fn keep_ruling(&self, id: &str, ruling: &Value) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE case_files SET ruling=?2, updated_at=?3 WHERE id=?1", params![id, ruling.to_string(), now()])?;
+        Ok(())
+    }
+
+    /// The ruling was posted.
+    pub fn ruled(&self, id: &str, submission: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "UPDATE case_files SET state='ruled', submission=?2, ruling_posted_at=?3, error=NULL, updated_at=?3 WHERE id=?1",
+            params![id, submission, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Ruling failed: remember why and wait before trying again (a minute,
+    /// doubling, at most an hour), so a case that keeps failing does not call
+    /// the model on every look.
+    pub fn failed(&self, id: &str, error: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        let failures: i64 = c.query_row("SELECT failures FROM case_files WHERE id=?1", params![id], |r| r.get(0)).optional()?.unwrap_or(0);
+        let wait = (60i64 << failures.min(6)).min(3600);
+        c.execute(
+            "UPDATE case_files SET error=?2, failures=failures+1, retry_at=?3, updated_at=?4 WHERE id=?1",
+            params![id, error, now() + wait, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn told_paymaster(&self, id: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE case_files SET told_paymaster=1, updated_at=?2 WHERE id=?1", params![id, now()])?;
+        Ok(())
+    }
+
+    /// Open cases: what the timer rechecks.
+    pub fn open_ids(&self) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT id FROM case_files WHERE state='open' ORDER BY created_at")?;
+        let v = st.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+        Ok(v)
+    }
+
+    /// Ruled cases whose paymaster has not yet answered a look call, counting
+    /// this as one more try. A case drops out after `max_tries`: the parties
+    /// can always tell the paymaster to look themselves.
+    pub fn untold(&self, max_tries: i64) -> Result<Vec<Case>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare(&format!("SELECT {} FROM case_files WHERE state='ruled' AND told_paymaster=0 AND tell_tries<?1", Self::COLS))?;
+        let v = st.query_map(params![max_tries], Self::row)?.collect::<Result<Vec<_>, _>>()?;
+        c.execute("UPDATE case_files SET tell_tries=tell_tries+1 WHERE state='ruled' AND told_paymaster=0 AND tell_tries<?1", params![max_tries])?;
+        Ok(v)
+    }
+
+    /// The ruling was posted again (the first write never showed up).
+    pub fn ruling_reposted(&self, id: &str, submission: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE case_files SET submission=?2, ruling_posted_at=?3 WHERE id=?1", params![id, submission, now()])?;
+        Ok(())
+    }
+
+    /// (cases opened, cases ruled).
     pub fn count(&self) -> Result<(i64, i64)> {
         let c = self.0.lock().unwrap();
-        let total: i64 = c.query_row("SELECT COUNT(*) FROM cases", [], |r| r.get(0))?;
-        let ruled: i64 = c.query_row("SELECT COUNT(*) FROM cases WHERE state IN ('ruled','delivered')", [], |r| r.get(0))?;
+        let total: i64 = c.query_row("SELECT COUNT(*) FROM case_files WHERE state IN ('open','ruled')", [], |r| r.get(0))?;
+        let ruled: i64 = c.query_row("SELECT COUNT(*) FROM case_files WHERE state='ruled'", [], |r| r.get(0))?;
         Ok((total, ruled))
     }
 }

@@ -15,6 +15,10 @@ pub struct ObjectView {
     pub path: String,
     pub id: String,
     pub creator: String,
+    /// Whose grant the entry was written under, when that is not `creator`:
+    /// the person an agent acted for, as the daemon verified it. `None` when
+    /// the writer acted in its own name.
+    pub grantor: Option<String>,
     pub value: Value,
     pub confirmed: bool,
     /// The object's place in the record's ORDER, `None` while it is still
@@ -28,6 +32,14 @@ pub struct ObjectView {
     /// payload is the writer's claim about itself and nothing validates it
     /// (`browserid-pay-e1ou`, `browserid-pay-m0zt`).
     pub time: Option<i64>,
+}
+
+impl ObjectView {
+    /// The person behind this entry: whose grant it was written under, or the
+    /// writer itself when it acted in its own name.
+    pub fn person(&self) -> &str {
+        self.grantor.as_deref().filter(|g| !g.is_empty()).unwrap_or(&self.creator)
+    }
 }
 
 #[async_trait]
@@ -70,6 +82,7 @@ impl DaemonReader {
             path: v["path"].as_str()?.to_string(),
             id: v["id"].as_str()?.to_string(),
             creator: v["creator"].as_str().unwrap_or("").to_string(),
+            grantor: v["grantor"].as_str().filter(|g| !g.is_empty()).map(String::from),
             value: v.get("value").cloned().unwrap_or(Value::Null),
             confirmed: v["confirmed"].as_bool().unwrap_or(false),
             block: v["block"].as_u64(),
@@ -181,6 +194,22 @@ mod tests {
         assert_eq!(o.block, Some(3_885_219));
         assert_eq!(o.time, Some(1_765_000_000));
         assert!(o.confirmed);
+    }
+
+    /// The daemon says whose grant an entry was written under; with none, the
+    /// person behind the entry is the writer.
+    #[test]
+    fn view_reads_the_grantor_and_the_person_behind_an_entry() {
+        let v = json!({ "path": "/agreements/a/x/", "id": "proposal", "creator": "a+agent@x.test", "grantor": "a@x.test",
+                        "value": { "v": 1 }, "confirmed": true, "block": 1u64, "time": 1_765_000_000i64 });
+        let o = DaemonReader::view(&v).expect("view");
+        assert_eq!(o.grantor.as_deref(), Some("a@x.test"));
+        assert_eq!(o.person(), "a@x.test");
+        let own = json!({ "path": "/agreements/a/j/", "id": "ruling", "creator": "judge@dsp.test",
+                          "value": { "v": 1 }, "confirmed": true, "block": 2u64, "time": 1_765_000_000i64 });
+        let o = DaemonReader::view(&own).expect("view");
+        assert_eq!(o.grantor, None);
+        assert_eq!(o.person(), "judge@dsp.test");
     }
 
     /// A pending object has no block yet: it has not landed, so it has no

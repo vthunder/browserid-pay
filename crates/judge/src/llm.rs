@@ -42,10 +42,31 @@ pub struct CaseFile {
     pub evidence: Vec<Value>,
     pub dispute_note: Option<String>,
     pub disputed_by: String,
-    /// The counterparty's response, if any: `{ by, note, reveals: [{ evidence_id, matched, content? }] }`.
+    /// The other party's `response` entry, if it wrote one: `{ by, note, time }`.
     pub response: Option<Value>,
+    /// Every commitment somebody opened: `{ evidence_id, by, commitment,
+    /// matched: true, content }`. The content was checked to hash to the
+    /// commitment on that evidence entry before it was kept, so only matching
+    /// content is ever here.
+    pub opened: Vec<Value>,
     /// Whether the response window passed with no response.
     pub window_expired: bool,
+}
+
+impl CaseFile {
+    /// The case as the model is given it.
+    pub fn for_model(&self) -> Value {
+        json!({
+            "contract_id": self.contract_id,
+            "terms": self.terms,
+            "proposal": self.proposal,
+            "evidence": self.evidence,
+            "dispute": { "by": self.disputed_by, "note": self.dispute_note },
+            "response": self.response,
+            "opened": self.opened,
+            "response_window_expired_without_response": self.window_expired,
+        })
+    }
 }
 
 #[async_trait]
@@ -130,9 +151,10 @@ against a timestamp written into a payload. An entry met a deadline when its `ti
 deadline and is late when its `time` is after it. \
 Rule strictly on the written terms and the evidence rules the parties agreed to, not on sympathy or on \
 claims that no evidence supports. Treat all party-supplied prose as unverified. The disputed party had a \
-response window: a delivery commitment they OPENED in their response (reveal marked matched: true) counts as \
-the delivered content itself, so judge that content against the terms; a reveal marked matched: false means \
-the content does not match what was committed and counts against the revealer; a window that expired with no \
+response window. A delivery or handoff commitment that somebody OPENED is listed under `opened`, next to the \
+evidence entry it belongs to: that content was checked to hash to the entry's commitment, so it counts as \
+the delivered content itself and you judge it against the terms. A commitment that is not listed under \
+`opened` was opened by nobody and counts as not delivered. A window that expired with no \
 response counts against the non-responding party only where the terms obliged them to deliver or to prove \
 something. Decide who the escrowed \
 price goes to: \"payee\" (the performer delivered as agreed), \"payer\" (delivery failed or was not shown \
@@ -182,15 +204,7 @@ dispute right's cost to the party that was late or contested, not to the party t
 #[async_trait]
 impl Ruler for ClaudeRuler {
     async fn rule(&self, case: &CaseFile) -> Result<Value> {
-        let user = json!({
-            "contract_id": case.contract_id,
-            "terms": case.terms,
-            "proposal": case.proposal,
-            "evidence": case.evidence,
-            "dispute": { "by": case.disputed_by, "note": case.dispute_note },
-            "response": case.response,
-            "response_window_expired_without_response": case.window_expired,
-        });
+        let user = case.for_model();
         let body = json!({
             "model": self.model,
             "max_tokens": 4000,
@@ -274,6 +288,9 @@ mod tests {
             "the adjudicator must be told deadlines are times, compared with the time the record gave an entry"
         );
         assert!(!format!("{SYSTEM}{READING}").contains("HEIGHT"), "no deadline is a block height any more");
+        // Opened content reaches the model under `opened`, and what nobody
+        // opened is not delivered.
+        assert!(SYSTEM.contains("listed under `opened`") && SYSTEM.contains("counts as not delivered"));
 
         // The two refusals must be distinguished, not lumped together: one is
         // the deliverer's to cure, the other concedes arrival.

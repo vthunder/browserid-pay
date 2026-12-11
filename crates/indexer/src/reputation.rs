@@ -7,8 +7,9 @@
 //! live off chain and are subjective: another indexer may weigh the same
 //! facts differently.
 //!
-//! Wording rule: the "grantor" of a party's warrant is the CONTROLLING
-//! ACCOUNT behind an agent — never "the human". Accounts are cheap to mint;
+//! Wording rule: the "grantor" a party's entry was written under is the
+//! CONTROLLING ACCOUNT behind an agent — never "the human" (an agent that
+//! writes in its own name is its own account). Accounts are cheap to mint;
 //! nothing here is sybil-proof. The one thing the grantor buys us is refusing
 //! to count an agreement an account made with itself.
 
@@ -28,7 +29,7 @@ const MOSTLY_FOR: f64 = 0.8;
 const AGAINST_BELOW: f64 = 0.5;
 
 /// Which side of an agreement the subject is on, and whether the agreement
-/// counts (reached lock, two distinct controlling accounts).
+/// counts (money was committed, two distinct controlling accounts).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Input {
     pub id: String,
@@ -44,6 +45,8 @@ pub struct Input {
     pub share: Option<f64>,
     pub late: bool,
     pub partial: bool,
+    /// On a ruled dispute raised against this side: whether its `response`
+    /// landed by `respond_by`. `None` when that question does not arise.
     pub responded: Option<bool>,
     pub reveals_matched: Option<bool>,
     pub references: Vec<crate::index::Reference>,
@@ -174,10 +177,8 @@ fn classify(a: &Agreement, subject: &str, ruled_att: Option<&Attestation>) -> Op
     } else {
         return None;
     };
-    let _ = me;
-    let reached_lock = matches!(a.state.as_str(), "locked" | "disputed" | "settled" | "ruled");
-    let why_not = if !reached_lock {
-        Some("never reached lock")
+    let why_not = if a.committed_block.is_none() {
+        Some("money was never committed")
     } else if my_grantor.is_none() || other_grantor.is_none() {
         Some("a party's controlling account is unknown")
     } else if my_grantor == other_grantor {
@@ -185,10 +186,13 @@ fn classify(a: &Agreement, subject: &str, ruled_att: Option<&Attestation>) -> Op
     } else {
         None
     };
-    // Outcome and this side's share: from the ruling object (split amounts),
-    // preferring the judge's attestation `share` when present.
-    let (outcome, share) = match (&a.state[..], &a.ruling) {
-        ("ruled", Some(r)) => {
+    // How it ended. The paymaster's `settled` entry says, once there is one;
+    // until then a ruling on the record stands as the outcome. On a ruling,
+    // this side's share comes from the ruling (split amounts), preferring the
+    // adjudicator's attestation `share` when present.
+    let ruling = a.ruling.as_ref().filter(|_| a.settled_outcome.as_deref().map_or(true, |o| o == "ruled"));
+    let (outcome, share) = match (ruling, a.settled_outcome.as_deref()) {
+        (Some(r), _) => {
             let att_share = ruled_att.and_then(|t| t.value.get("share")).and_then(|s| s.as_str()).and_then(|s| s.parse::<f64>().ok());
             let payee_share = match r.get("outcome").and_then(|o| o.as_str()) {
                 Some("payee") => 1.0,
@@ -202,8 +206,9 @@ fn classify(a: &Agreement, subject: &str, ruled_att: Option<&Attestation>) -> Op
             let mine = att_share.unwrap_or(if role == "payee" { payee_share } else { 1.0 - payee_share });
             (Some(format!("ruled:{}", r.get("outcome").and_then(|o| o.as_str()).unwrap_or("?"))), Some(mine))
         }
-        ("settled", _) => (Some("acknowledged".into()), None),
-        (s, _) => (Some(s.to_string()), None),
+        // `acknowledged` or `abandoned`.
+        (None, Some(o)) => (Some(o.to_string()), None),
+        (None, None) => (Some(a.state.clone()), None),
     };
     let flag = |k: &str| ruled_att.and_then(|t| t.value.get(k)).and_then(|v| v.as_bool());
     Some(Input {
@@ -219,10 +224,26 @@ fn classify(a: &Agreement, subject: &str, ruled_att: Option<&Attestation>) -> Op
         share,
         late: flag("late").unwrap_or(false),
         partial: flag("partial").unwrap_or(false),
-        responded: flag("responded"),
+        responded: ruling.and_then(|_| responded(a, me)),
         reveals_matched: flag("reveals_matched"),
         references: a.references.clone(),
     })
+}
+
+/// For a ruled dispute: did `me`, the party it was raised against, answer in
+/// time? That is a `response` entry of its own whose record time is not past
+/// `respond_by` (the adjudicator's `opened` time plus its window). `None`
+/// when `me` raised the dispute, or the case has no `respond_by`.
+fn responded(a: &Agreement, me: &str) -> Option<bool> {
+    let by = |e: &Value| e["by"].as_str().map(norm);
+    let disputer = a.evidence.iter().find(|e| e["kind"] == "dispute").and_then(by)?;
+    if disputer == me {
+        return None;
+    }
+    let respond_by = a.respond_by?;
+    Some(a.evidence.iter().any(|e| {
+        e["kind"] == "response" && by(e).as_deref() == Some(me) && e["time"].as_i64().is_some_and(|t| t <= respond_by)
+    }))
 }
 
 /// Build the (unsigned) card for `subject` — an agent identity, or a
@@ -268,8 +289,9 @@ pub fn scorecard(index: &Index, subject: &str, now: Option<i64>) -> Result<Value
     let rulings_against = counted.iter().filter(|i| i.share.map_or(false, |s| s < AGAINST_BELOW)).count() as f64;
     let completion = (settled_ok + 0.5 * ruled_mostly_for + 1.0) / (total + 2.0);
     let dispute_record = 1.0 - rulings_against / total.max(1.0);
-    // Responsiveness: every dispute against me answered in the window with
-    // matching reveals → 1; each miss halves it. Only rulings say.
+    // Responsiveness: every dispute against me answered by `respond_by`, and
+    // nothing the adjudicator found unmatched → 1; each miss halves it. Only
+    // ruled disputes say.
     let misses = counted.iter().filter(|i| i.responded == Some(false) || i.reveals_matched == Some(false)).count() as i32;
     let responsiveness = 0.5f64.powi(misses);
     // Promptness (draft "The scorecard"): each late or partial finding
@@ -314,7 +336,6 @@ pub fn scorecard(index: &Index, subject: &str, now: Option<i64>) -> Result<Value
 mod tests {
     use super::*;
     use crate::chain::{Obj, StateRoot};
-    use crate::index::grantor_of_bundle;
     use serde_json::json;
 
     /// Fixtures land one minute apart, in block order, starting here.
@@ -323,53 +344,66 @@ mod tests {
     /// The record's time in most tests: long after every fixture landed.
     const NOW: Option<i64> = Some(T0 + 100 * DAY);
 
+    fn at(block: u64) -> i64 {
+        T0 + block as i64 * 60
+    }
     fn obj(path: &str, id: &str, block: u64, schema: &str, v: Value) -> Obj {
-        Obj { path: path.into(), id: id.into(), creator: "e".into(), content_schema: Some(schema.into()), block, time: Some(T0 + block as i64 * 60), object_hash: format!("h-{path}{id}"), value: Some(v), payload_text: String::new(), confirmed: true, related: vec![], owner_ref: None }
+        Obj { path: path.into(), id: id.into(), creator: "e".into(), content_schema: Some(schema.into()), block, time: Some(at(block)), object_hash: format!("h-{path}{id}"), value: Some(v), payload_text: String::new(), confirmed: true, related: vec![], owner_ref: None, grantor: None }
     }
-    /// A fake presentation bundle whose warrant payload carries `grantor`.
-    fn bundle(grantor: &str) -> String {
-        let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s.as_bytes());
-        let w = format!("{}.{}.sig", b64("{}"), b64(&json!({ "grantor": grantor }).to_string()));
-        format!("ac~as~{w}~cc")
+    /// An entry written by `who` in its own place inside agreement `id`.
+    fn entry(id: &str, who: &str, dir: &str, name: &str, block: u64, schema: &str, v: Value) -> Obj {
+        let mut o = obj(&format!("/agreements/{id}/{who}/{dir}"), name, block, schema, v);
+        o.creator = who.into();
+        o
     }
+    /// The response window the fixture adjudicator gives: three minutes, so a
+    /// case opened at `block + 4` must be answered by `block + 7`.
+    const WINDOW: i64 = 180;
     /// One agreement's entries in the layout the record uses: each writer in
     /// its own place under the id the proposal hashes to. Returns the id too;
-    /// `tag` only makes one proposal differ from another. `ruling` is given
-    /// the id, since a ruling names the agreement it rules on.
+    /// `tag` only makes one proposal differ from another. `pg` and `ag` are
+    /// the accounts the payer's and the payee's agents write for.
+    ///
+    /// Without a `ruling` the payer acknowledges and the paymaster settles.
+    /// With one, the payer disputes at `block + 3`, the adjudicator opens the
+    /// case at `block + 4` and rules at `block + 9`, and the paymaster
+    /// settles as ruled. The ruling is given the id, since a ruling names
+    /// the agreement it rules on. The payee's response is left to the test.
     fn contract(tag: &str, block: u64, payer: &str, payee: &str, pg: &str, ag: &str, ruling: Option<Value>) -> (String, Vec<Obj>) {
-        let proposal = json!({ "tag": tag, "parties": { "proposer": payer, "acceptor": payee }, "roles": { "payer": payer, "payee": payee }, "adjudicator": "judge@d", "paymaster": "https://pay", "bundle": bundle(pg) });
+        let proposal = json!({ "tag": tag, "parties": { "proposer": payer, "acceptor": payee }, "roles": { "payer": payer, "payee": payee }, "adjudicator": "judge@d", "paymaster": "escrow@d" });
         let id = crate::index::agreement_id(&proposal);
-        let entry = |who: &str, dir: &str, name: &str, block: u64, schema: &str, v: Value| {
-            let mut o = obj(&format!("/agreements/{id}/{who}/{dir}"), name, block, schema, v);
-            o.creator = who.into();
-            o
-        };
+        let entry = |who: &str, dir: &str, name: &str, block: u64, schema: &str, v: Value| entry(&id, who, dir, name, block, schema, v);
+        let ev = |who: &str, name: &str, block: u64, kind: &str| entry(who, "evidence/", name, block, "agreement.evidence.v1", json!({ "id": id, "kind": kind, "by": who }));
+        let settled = |block: u64, outcome: &str| entry("escrow@d", "", "settled", block, "agreement.settled.v1", json!({ "id": id, "outcome": outcome }));
         let mut v = vec![entry(payer, "", "proposal", block, "agreement.proposal.v1", proposal.clone())];
-        v.push(entry(payee, "", "acceptance", block + 1, "agreement.acceptance.v1", json!({ "id": id, "bundle": bundle(ag) })));
-        v.push(entry("escrow@d", "", "lock", block + 2, "agreement.lock.v1", json!({ "id": id })));
+        v[0].grantor = Some(pg.into());
+        v.push(entry(payee, "", "acceptance", block + 1, "agreement.acceptance.v1", json!({ "id": id })));
+        v[1].grantor = Some(ag.into());
+        v.push(entry("escrow@d", "", "committed", block + 2, "agreement.committed.v1", json!({ "id": id })));
         match ruling {
             Some(mut r) => {
                 r["id"] = json!(id);
-                v.push(entry(payer, "evidence/", "d", block + 3, "agreement.evidence.v1", json!({ "kind": "dispute", "by": payer })));
-                v.push(entry("judge@d", "", "ruling", block + 4, "agreement.ruling.v1", r));
+                v.push(ev(payer, "d", block + 3, "dispute"));
+                v.push(entry("judge@d", "", "opened", block + 4, "agreement.opened.v1", json!({ "id": id, "window_secs": WINDOW })));
+                v.push(entry("judge@d", "", "ruling", block + 9, "agreement.ruling.v1", r));
+                v.push(settled(block + 10, "ruled"));
             }
-            None => v.push(entry(payer, "evidence/", "a", block + 3, "agreement.evidence.v1", json!({ "kind": "acknowledgement", "by": payer }))),
+            None => {
+                v.push(ev(payer, "a", block + 3, "acknowledgement"));
+                v.push(settled(block + 4, "acknowledged"));
+            }
         }
         (id, v)
+    }
+    /// The payee's `response` to the dispute in a [`contract`] fixture.
+    fn response(id: &str, payee: &str, block: u64) -> Obj {
+        entry(id, payee, "evidence/", "r", block, "agreement.evidence.v1", json!({ "id": id, "kind": "response", "by": payee, "note": "…" }))
     }
 
     fn build(objs: Vec<Obj>, atts: Vec<Obj>) -> Index {
         let ix = Index::open(":memory:").unwrap();
-        // The paymaster's listing is how the lock is found.
-        let listing = obj("/providers/paymasters/escrow@d/", "listing", 1, "provider.v1", json!({ "identity": "escrow@d", "origin": "https://pay" }));
-        ix.rebuild(&objs, &atts, &[listing], None, &StateRoot { block: 1_000_000, state_root: "r".into(), time: NOW }).unwrap();
+        ix.rebuild(&objs, &atts, &[], None, &StateRoot { block: 1_000_000, state_root: "r".into(), time: NOW }).unwrap();
         ix
-    }
-
-    #[test]
-    fn grantor_is_read_from_the_bundle() {
-        assert_eq!(grantor_of_bundle(&bundle("Dan@Sandmill.org")).as_deref(), Some("Dan@sandmill.org"));
-        assert!(grantor_of_bundle("garbage").is_none());
     }
 
     #[test]
@@ -400,22 +434,95 @@ mod tests {
     fn a_lost_ruling_hurts_and_the_judge_flags_are_read() {
         let ruling = json!({ "outcome": "split", "split": { "payee": "10.00", "payer": "40.00" }, "late_party": "payee", "partial": true });
         let (id, objs) = contract("r", 10, "a1@x", "bob+agent@y", "acct-a@x", "acct-b@y", Some(ruling));
-        let att = obj("/u/judge@d/attestations/bob+agent@y/", "agreement:ruled", 20, "attestation.v1", json!({ "subject": "bob+agent@y", "type": "agreement:ruled", "value": { "contract": id, "role": "payee", "share": "0.2000", "late": true, "partial": true, "responded": false, "reveals_matched": false }, "issued_at": 1 }));
+        let att = obj("/u/judge@d/attestations/bob+agent@y/", "agreement:ruled", 20, "attestation.v1", json!({ "subject": "bob+agent@y", "type": "agreement:ruled", "value": { "contract": id, "role": "payee", "share": "0.2000", "late": true, "partial": true }, "issued_at": 1 }));
+        // bob never answered the dispute.
         let ix = build(objs, vec![att]);
         let card = scorecard(&ix, "bob+agent@y", NOW).unwrap();
         let i = &card["inputs"]["agreements"][0];
         assert_eq!(i["counted"], true);
+        assert_eq!(i["state"], "settled");
+        assert_eq!(i["outcome"], "ruled:split");
         assert_eq!(i["share"], 0.2);
         assert_eq!(i["late"], true);
+        assert_eq!(i["responded"], false);
         assert_eq!(card["counts"]["rulings_against"], 1.0);
         assert_eq!(card["components"]["dispute_record"], 0.0);
         assert_eq!(card["components"]["promptness"], 0.9);
         assert_eq!(card["components"]["responsiveness"], 0.5);
         assert_eq!(card["score"], 0.0);
-        // The payer side of the same ruling: share 0.8, mostly for.
+        // The payer side of the same ruling: share 0.8, mostly for. It raised
+        // the dispute, so nobody was waiting on an answer from it.
         let card_a = scorecard(&ix, "a1@x", NOW).unwrap();
         assert_eq!(card_a["counts"]["ruled_mostly_for"], 1.0);
+        assert_eq!(card_a["inputs"]["agreements"][0]["responded"], Value::Null);
+        assert_eq!(card_a["components"]["responsiveness"], 1.0);
         assert!(card_a["score"].as_f64().unwrap() > 20.0);
+    }
+
+    /// Responsiveness is read off the record: the case opens at block 14
+    /// with a three-minute window, so `respond_by` is the time of block 17.
+    /// A `response` that landed by then is an answer; a later one, or none,
+    /// is a miss.
+    #[test]
+    fn responsiveness_is_measured_against_respond_by() {
+        let ruling = json!({ "outcome": "payee" });
+        let responsiveness = |response_block: Option<u64>, mutate: &dyn Fn(&mut Vec<Obj>)| {
+            let (id, mut objs) = contract("r", 10, "a1@x", "bob@y", "acct-a@x", "acct-b@y", Some(ruling.clone()));
+            objs.extend(response_block.map(|b| response(&id, "bob@y", b)));
+            mutate(&mut objs);
+            let card = scorecard(&build(objs, vec![]), "bob@y", NOW).unwrap();
+            (card["inputs"]["agreements"][0]["responded"].clone(), card["components"]["responsiveness"].as_f64().unwrap())
+        };
+        let asis = |_: &mut Vec<Obj>| {};
+        assert_eq!(responsiveness(Some(15), &asis), (json!(true), 1.0));
+        assert_eq!(responsiveness(Some(17), &asis), (json!(true), 1.0), "at the deadline is in time");
+        assert_eq!(responsiveness(Some(18), &asis), (json!(false), 0.5), "after the deadline");
+        assert_eq!(responsiveness(None, &asis), (json!(false), 0.5));
+        // A response the record kept no time for has met no deadline.
+        let untimed = |objs: &mut Vec<Obj>| objs.iter_mut().filter(|o| o.id == "r").for_each(|o| o.time = None);
+        assert_eq!(responsiveness(Some(15), &untimed), (json!(false), 0.5));
+        // A case with no `respond_by` (the `opened` entry has no time) says
+        // nothing about responsiveness either way.
+        let unopened = |objs: &mut Vec<Obj>| objs.iter_mut().filter(|o| o.id == "opened").for_each(|o| o.time = None);
+        assert_eq!(responsiveness(None, &unopened), (Value::Null, 1.0));
+        // The adjudicator's finding that something did not match is a miss too.
+        let (id, mut objs) = contract("r", 10, "a1@x", "bob@y", "acct-a@x", "acct-b@y", Some(ruling.clone()));
+        objs.push(response(&id, "bob@y", 15));
+        let att = obj("/u/judge@d/attestations/bob@y/", "agreement:ruled", 20, "attestation.v1", json!({ "subject": "bob@y", "type": "agreement:ruled", "value": { "contract": id, "reveals_matched": false } }));
+        assert_eq!(scorecard(&build(objs, vec![att]), "bob@y", NOW).unwrap()["components"]["responsiveness"], 0.5);
+    }
+
+    /// What counts and how it ended follow the paymaster's entries: nothing
+    /// counts before `committed`, an abandoned agreement counts but is
+    /// neither a clean settlement nor a ruling, and a ruling the paymaster
+    /// has not settled yet already stands.
+    #[test]
+    fn outcomes_follow_the_paymasters_entries() {
+        let card_of = |keep: &dyn Fn(&Obj) -> bool, extra: Vec<Obj>| {
+            let (id, mut objs) = contract("o", 10, "a1@x", "bob@y", "acct-a@x", "acct-b@y", Some(json!({ "outcome": "payer" })));
+            objs.retain(|o| keep(o));
+            objs.extend(extra.into_iter().map(|mut o| { o.path = o.path.replace("ID", &id); o.value.as_mut().unwrap()["id"] = json!(id); o }));
+            scorecard(&build(objs, vec![]), "bob@y", NOW).unwrap()
+        };
+        let input = |card: &Value| card["inputs"]["agreements"][0].clone();
+        // Accepted, never committed.
+        let card = card_of(&|o| o.id == "proposal" || o.id == "acceptance", vec![]);
+        assert_eq!((input(&card)["counted"].clone(), input(&card)["why_not_counted"].clone()), (json!(false), json!("money was never committed")));
+        // Committed, then abandoned.
+        let abandoned = entry("ID", "escrow@d", "", "settled", 30, "agreement.settled.v1", json!({ "outcome": "abandoned" }));
+        let card = card_of(&|o| ["proposal", "acceptance", "committed"].contains(&o.id.as_str()), vec![abandoned]);
+        assert_eq!((input(&card)["counted"].clone(), input(&card)["outcome"].clone()), (json!(true), json!("abandoned")));
+        assert_eq!((card["counts"]["settled_ok"].as_f64(), card["counts"]["rulings_against"].as_f64()), (Some(0.0), Some(0.0)));
+        // Ruled against bob, not settled yet.
+        let card = card_of(&|o| o.id != "settled", vec![]);
+        assert_eq!((input(&card)["state"].clone(), input(&card)["outcome"].clone()), (json!("ruled"), json!("ruled:payer")));
+        assert_eq!(card["counts"]["rulings_against"], 1.0);
+        // The payer acknowledged after disputing: the paymaster settled it as
+        // acknowledged, and the ruling that also landed decides nothing.
+        let ack = entry("ID", "escrow@d", "", "settled", 30, "agreement.settled.v1", json!({ "outcome": "acknowledged" }));
+        let card = card_of(&|o| o.id != "settled", vec![ack]);
+        assert_eq!((input(&card)["outcome"].clone(), input(&card)["share"].clone()), (json!("acknowledged"), Value::Null));
+        assert_eq!((card["counts"]["settled_ok"].as_f64(), card["counts"]["rulings_against"].as_f64()), (Some(1.0), Some(0.0)));
     }
 
     #[test]

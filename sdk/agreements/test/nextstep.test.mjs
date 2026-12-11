@@ -1,25 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Agreements, MemoryChain, generateSealingKey, writerPath } from "../index.mjs";
-import { FakeAgent, fakeVerify, fakeServers } from "./fakes.mjs";
+import { writerPath, LOOK_AGAIN_SECS } from "../index.mjs";
+import { fakeWorld } from "./fakes.mjs";
 
-const REPO = "sbo+raw://avail:turing:506/";
 // Short windows so the tests exercise the real timing paths in milliseconds.
 // Local config, never a negotiated term.
 let WINDOWS = {};
 
-function world(servers) {
-  const chain = new MemoryChain();
-  const judgeKey = generateSealingKey();
-  chain.put("/sys/", "contribution", { recipient: "fund@dsp.fyi", suggested_percentage: 1.0 });
-  chain.put("/providers/paymasters/escrow@dsp.fyi/", "listing", { v: 1, identity: "escrow@dsp.fyi", origin: servers.origin, price: { amount: "0.50", currency: "USD" } });
-  chain.put("/providers/adjudicators/judge@dsp.fyi/", "listing", { v: 1, identity: "judge@dsp.fyi", origin: servers.origin, price: { amount: "5.00", currency: "USD" }, sealing_key: judgeKey.publicKey });
-  const mk = (email) => {
-    const agent = new FakeAgent(email);
-    // No indexer in tests: `mine()` falls back to scanning the chain.
-    return new Agreements({ agent, chain, repo: REPO, verify: fakeVerify, obtainWarrants: agent.obtainAll, http: fetch, index: "http://127.0.0.1:1", windows: WINDOWS });
-  };
-  return { chain, alice: mk("alice@x.test"), bob: mk("bob@y.test") };
+async function world() {
+  const w = await fakeWorld({ windows: WINDOWS });
+  return { ...w, alice: w.alice.sdk, bob: w.bob.sdk };
 }
 
 // An input alice must hand over, then a deliverable from bob that depends on it.
@@ -34,9 +24,8 @@ const TERMS = {
 };
 
 test("next_step walks both agents through the whole settle path", async () => {
-  const servers = await fakeServers();
+  const w = await world();
   try {
-    const w = world(servers);
 
     // Nothing yet: nothing to do until a goal is registered.
     assert.equal((await w.alice.nextStep()).action, "none");
@@ -66,12 +55,12 @@ test("next_step walks both agents through the whole settle path", async () => {
     // Terms arrive off-chain; now bob accepts.
     await w.bob.accept(p.id, p.terms);
     s = await w.alice.nextStep();
-    assert.equal(s.action, "fund", s.why);
+    assert.equal(s.action, "commit", s.why);
     assert.equal(s.agreement, p.id);
-    // Bob has nothing to do until it is funded.
+    // Bob has nothing to do until the money is committed.
     assert.equal((await w.bob.nextStep()).action, "none");
 
-    await w.alice.fund(p.id);
+    await w.alice.commit(p.id);
 
     // Alice owes the input first; bob's deliverable is blocked on it.
     s = await w.alice.nextStep();
@@ -105,22 +94,18 @@ test("next_step walks both agents through the whole settle path", async () => {
     assert.equal(w.alice.listGoals().length, 0, "a settled agreement completes its goal");
     assert.equal(w.alice.listGoals({ all: true })[0].state, "done");
   } finally {
-    await servers.close();
+    await w.close();
   }
 });
 
 test("the accept step carries enough to judge the work before accepting", async () => {
-  const servers = await fakeServers();
+  const w = await world();
   try {
-    const w = world(servers);
+    // Bob holds the terms but has not accepted.
     const p = await w.alice.propose(TERMS, { acceptor: "bob@y.test" });
-    await w.bob.accept(p.id, p.terms).catch(() => {});
-    // Re-read from a fresh bob who holds the terms but has not accepted.
-    const w2 = world(servers);
-    const p2 = await w2.alice.propose(TERMS, { acceptor: "bob@y.test" });
-    w2.bob.terms.set(p2.id, { terms: p2.terms, proposal: p2.proposal });
+    w.bob.terms.set(p.id, { terms: p.terms, proposal: p.proposal });
 
-    const s = await w2.bob.nextStep();
+    const s = await w.bob.nextStep();
     assert.equal(s.action, "accept");
     const r = s.review;
     assert.equal(r.from, "alice@x.test");
@@ -131,17 +116,16 @@ test("the accept step carries enough to judge the work before accepting", async 
     assert.equal(r.i_pay, null, "bob is the payee, not the payer");
     assert.ok(r.adjudicator, "the adjudicator is named before accepting");
   } finally {
-    await servers.close();
+    await w.close();
   }
 });
 
 test("next_step sends the disputed party to respond", async () => {
-  const servers = await fakeServers();
+  const w = await world();
   try {
-    const w = world(servers);
     const p = await w.alice.propose(TERMS, { acceptor: "bob@y.test" });
     await w.bob.accept(p.id, p.terms);
-    await w.alice.fund(p.id);
+    await w.alice.commit(p.id);
     const h = await w.alice.handoff(p.id, { content: "ten papers", obligation: 0 });
     await w.bob.acknowledgeReceipt(p.id, { handoff_id: h.evidence_id, content: "ten papers" });
     await w.bob.deliver(p.id, { content: "summaries" });
@@ -149,24 +133,66 @@ test("next_step sends the disputed party to respond", async () => {
 
     const s = await w.bob.nextStep();
     assert.equal(s.action, "respond", s.why);
-    // The disputer waits for the judge rather than acting again.
+    assert.match(s.why, /by \d+ \(UNIX seconds on the record's clock\)/, "the deadline comes from the opened entry");
+    // The disputer waits for the adjudicator rather than acting again.
     assert.equal((await w.alice.nextStep()).action, "none");
   } finally {
-    await servers.close();
+    await w.close();
+  }
+});
+
+test("next_step says to look again while an entry a service owes has not appeared", async () => {
+  const w = await world();
+  try {
+    const T = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable", deadline_at: 1_900_000_000 }] };
+    const p = await w.alice.propose(T, { acceptor: "bob@y.test" });
+    await w.bob.accept(p.id, p.terms);
+    await w.alice.commit(p.id);
+    await w.bob.deliver(p.id, { content: "the work" });
+
+    // The paymaster is unreachable when alice acknowledges: her look fails,
+    // which is not an error. The acknowledgement is on the record.
+    const real = w.alice.http;
+    const down = async (url, o) => (String(url).includes("/look") ? Promise.reject(new Error("connection refused")) : real(url, o));
+    w.alice.http = down;
+    const s = await w.alice.settle(p.id);
+    assert.equal(s.look.error, "failed");
+    assert.equal((await w.bob.status(p.id)).stage, "acknowledged", "acknowledged, not yet settled");
+
+    // Bob is owed the price and has not asked yet: he is told to look.
+    let b = await w.bob.nextStep();
+    assert.equal(b.action, "look", b.why);
+    assert.equal(b.agreement, p.id);
+    assert.match(b.why, /paymaster has not settled/);
+    // Alice asked a moment ago, so she waits rather than hammering it...
+    assert.equal((await w.alice.nextStep()).action, "none");
+    // ...and is told again once the wait has passed on the record's clock.
+    w.chain.advance(LOOK_AGAIN_SECS);
+    assert.equal((await w.alice.nextStep()).action, "look");
+
+    // Bob's look gets through; the paymaster reads the record and settles.
+    const looked = await w.bob.look(p.id);
+    assert.equal(looked.asked, "paymaster");
+    assert.deepEqual(looked.result, { state: "settled" });
+    assert.equal((await w.bob.status(p.id)).stage, "settled");
+    assert.equal((await w.bob.nextStep()).action, "none");
+    assert.equal((await w.alice.nextStep()).action, "none");
+    assert.deepEqual(await w.bob.look(p.id), { id: p.id, stage: "settled", asked: null }, "nothing is owed any more");
+  } finally {
+    await w.close();
   }
 });
 
 test("a stuck agreement does not block a new goal, and goals run in parallel", async () => {
-  const servers = await fakeServers();
+  const w = await world();
   try {
-    const w = world(servers);
 
-    // Reproduce the live situation: accepted and funded, then alice stops
-    // before handing over the input. The escrow sits locked forever.
+    // Reproduce the live situation: accepted and committed, then alice stops
+    // before handing over the input. The money sits committed.
     const g1 = w.alice.addGoal({ summary: "first job", counterparty: "bob@y.test", terms: TERMS });
     const p1 = await w.alice.propose(TERMS, { acceptor: "bob@y.test", goal: g1.id });
     await w.bob.accept(p1.id, p1.terms);
-    await w.alice.fund(p1.id);
+    await w.alice.commit(p1.id);
 
     // Alice is told to hand off — the stuck agreement is the priority, since
     // real money is committed to it.
@@ -203,14 +229,13 @@ test("a stuck agreement does not block a new goal, and goals run in parallel", a
     assert.deepEqual(states, { "first job": "running", "second job": "ready" });
     void h;
   } finally {
-    await servers.close();
+    await w.close();
   }
 });
 
 test("a standing inbound policy never sources or proposes, and rides on accept decisions", async () => {
-  const servers = await fakeServers();
+  const w = await world();
   try {
-    const w = world(servers);
 
     // The responder's standing policy: work comes to it, so there is no
     // counterparty to find and nothing to propose. Registering this used to
@@ -239,21 +264,20 @@ test("a standing inbound policy never sources or proposes, and rides on accept d
 
     // Settling the agreement does not finish the standing policy.
     await w.bob.accept(p.id, p.terms);
-    await w.alice.fund(p.id);
+    await w.alice.commit(p.id);
     await w.bob.deliver(p.id, { content: "x" });
     await w.alice.settle(p.id);
     const still = w.bob.listGoals();
     assert.equal(still.length, 1, "the policy outlives the agreement");
     assert.equal(still[0].state, "standing");
   } finally {
-    await servers.close();
+    await w.close();
   }
 });
 
 test("updating a standing policy does not drag it into the errand pipeline", async () => {
-  const servers = await fakeServers();
+  const w = await world();
   try {
-    const w = world(servers);
     const g = w.bob.addGoal({ kind: "inbound", summary: "inbound work" });
     // Setting a counterparty on an errand moves it to `ready`; a standing
     // policy must stay standing, or it silently becomes a one-shot errand.
@@ -262,19 +286,18 @@ test("updating a standing policy does not drag it into the errand pipeline", asy
     assert.equal(after.state, "standing");
     assert.equal((await w.bob.nextStep()).action, "none");
   } finally {
-    await servers.close();
+    await w.close();
   }
 });
 
 test("next_step drives the response window from both sides", async () => {
-  const servers = await fakeServers();
+  WINDOWS = { response: "PT1H" };
+  const w = await world();
   try {
-    WINDOWS = { response: "PT1H" };
-    const w = world(servers);
     const TERMS_D = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable", deadline_at: 1_900_000_000 }] };
     const p = await w.alice.propose(TERMS_D, { acceptor: "bob@y.test" });
     await w.bob.accept(p.id, p.terms);
-    await w.alice.fund(p.id);
+    await w.alice.commit(p.id);
     await w.bob.deliver(p.id, { content: "the work" });
 
     // Alice is on the clock and is told what her three options are.
@@ -302,42 +325,41 @@ test("next_step drives the response window from both sides", async () => {
     assert.equal((await w.alice.nextStep()).action, "none");
     assert.equal((await w.bob.nextStep()).action, "none");
   } finally {
-    await servers.close();
+    await w.close();
   }
 });
 
-test("refusing a delivery does not release the escrow", async () => {
-  const servers = await fakeServers();
+test("refusing a delivery pays nobody", async () => {
+  WINDOWS = { response: "PT1H" };
+  const w = await world();
   try {
-    WINDOWS = { response: "PT1H" };
-    const w = world(servers);
     const TERMS_D = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable", deadline_at: 1_900_000_000 }] };
     const p = await w.alice.propose(TERMS_D, { acceptor: "bob@y.test" });
     await w.bob.accept(p.id, p.terms);
-    await w.alice.fund(p.id);
+    await w.alice.commit(p.id);
     await w.bob.deliver(p.id, { content: "x" });
 
     const refusal = await w.alice.settle(p.id, { ok: false, reason: "not_received" });
-    assert.equal(refusal.release, undefined, "a refusal is evidence only — no release");
+    assert.equal(refusal.look, undefined, "a refusal is evidence only: the paymaster is not told to look");
+    assert.equal((await w.alice.status(p.id)).stage, "delivered");
     assert.equal(refusal.evidence.ok, false);
     assert.equal(refusal.evidence.reason, "not_received");
     // And a refusal has to say which kind it is.
     await assert.rejects(w.alice.settle(p.id, { ok: false }), /bad_request/);
     await assert.rejects(w.alice.settle(p.id, { ok: false, reason: "dunno" }), /bad_request/);
   } finally {
-    await servers.close();
+    await w.close();
   }
 });
 
 test("an unanswered delivery sends the deliverer to the adjudicator, and the recipient can still answer", async () => {
-  const servers = await fakeServers();
+  WINDOWS = { response: "PT1M" };
+  const w = await world();
   try {
-    WINDOWS = { response: "PT1M" };
-    const w = world(servers);
     const T = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable", deadline_at: 1_900_000_000 }] };
     const p = await w.alice.propose(T, { acceptor: "bob@y.test" });
     await w.bob.accept(p.id, p.terms);
-    await w.alice.fund(p.id);
+    await w.alice.commit(p.id);
     await w.bob.deliver(p.id, { content: "the work" });
     // The window lapses because the RECORD's clock moved, not this machine's.
     // Sleeping would prove nothing: deadlines are read against the record.
@@ -363,35 +385,38 @@ test("an unanswered delivery sends the deliverer to the adjudicator, and the rec
     await w.alice.settle(p.id);
     assert.equal((await w.bob.obligations(p.id))[0].state, "met");
   } finally {
-    await servers.close();
+    await w.close();
   }
 });
 
 test("a dispute the adjudicator never ruled on sends both parties to replace it", async () => {
-  const servers = await fakeServers();
+  WINDOWS = {};
+  const w = await world();
   try {
-    WINDOWS = {};
-    const w = world(servers);
+    w.judge.rules = false; // it opens the case, then never rules
+    await w.addAdjudicator("judge2@dsp.fyi");
     const T = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable", deadline_at: 1_900_000_000 }] };
     const p = await w.alice.propose(T, { acceptor: "bob@y.test" });
     await w.bob.accept(p.id, p.terms);
-    await w.alice.fund(p.id);
+    await w.alice.commit(p.id);
     await w.bob.deliver(p.id, { content: "x" });
     await w.alice.dispute(p.id, { note: "not what I asked for" });
+    await w.bob.respond(p.id, { reveal: true });
 
     // While the adjudicator's window is open, nobody is told to replace it —
-    // a judge that is merely deliberating must not be swapped out.
-    // Measured on the record's clock, like every deadline.
-    servers.escrowPatch = { replace_adjudicator_from: (await w.chain.now()) + 3600 };
+    // one that is merely deliberating must not be swapped out. The window is
+    // the paymaster's listed `ruling_window_secs`, counted from the dispute's
+    // time on the record.
     let s = await w.alice.nextStep();
     assert.notEqual(s.action, "replace_adjudicator", s.why);
 
-    // Once it has passed, the party who is not required to respond is told to
-    // nominate — this is the only exit from a disputed escrow.
-    w.chain.advance(3601);
+    // Once it has passed, both are told to nominate — this is the only exit
+    // from a dispute nobody rules on.
+    w.chain.advance(w.paymaster.listing.ruling_window_secs + 1);
     s = await w.alice.nextStep();
     assert.equal(s.action, "replace_adjudicator", s.why);
-    assert.match(s.then, /not_agreed/);
+    assert.match(s.then, /both name the same one/);
+    assert.equal((await w.bob.nextStep()).action, "replace_adjudicator");
 
     // Having nominated, she waits for bob rather than being told again.
     await w.alice.replaceAdjudicator(p.id, "judge2@dsp.fyi");
@@ -400,18 +425,25 @@ test("a dispute the adjudicator never ruled on sends both parties to replace it"
     // The specific reason lives on the agreement's entry in `also_waiting`; the
     // top-level `why` is the summary across everything.
     assert.match(s.also_waiting.find((x) => x.agreement === p.id).why, /the same replacement/);
+
+    // Bob names the same one. His call tells the paymaster to look, and the
+    // paymaster records the change; the case then has to be opened again.
+    await w.bob.replaceAdjudicator(p.id, "judge2@dsp.fyi");
+    assert.equal((await w.alice.status(p.id)).adjudicator, "judge2@dsp.fyi");
+    s = await w.alice.nextStep();
+    assert.equal(s.action, "look", s.why);
+    assert.match(s.why, /judge2@dsp.fyi has not opened the case/);
   } finally {
-    await servers.close();
+    await w.close();
   }
 });
 
 test("chainFingerprint changes when the counterparty writes, and not otherwise", async () => {
   // The signal a relay long poll cannot give. Negotiation is messages, but
-  // every transition that matters — accept, fund, deliver, answer — is a chain
+  // every transition that matters — accept, commit, deliver, answer — is a chain
   // write, and an agent waiting on one would otherwise sit out its whole wait.
-  const servers = await fakeServers();
+  const w = await world();
   try {
-    const w = world(servers);
     const p = await w.alice.propose(TERMS, { acceptor: "bob@y.test" });
 
     const before = await w.alice.chainFingerprint([p.id]);
@@ -424,6 +456,6 @@ test("chainFingerprint changes when the counterparty writes, and not otherwise",
     await w.bob.accept(p.id, p.terms);
     assert.notEqual(await w.alice.chainFingerprint([p.id]), before, "bob's acceptance moves it");
   } finally {
-    await servers.close();
+    await w.close();
   }
 });

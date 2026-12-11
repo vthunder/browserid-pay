@@ -1,12 +1,76 @@
 # agreement.v1 — the wire shapes (working spec)
 
-**Status:** build spec, 2026-09-15. Follows
-`docs/plans/2026-09-15-agreements-design-draft.md`; where they differ this
-file wins for code. Terse on purpose.
+**Status:** build spec. Where a design draft differs, this file wins for
+code. Terse on purpose.
 
-All objects are SBO objects on the browserid-pay database
-(`sbo+raw://avail:turing:530/`), JSON payloads, posted by the party named
-below.
+All entries are SBO objects on the browserid-pay record
+(`sbo+raw://avail:turing:506/`) with JSON payloads, written by the party
+named below.
+
+## Parties
+
+| Party | What it is |
+|---|---|
+| Person | Owns money. Has an account at the paymaster, keyed on their identity. |
+| Manager | Holds the person's grant at the paymaster. The only party that asks the paymaster to commit money. Keeps each agent's limits. |
+| Agent | Makes deals on the record under a record-write grant from its person. Never signs in to the paymaster or the adjudicator. |
+| Paymaster | Holds committed money; pays out from what the record shows. Has its own record identity. |
+| Adjudicator | Rules on a dispute, on the record. Has its own record identity. |
+
+"The person behind an entry" is the entry's `grantor` (whose grant it was
+written under, as the record reports it), or its writer when there is none.
+
+## Flows
+
+**1. Setting up (once per person and paymaster).** The person signs one
+grant to the manager ("The grant"). Manager → paymaster
+`POST /api/accounts/setup` → a one-time `setup_url`, which the manager shows
+the person in a frame; there the person chooses to pay, to be paid, or both.
+The manager connects the person's agents and keeps their limits.
+
+**2. Making the deal.** The proposer's agent writes `proposal`; the
+acceptor's agent writes `acceptance`. Binding from then. The terms travel
+between the two agents off the record.
+
+**3. Committing.** The paying agent → its manager `POST /api/commit`, signed
+in as itself. The manager applies that agent's limits, then → paymaster
+`POST /api/commit` under the person's grant. The paymaster checks the deal
+against the record, takes the money, and writes `committed`.
+
+**4. Settling by acknowledgement.** The payee's agent writes a `delivery`.
+The payer's agent writes an `acknowledgement`, then tells the paymaster to
+look. The paymaster pays and writes `settled` (`acknowledged`).
+
+**5. Dispute.**
+1. A party's agent writes `dispute`, sends the adjudicator the sealed terms
+   (`POST /api/material`), and tells the paymaster to look (it keeps
+   holding).
+2. The adjudicator reads the agreement and writes `opened`. The response
+   window runs from that entry's record time.
+3. The other party's agent writes `response`, sends each delivery it is
+   opening as material, and tells the adjudicator to look.
+4. The adjudicator writes `ruling` when the response is confirmed or the
+   window has passed, then tells the paymaster to look.
+5. The paymaster pays as ruled and writes `settled` (`ruled`).
+
+**6. Replacing an adjudicator that does not rule.** Each party writes a
+`replace_adjudicator` entry naming the same identity. Once the record's time
+is past the dispute's time + the paymaster's `ruling_window_secs`, a look
+makes the paymaster write its `adjudicator` entry. The replacement is sent
+the terms and opens and rules like the first.
+
+**7. Abandoned.** The paymaster's own timer settles an agreement nobody
+finishes (`abandoned`), measured on the record's time.
+
+## The rule for both services
+
+Authority comes from the record or from a verified grant, never from a
+caller's say-so. Neither service watches the record: each is told which
+agreement to look at by a call that needs no sign-in, then reads that
+agreement itself. So a look may be sent by anyone, and sending it twice is
+harmless. Only confirmed entries count (`confirmed == true`, which also
+means they have a `time`). Whoever wrote an entry sends the look; a party
+owed a settlement that has not appeared sends it again.
 
 ## The id, and one place per writer
 
@@ -20,13 +84,16 @@ is its record identity as one path segment. The root policy lets an identity
 create only under its own segment (`/agreements/*/$user/**`), so nobody can
 occupy another writer's slot.
 
-| Entry | Path | ID | Writer |
+| Entry | Path | ID | Payload |
 |---|---|---|---|
-| proposal | `/agreements/<id>/<proposer>/` | `proposal` | proposer |
-| acceptance | `/agreements/<id>/<acceptor>/` | `acceptance` | acceptor |
-| evidence | `/agreements/<id>/<writer>/evidence/` | random `ev_…` | either party |
-| lock | `/agreements/<id>/<paymaster identity>/` | `lock` | paymaster |
-| ruling | `/agreements/<id>/<adjudicator identity>/` | `ruling` | adjudicator |
+| proposal | `/agreements/<id>/<proposer>/` | `proposal` | below |
+| acceptance | `/agreements/<id>/<acceptor>/` | `acceptance` | `{ v, id }` |
+| evidence | `/agreements/<id>/<party>/evidence/` | random `ev_…` | `{ v, id, kind, by, … }` |
+| committed | `/agreements/<id>/<paymaster>/` | `committed` | `{ v, id }` |
+| settled | `/agreements/<id>/<paymaster>/` | `settled` | `{ v, id, outcome }` |
+| adjudicator | `/agreements/<id>/<paymaster>/` | `adjudicator` | `{ v, id, from, to }` |
+| opened | `/agreements/<id>/<adjudicator>/` | `opened` | `{ v, id, window_secs }` |
+| ruling | `/agreements/<id>/<adjudicator>/` | `ruling` | below |
 
 Reading an agreement, given its id:
 
@@ -35,20 +102,18 @@ Reading an agreement, given its id:
    record attributes the object to `S`, and the id recomputed from the payload
    equals `<id>`. There is at most one.
 2. Read every other entry only at its writer's place, attributed to that
-   writer: the acceptance under the acceptor, evidence under each party, the
-   lock under the paymaster, the ruling under the adjudicator. The proposal
-   names the paymaster by origin; its identity is that of the provider
-   listing whose `origin` equals it.
-3. Anything else under `/agreements/<id>/` is ignored without error.
+   writer: the acceptance under the acceptor, evidence under each party,
+   `committed` / `settled` / `adjudicator` under the paymaster the proposal
+   names, `opened` / `ruling` under the adjudicator the agreement currently
+   names.
+3. An entry counts only when `payload.id` equals the id and, for evidence,
+   `payload.by` equals the writer.
+4. Anything else under `/agreements/<id>/` is ignored without error.
 
-## Contract audience
+**The adjudicator the agreement currently names** is `to` in the paymaster's
+`adjudicator` entry if that entry exists, else the proposal's `adjudicator`.
 
-`sbo+raw://avail:turing:530/agreements/<id>` — the audience every party's
-`contract:agreement` warrant names. A bundle presented for a contract is
-`access_cert~assertion~warrant~config_cert` with assertion `aud` and warrant
-`audience` equal to this string.
-
-## Terms (private; canonical JSON, sealed to the adjudicator)
+## Terms (private; canonical JSON)
 
 ```json
 { "v": 1, "salt": "<32 bytes base64url>", "money_salt": "<32 bytes base64url>",
@@ -70,217 +135,305 @@ The commitment reads the terms as two parts, each with its own salt:
 
 `commitment = H({ "money": H(money), "rest": H(rest) })`
 
-One value is signed, so both parts are agreed or neither is. The paymaster
-is shown the money part and `H(rest)` and checks them against the
-commitment; it never sees the rest. `latest_deadline_at` is the largest
-`deadline_at` among the obligations (omitted when none has one); the
-acceptor checks that, and that `fees` and `contribution` equal the
-proposal's clear copies, before accepting.
-Sealed copy — **`sealed-mlkem768-v1`** (the adjudicator's `sealing_key` is a
-raw ML-KEM-768 encapsulation key, 1184 bytes, base64url):
-`(kct, shared)` = ML-KEM-768.Encaps(rpk), `kct` being 1088 bytes; `key` =
-HKDF-SHA256(ikm = shared, salt = kct‖rpk, info = `"agreement.v1 seal"`, 32
-bytes); `ct` = ChaCha20-Poly1305(key, nonce = 12 zero bytes, aad = kct,
-plaintext = the canonical terms) ‖ 16-byte tag; `sealed` = base64url(kct ‖
-ct). Single-use key ⇒ fixed nonce is safe;
-anonymous sender. Carried off-chain to the paymaster at lock time and to
-the adjudicator on dispute. Reference: `sdk/agreements/src/seal.mjs` (seal) and `crates/judge/src/seal.rs`
-(unseal). The judge's listing also carries `sealing_scheme: "sealed-mlkem768-v1"`;
-the listing lives at `/providers/adjudicators/<identity>/` with ID `listing`
-(root policy: `/providers/adjudicators/$user/**`, `$user` = the attributed
-email — grant patterns match paths, not ids).
+One value is signed, so both parts are agreed or neither is. The manager and
+the paymaster are shown the money part and `H(rest)`; they never see the
+rest. `latest_deadline_at` is the largest `deadline_at` among the obligations
+(omitted when none has one); the acceptor checks that, and that `fees` and
+`contribution` equal the proposal's clear copies, before accepting.
 
-**Two warrants per agent.** The chain (sbo-core `audience_identifies_db`)
-only honours a presentation whose warrant audience is the *bare* database
-reference (`sbo+raw://avail:turing:530/`), so on-chain writes use a
-ledger-write warrant at that audience (scopes `action:post`,
-`path:/agreements/**`, `path:/<me>/**`); the `contract:agreement` warrant at
-the contract audience is presented to the paymaster, never to the chain.
-Neither the proposal nor the acceptance embeds a presentation: the record
-attributes each to its writer.
+**Sealed material — `sealed-mlkem768-v1`.** Private material goes to the
+adjudicator sealed to the `sealing_key` in its listing (a raw ML-KEM-768
+encapsulation key, 1184 bytes, base64url): `(kct, shared)` =
+ML-KEM-768.Encaps(rpk), `kct` being 1088 bytes; `key` = HKDF-SHA256(ikm =
+shared, salt = kct‖rpk, info = `"agreement.v1 seal"`, 32 bytes); `ct` =
+ChaCha20-Poly1305(key, nonce = 12 zero bytes, aad = kct, plaintext) ‖ 16-byte
+tag; `sealed` = base64url(kct ‖ ct). Single-use key, so the fixed nonce is
+safe; the sender is anonymous. The plaintext is JSON: `{ "terms": <terms> }`
+or `{ "content": <string or JSON> }`. Reference:
+`sdk/agreements/src/seal.mjs` (seal), `crates/judge/src/seal.rs` (unseal).
 
-## Proposal — `Path: /agreements/<id>/<proposer>/`, `ID: proposal`, `Content-Schema: agreement.proposal.v1` (by the proposer)
+## Proposal — `ID: proposal`, `Content-Schema: agreement.proposal.v1` (by the proposer)
 
 ```json
 { "v": 1, "mode": "commitment",
   "commitment": "sha256:…",              // required in commitment mode
   "terms": { … },                        // only in mode "public" (then no commitment)
-  "parties": { "proposer": "a@x", "acceptor": "b@y" },
-  "roles":   { "payer": "a@x", "payee": "b@y" },
-  "adjudicator": "judge@dsp.fyi",
-  "paymaster": "https://pay.dsp.fyi",
-  "contribution": { "recipient": "fund@dsp.fyi", "percentage": 1.0 },   // clear field (chain may enforce a minimum)
+  "parties": { "proposer": "a+agent@x", "acceptor": "b+agent@y" },
+  "roles":   { "payer": "a+agent@x", "payee": "b+agent@y" },
+  "adjudicator": "judge@dsp.fyi",        // a record identity
+  "paymaster": "escrow@dsp.fyi",         // a record identity
+  "contribution": { "recipient": "fund@dsp.fyi", "percentage": 1.0 },   // clear field (the record's policy may enforce a minimum)
   "fees": { "paymaster": "0.50", "adjudicator": "5.00" },               // clear copy of the terms' fees
-  "expires_at": 1789400000 }             // offer expiry, UNIX seconds on the record's clock
+  "expires_at": 1900000000 }             // offer expiry, UNIX seconds on the record's clock
 ```
-No `id`: the id is this payload's hash. It is known before the proposal is
-posted, so the contract audience can name it.
 
-## Acceptance — `Path: /agreements/<id>/<acceptor>/`, `ID: acceptance` (by the acceptor)
+No `id`: the id is this payload's hash. Parties and roles are agents; the
+people behind them are read from the record.
+
+## Acceptance — `ID: acceptance`, `Content-Schema: agreement.acceptance.v1` (by the acceptor)
 
 ```json
-{ "v": 1, "id": "agr_…" }               // plus optional "min_reputation": { "indexer", "score" }
+{ "v": 1, "id": "agr_…" }
 ```
+
 It names no proposal hash: it sits under the id, and the id is that hash.
+Neither entry embeds a presentation: the record attributes each to its
+writer and to the person whose grant it was written under.
 
-A contract exists iff `proposal` precedes `acceptance` in chain order.
-Binding at acceptance; active at lock.
+A contract exists iff both are confirmed, the acceptance is not before the
+proposal in record order, and the acceptance's time is not after
+`expires_at`.
 
-## Lock — `Path: /agreements/<id>/<paymaster identity>/`, `ID: lock`, `Content-Schema: agreement.lock.v1` (by the paymaster named in the proposal)
-
-```json
-{ "v": 1, "id": "agr_…", "locked_at": 1760000000 }
-```
-No amount. The paymaster holds price + fees + contribution against the
-payer's account and keeps the sealed terms.
-
-## Evidence — `Path: /agreements/<id>/<writer>/evidence/`, `ID: <random>` (by either party, each at its own place)
+## Evidence — `Path: /agreements/<id>/<party>/evidence/`, `ID: ev_…`, `Content-Schema: agreement.evidence.v1` (by either party, each at its own place)
 
 ```json
-{ "v": 1, "id": "agr_…", "kind": "delivery" | "acknowledgement" | "dispute" | "response",
-  "by": "b@y", "commitment": "sha256:…", "note": "… (unverified)",
-  "reveals": [ { "evidence_id": "ev_…", "sha256": "sha256:…" } ] }   // response only
+{ "v": 1, "id": "agr_…", "kind": "…", "by": "b+agent@y", "note": "… (unverified)" }
 ```
-`delivery`: commitment over the deliverable (or the deliverable inline when
-public). `acknowledgement` by the payer releases escrow. `dispute` by either
-party opens Flow 3. `response`: the disputed-against party's answer — a note
-and the hashes of the delivery commitments it is opening (the contents go to
-the adjudicator off chain; the chain records that they were opened).
-`by` equals the writer; an entry that says otherwise is ignored.
 
-### Dispute response phase
+| `kind` | Extra members | Meaning |
+|---|---|---|
+| `delivery` | `commitment`, `obligation?`, `content?` (public only) | a commitment over the deliverable |
+| `acknowledgement` | `ok` (default true), `reason?` (`not_received` \| `not_met`) | by the payer. `ok` true pays the payee; a refusal pays nobody |
+| `dispute` | | by either party: the paymaster keeps holding; the adjudicator may open |
+| `response` | | the other party's side, in `note`; also "I have finished answering" |
+| `replace_adjudicator` | `adjudicator` | names a replacement (Flow 6) |
+| `handoff` | `commitment`, `manifest`, `obligation?` | inputs sent off the record (`evidence-patterns.md`) |
+| `receipt` | `handoff`, `ok`, `reason?`, `obligation?` | the receiver's answer to a handoff |
 
-Filing a dispute opens a case at the adjudicator in state `open` with a
-**response window** (`respond_by`, adjudicator-configured, UNIX seconds on
-the record's clock). A window that decides whether a party forfeited their
-right to answer must not rest on any party's clock.
-The other party may answer once within it: `POST <adjudicator>/api/cases/<id>/respond
-{ presentation (adjudicator audience), note?, reveals: [{ evidence_id, content }] }`
-— the adjudicator checks each reveal's `sha256(content)` (string as-is, JSON
-in canonical form) against the commitment on that delivery evidence and
-records it as `matched` or not. The adjudicator rules when the response is
-in, or when the window passes with none. `GET /api/cases/<id>` shows the
-window and whether a response exists; `GET /api/cases?party=<identity>`
-lists a party's cases. A commitment opened in a matching reveal is judged
-as delivered content; a mismatching reveal counts against the revealer; an
-unanswered window counts against the non-responder only where the terms
-obliged them. The record's order is the truth: every confirmed entry carries its place in
-that order (`block`, used only to sort, never for arithmetic) and the `time`
-the record included it. Evidence reaches the adjudicator sorted by order,
-with unconfirmed writes last.
-
-**Timing is measured on the record's clock.** Every contractually meaningful
-time — obligation deadlines, offer expiry, the delivery response window, the
-adjudicator's response window — is a time in UNIX seconds, and a duration is
-a number of seconds. Two things are read against it, both given by the
-record: the inclusion time of each confirmed entry, and the record's current
-time. Not any party's clock, and not any time written in a payload, which is
-the writer's claim about itself and is validated by nothing.
-
-- An entry met a deadline when `entry.time <= deadline`; it is late when
-  `entry.time > deadline`.
-- A deadline has passed when the record's current time is past it.
-- An unconfirmed entry has no time: it has not landed and has met no
-  deadline.
-- A reader that cannot learn the record's current time decides nothing.
+No timestamps in payloads: the time that counts is the one the record gives
+the entry.
 
 **Typed obligations** (`docs/specs/evidence-patterns.md`): each obligation
-MAY carry `kind` — `"input"` (something a party must hand over first, met by
-a receipt), `"deliverable"` (default, met by a delivery), `"payment"` (met by
-the escrow lock) — and `depends_on` (index of the obligation it needs; its
-deadline slides by that one's lateness). Missing `kind` = deliverable,
-missing `depends_on` = none.
+MAY carry `kind` — `"input"` (met by a receipt), `"deliverable"` (default,
+met by a delivery), `"payment"` (met by `committed`) — and `depends_on`
+(index of the obligation it needs; its deadline slides by that one's
+lateness).
 
-Two more evidence kinds serve the input handoff pattern:
+## What the paymaster writes — at `/agreements/<id>/<paymaster>/`
 
-```json
-{ "v": 1, "id": "agr_…", "kind": "handoff", "by": "a@x",
-  "commitment": "sha256:…", "manifest": { "count": 10, "items": [ { "name": "…", "size": 1234 } ] },
-  "obligation": 0, "note": "… (unverified)" }
-{ "v": 1, "id": "agr_…", "kind": "receipt", "by": "b@y",
-  "handoff": "<evidence id of the handoff>", "ok": true, "obligation": 0 }
-```
-`handoff`: the provider's commitment over the inputs it sent off-chain (plus
-a manifest for the reader). `receipt`: the receiver's answer — `ok: true`
-when the received content hashes to the commitment, `ok: false` with
-`reason` when it does not or nothing usable arrived (contested).
+- `committed` `{ v, id }`: it holds price + fees + contribution for this
+  agreement. No amount.
+- `settled` `{ v, id, outcome }`: it has paid out. `outcome` is
+  `acknowledged` | `ruled` | `abandoned`.
+- `adjudicator` `{ v, id, from, to }`: it has taken up a replacement.
 
-## Ruling — `Path: /agreements/<id>/<adjudicator identity>/`, `ID: ruling` (by the adjudicator named in the proposal)
+## What the adjudicator writes — at `/agreements/<id>/<adjudicator>/`
+
+- `opened` `{ v, id, window_secs }`: the case is open. The response deadline
+  is this entry's own record time + `window_secs`; nobody writes the deadline
+  itself.
+- `ruling`:
 
 ```json
 { "v": 1, "id": "agr_…", "outcome": "payee" | "payer" | "split",
   "split": { "payee": "30.00", "payer": "20.00" },   // outcome "split" only; sums to the price
-  "fee": "escrow",                                  // who bears the adjudicator fee: "escrow" (default, from the escrowed fee, which the payer funded) | "payer" (same as "escrow") | "payee" (taken from the payee's share, refunded to the payer)
-  "reasoning": "… (unverified prose)" }
+  "fee": "escrow",                                  // who bears the adjudicator's fee: "escrow" (default: from the committed fee, which the payer funded) | "payer" (same) | "payee" (taken from the payee's share, returned to the payer)
+  "reasoning": "… (unverified prose)",
+  "late_party": "payee" | "payer" | "none", "partial": false,
+  "considered": { "through": 1765500000, "opened": ["sha256:…"] } }
 ```
-The paymaster honors one ruling per contract, only from the named
-adjudicator, delivered to it by that adjudicator's own presentation
-(audience = the paymaster). A ruling is issued only after the dispute
-response phase (above): on the counterparty's response, or when the
-window lapses.
 
-## Paymaster escrow API
+`considered.through` is the record time it read up to; `considered.opened`
+the commitments whose content it was sent. A commitment nobody opened counts
+as not delivered.
 
-| route | who | body |
+## Timing
+
+Every contractually meaningful time is UNIX seconds on the record's clock,
+and a duration is a number of seconds. Two things are read against it, both
+given by the record: the inclusion time of each confirmed entry, and the
+record's current time. Not any party's clock, and not any time written in a
+payload.
+
+- An entry met a deadline when `entry.time <= deadline`.
+- A deadline has passed when the record's current time is past it.
+- An unconfirmed entry has no time: it has met no deadline.
+- A reader that cannot learn the record's current time decides nothing.
+- `block` is an entry's place in the record's order: sort by it, nothing else.
+
+## Finding a service
+
+A listing on the record, `Path: /providers/paymasters/<identity>/` or
+`/providers/adjudicators/<identity>/`, `ID: listing`,
+`Content-Schema: provider.v1`, written by `<identity>` (root policy:
+`/providers/<kind>/$user/**`):
+
+```json
+{ "v": 1, "identity": "escrow@dsp.fyi", "origin": "https://pay.dsp.fyi",
+  "fee": { "amount": "0.50", "currency": "USD" }, "currencies": ["USD"],
+  "ruling_window_secs": 21600, "conformance": "browserid-pay-paymaster-v2" }
+
+{ "v": 1, "identity": "judge@dsp.fyi", "origin": "https://judge.dsp.fyi",
+  "price": { "amount": "5.00", "currency": "USD" },
+  "sealing_key": "<ML-KEM-768 key, base64url>", "sealing_scheme": "sealed-mlkem768-v1",
+  "response_window_secs": 3600, "conformance": "browserid-pay-adjudicator-v2" }
+```
+
+Each service serves the same document at `GET <origin>/.well-known/paymaster`
+or `GET <origin>/.well-known/adjudicator`. A client that picks a service by
+identity reads the listing, fetches the document from the listing's `origin`,
+and uses the service only if `identity` and `origin` agree in both. Always
+identity → listing → origin, never the reverse. A reader that only needs to
+know who wrote an entry needs no fetch: the agreement names both services by
+identity.
+
+## The grant
+
+An ordinary warrant: grantor = the person, grantee = the manager's identity,
+audience = the paymaster's origin. Scopes:
+
+- `pay:setup`
+- `{ "scope": "pay:commit", "cap": { "amount": "100.00", "currency": "USD", "window": "P30D" } }` — the ceiling
+
+Presented as any warrant presentation
+(`access_cert~assertion~warrant~config_cert`), assertion audience = the
+paymaster's origin.
+
+**Signed in as itself**: a presentation for an origin with no `pay:` scope,
+where the grant is the acting identity's own or carries `login`. The account
+is then the acting identity's, never the grantor's (a service provisioned at
+a broker holds grants its operator approved).
+
+An agent's only grant is its record-write warrant: audience = the bare
+record reference, scopes `action:post`, `path:/agreements/**`,
+`path:/u/<agent>/**`, `path:/communities/**`.
+
+## Paymaster routes
+
+`GET /.well-known/paymaster` → its listing document.
+
+`POST /api/accounts/setup { presentation }` → `200 { setup_url, expires_in }`
+- Allowed when the presentation carries `pay:setup` (account = grantor) or
+  is the account signed in as itself.
+- `setup_url` = `<origin>/setup?t=<token>`: valid 600 s, single use, bound
+  to that account. `GET` serves the page, with
+  `Content-Security-Policy: frame-ancestors <the origins the paymaster allows>`
+  (default `'none'`). `POST` with form fields `pay=on` and/or `payout=on`
+  records them on the account and consumes the token.
+
+`POST /api/accounts/status { presentation }` → `200 { can_pay, can_be_paid, ceiling: { amount, currency, window, used } | null }`
+- Same callers, or a presentation carrying `pay:commit`. `ceiling` comes
+  from the presented `pay:commit` scope; `used` is what was committed in the
+  current window. `null` without that scope.
+
+`POST /api/commit { presentation, agreement, terms: { money, rest_hash } }` → `200 { state: "committed" }`
+
+`money` is the opened money part; for a public proposal it is ignored and
+read from the proposal's `terms`. Checks, in order; a refusal is
+`4xx { error, detail }`:
+
+| # | Check | `error` |
 |---|---|---|
-| `POST /api/escrow/lock` | payer's agent | `{ presentation (contract audience), acceptance_bundle (the payee's presentation for the contract: the acceptance's `bundle`, or the proposal's when the proposer is the payee), proposal: <proposal payload>, money, rest_hash, sealed_terms }` → `{ lock }` — `money` is the opened money part of the terms and `rest_hash` is `H(rest)`; refused with `terms_mismatch` unless they hash to the proposal's commitment and the money part's `fees` and `contribution` equal the proposal's. For a public proposal the money part is read from the proposal's `terms` instead |
-| `POST /api/escrow/<id>/acknowledge` | payer's agent | `{ presentation (contract audience) }` → releases to payee, pays fees + contribution, returns adjudicator fee |
-| `POST /api/escrow/<id>/dispute` | either party's agent | `{ presentation (contract audience) }` → freezes; returns `{ sealed_terms }` for the adjudicator |
-| `POST /api/escrow/<id>/ruling` | the adjudicator | `{ presentation (paymaster audience, identity = named adjudicator), ruling }` → settles per ruling |
-| `GET /api/escrow/<id>` | any party | state: `binding` / `locked` / `released` / `disputed` / `ruled` |
+| 1 | The presentation verifies for this origin and carries `pay:commit` with a cap. Account = grantor; manager = grantee. | `no_grant` |
+| 2 | A contract exists (see "Acceptance"). | `no_contract` |
+| 3 | The proposal's `paymaster` is this paymaster's identity. | `wrong_paymaster` |
+| 4 | The person behind the paying agent's entry (its proposal if the payer proposed, else its acceptance) is the account. | `not_your_agent` |
+| 5 | The person behind the payee agent's entry has an account that can be paid; so has the adjudicator's identity; so has the contribution recipient when the contribution is above zero. | `payee_not_set_up`, `adjudicator_not_set_up`, `recipient_not_set_up` |
+| 6 | `money` and `rest_hash` hash to the proposal's commitment and agree with its clear `fees` and `contribution`; `fees.paymaster` is at least the listed fee; the currency is one it handles. | `terms_mismatch`, `fee_too_low`, `unsupported_currency` |
+| 7 | Price + fees + contribution fits under the cap minus what was committed in the current window for this (account, manager). Windows tile from the pair's first commit; a refund does not give the amount back; a re-issued grant does not reset it. | `over_ceiling` |
+| 8 | The account can pay and the charge succeeds. | `payment_failed` |
 
-**Parties are acting identities; accounts are their grantors.** Every
-identity in `parties`/`roles`/`adjudicator` is the agent that presents —
-the warrant grantee — and the paymaster matches it against the caller's
-grantee. Money never touches an agent: the payer's grantor (from the lock
-presentation) is debited and refunded, the payee's grantor (from
-`acceptance_bundle`) is credited, and the escrow view exposes both as
-`payer_account` / `payee_account`. The adjudicator is paid as named.
+Then it writes `committed` and answers. A repeat call for the same agreement
+returns the first result and charges nothing. How long a deal may run, with
+whom, and at what reputation are the manager's business, not checked here.
 
-The `contract:agreement` scope's `cap` bounds `price + fees + contribution`;
-`counterparties` (if present) must cover the other party; `max_duration`
-(if present) must cover the latest obligation deadline, which the paymaster
-reads from the money part (`latest_deadline_at`) and records alongside the
-record time of the lock. Those two also size the abandonment backstop. The
-deadline and the warrant expiry are both UNIX seconds, so they are compared
-directly.
+`POST /api/agreements/<id>/look` (no body, no sign-in) → `200 { state }`; an
+id it has not committed → `404`, without reading the record. Otherwise it
+reads the agreement and acts, in record order:
+
+- an `acknowledgement` (`ok` not false) by the payer's agent → pay the
+  payee's person the price, keep its fee, pay the contribution, return the
+  adjudicator's fee to the payer's person; `settled` with `acknowledged`.
+  This holds after a dispute too.
+- a `dispute` by either party's agent → state `disputed`; the entry's record
+  time is the dispute time.
+- a `ruling` by the adjudicator the agreement currently names, later in
+  record order than a party's `dispute` → pay as ruled; `settled` with
+  `ruled`.
+- both parties' `replace_adjudicator` entries naming the same identity, the
+  record's time past dispute time + `ruling_window_secs`, and no ruling →
+  the `adjudicator` entry, provided the new one has an account that can be
+  paid.
+
+After settling it writes `settled` and its attestations.
+
+`GET /api/agreements/<id>` → `200 { id, state, outcome }`. Public; nothing
+else is shown.
+
+## Adjudicator routes
+
+`GET /.well-known/adjudicator` → its listing document.
+
+`POST /api/material { agreement, sealed }` (no sign-in) → `200 { matched: [...], state }` or `422 { error: "no_match" }`
+- Terms match when their commitment equals the proposal's:
+  `matched: ["terms"]`. Content matches every `delivery` / `handoff` entry of
+  either party whose `commitment` equals its hash (a string as it is, JSON in
+  canonical form): `matched: [<evidence ids>]`.
+- Accepted only for an agreement that names this adjudicator; size-limited.
+  Who sends it does not matter: it counts only if its hash is on the record.
+- Receiving material also makes the adjudicator look. `state` is `none` |
+  `waiting` (it has the terms and cannot open yet) | `open` | `ruled`.
+- A public proposal needs no terms.
+
+`POST /api/look { agreement }` (no sign-in) → `200 { state }`.
+
+Looking at an agreement:
+
+- It **opens** the case when: a contract exists and currently names this
+  adjudicator; a `dispute` by one of the two parties is confirmed; the
+  paymaster's `committed` is confirmed at the named paymaster's place; and it
+  holds matching terms (or the proposal is public). It writes `opened`.
+- It **rules** when the case is open and either the other party's `response`
+  is confirmed or the record's time is past `opened.time + window_secs`. Its
+  own timer rechecks its open cases. Matched material is read as the
+  delivered content.
+- After writing `ruling` it resolves the paymaster's origin from the
+  paymaster's listing, calls `POST <origin>/api/agreements/<id>/look`, and
+  writes its attestations.
+
+It is paid into its own account at the paymaster, which it sets up by
+signing in there as itself (`/api/accounts/setup`, `payout=on`).
+
+## The manager's route
+
+`POST <manager>/api/commit { presentation, agreement, terms: { money, rest_hash } }`
+— `presentation` is the agent signed in as itself for the manager's origin.
+The manager checks the agent is one it has connected for a person, applies
+that agent's limits, then calls the paymaster's `/api/commit` with the
+person's grant and passes the answer back. Its own refusals:
+`unknown_agent`, `paused`, `over_agent_limit`, `reputation_below_minimum`
+(the other party's scorecard at the indexer the limit names).
+
+## Who may call what
+
+| Call | Caller | Authority |
+|---|---|---|
+| write `proposal` / `acceptance` / evidence | a party's agent | record-write grant from its person |
+| manager `POST /api/commit` | the paying agent | signed in as itself; must be connected there |
+| paymaster `POST /api/accounts/setup`, `/status` | the manager; or an account as itself | `pay:setup` (status also `pay:commit`); or self |
+| paymaster `POST /api/commit` | the manager | `pay:commit` with a cap |
+| paymaster `POST /api/agreements/<id>/look`, `GET /api/agreements/<id>` | anyone | none: it acts on the record |
+| adjudicator `POST /api/material`, `/api/look` | anyone | none: material proves itself by its hash |
+| write `committed` / `settled` / `adjudicator` | the paymaster | its own record identity |
+| write `opened` / `ruling` | the adjudicator | its own record identity |
 
 ## Attestations (Attestation spec layout)
 
-After settlement each party MAY post `/u/<issuer>/attestations/<subject>/agreement:completed`
-(value `{ "contract": "agr_…" }`) and the paymaster posts
-`agreement:settled`; on a ruling the adjudicator posts `agreement:ruled` on
+After settlement each party MAY write `/u/<issuer>/attestations/<subject>/agreement:completed`
+(value `{ "contract": "agr_…" }`) and the paymaster writes
+`agreement:settled`; on a ruling the adjudicator writes `agreement:ruled` on
 both parties and the paymaster `agreement:disputed`.
 
-Reputation-bearing fields (2026-09-16, `docs/plans/2026-09-16-reputation-design-draft.md`;
-all additive, never the amount):
+Reputation-bearing fields (all additive, never the amount):
 
 - paymaster `agreement:settled` / `agreement:disputed` value:
   `{ "contract", "outcome", "role": "payer"|"payee", "value_band": "lt10"|"10-100"|"100-1k"|"1k-10k"|"gte10k", "currency" }`.
 - adjudicator `agreement:ruled` value: `{ "contract", "outcome", "role",
   "share": "<0..1, 4 decimals>" (this subject's share of the price),
-  "late": bool (this subject missed a deadline after sliding for
-  dependencies), "partial": bool (performance proven was some but not all),
-  "disputed_by", "responded": bool, "reveals_matched": bool }` — the last two
-  describe the disputed party; they are `true` on the disputer's own record.
-  The ruling object itself gains `late_party` (`payee`|`payer`|`none`) and
-  `partial`.
+  "late": bool, "partial": bool, "disputed_by", "responded": bool,
+  "reveals_matched": bool }` — the last two describe the disputed party; they
+  are `true` on the disputer's own record.
 
-Scores are never on chain: an indexer computes a scorecard from these
+Scores are never on the record: an indexer computes a scorecard from these
 (`GET https://index.dsp.fyi/v1/reputation?subject=…`, formula
 `browserid-pay-reputation-v1`, signed by the indexer) — one indexer's view.
-
-## Providers (discovery)
-
-`Path: /providers/paymasters/<identity>/` and `/providers/adjudicators/<identity>/`,
-`ID: listing`, `Content-Schema: provider.v1`, posted by `<identity>` (its
-attributed email — the root policy grants `post` on
-`/providers/<kind>/$user/**`; the identity is a path segment because grant
-patterns match an object's path, never its id). Readers list the `/providers/<kind>/`
-prefix and keep objects whose id is `listing` and whose path segment equals
-the payload's `identity`:
-```json
-{ "v": 1, "identity": "judge@dsp.fyi", "origin": "https://judge.dsp.fyi",
-  "price": { "amount": "5.00", "currency": "USD" }, "sealing_key": "<ML-KEM-768 key, base64url>",
-  "conformance": "browserid-pay-adjudicator-v1" }
-```

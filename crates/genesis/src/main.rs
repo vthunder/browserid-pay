@@ -371,11 +371,18 @@ fn agreement_id(proposal: &serde_json::Value) -> String {
 /// The proposal `policy-probe` writes, and where: at the proposer's own place
 /// under the id the payload hashes to. Returns `(path, payload)`. `probe`
 /// marks it as a probe and makes each run's payload, and so its id, distinct.
+/// It has the shape of a real proposal (the paymaster and the adjudicator are
+/// named by record identity) but its only party is the proposer and it lapses
+/// at once, so nothing can come of it.
 fn probe_proposal(proposer: &str, amount: &str, percentage: f64, probe: u64) -> (String, serde_json::Value) {
     let proposal = serde_json::json!({
         "v": 1, "mode": "commitment", "commitment": "sha256:probe", "probe": probe,
-        "parties": { "proposer": proposer },
-        "contribution": { "recipient": "fund@dsp.fyi", "fn": "max", "amount": amount, "percentage": percentage }
+        "parties": { "proposer": proposer, "acceptor": proposer },
+        "roles": { "payer": proposer, "payee": proposer },
+        "adjudicator": "judge@dsp.fyi", "paymaster": "escrow@dsp.fyi",
+        "contribution": { "recipient": "fund@dsp.fyi", "fn": "max", "amount": amount, "percentage": percentage },
+        "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
+        "expires_at": probe
     });
     (format!("/agreements/{}/{proposer}/", agreement_id(&proposal)), proposal)
 }
@@ -419,7 +426,7 @@ fn root_policy(sys: &SigningKey) -> serde_json::Value {
             { "on": "/agreements/**", "require": { "max_size": 65536 } },
             // The ecosystem contribution floor. It applies to the object with
             // id `proposal` in a writer's place, /agreements/<id>/<writer>/;
-            // the other objects that can sit there (acceptance, lock, ruling)
+            // the other objects that can sit there (acceptance, committed, settled, opened, ruling)
             // carry no contribution, so without the id this would reject all
             // of them. Requires the object-id + payload-
             // field policy features (sbo-pu34) — a daemon older than those
@@ -429,8 +436,9 @@ fn root_policy(sys: &SigningKey) -> serde_json::Value {
             // `fn` is pinned because without it a proposer picks `min` and pays
             // the smaller operand. Flooring both operands is conservative for a
             // floor on max() — stricter than strictly necessary, and sound. The
-            // paymaster does the exact arithmetic at lock (it has the price,
-            // which is sealed on chain in commitment mode).
+            // paymaster does the exact arithmetic at commit (it is given the
+            // money part of the terms, which is sealed on chain in commitment
+            // mode).
             {
                 "on": "/agreements/*/*/",
                 "id": "proposal",
@@ -799,6 +807,11 @@ mod tests {
         assert_eq!(path, format!("/agreements/{id}/sys/"));
         assert!(proposal.get("id").is_none());
         assert_eq!(proposal["parties"]["proposer"], "sys");
+        // The paymaster is named by identity, and nothing asks for a rating.
+        assert_eq!(proposal["paymaster"], "escrow@dsp.fyi");
+        assert!(proposal.get("min_reputation").is_none());
+        // The contribution carries the three fields the floor looks at.
+        assert_eq!(proposal["contribution"], serde_json::json!({ "recipient": "fund@dsp.fyi", "fn": "max", "amount": "0.00", "percentage": 0.0 }));
         assert_eq!(id.len(), 47);
         assert!(id.starts_with("agr_"));
         // Worked out independently:

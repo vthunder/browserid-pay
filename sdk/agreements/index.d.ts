@@ -1,4 +1,4 @@
-export type ScopeEntry = string | { scope: string; mode?: "auto" | "prompt"; cap?: { amount: string; currency: string; window?: string }; counterparties?: string[]; max_duration?: string };
+export type ScopeEntry = string | { scope: string; mode?: "auto" | "prompt"; cap?: { amount: string; currency: string; window?: string } };
 
 export interface Terms {
   title?: string; description?: string;
@@ -12,7 +12,8 @@ export interface Terms {
 export interface FullTerms extends Terms { v: 1; salt: string; money_salt: string; latest_deadline_at?: number; fees: { paymaster: string; adjudicator: string }; contribution: { recipient: string | null; percentage: number } }
 
 /** `block` is the object's place in the record's order (sort by it, nothing else). `time` is when the record included it (UNIX seconds); null until confirmed. */
-export interface ChainObject { path: string; id: string; payload: any; author: string | null; block: number | null; time: number | null }
+/** `grantor`: whose grant the entry was written under, when that is not the writer (`author`); null otherwise. */
+export interface ChainObject { path: string; id: string; payload: any; author: string | null; grantor: string | null; block: number | null; time: number | null }
 export interface Chain {
   get(path: string, id: string): Promise<ChainObject | null>;
   list(prefix: string): Promise<ChainObject[]>;
@@ -21,37 +22,88 @@ export interface Chain {
   submit(wire: Buffer): Promise<string>;
 }
 
+/** A paymaster's listing, as on the record and at `<origin>/.well-known/paymaster`. */
+export interface PaymasterListing { v: 1; identity: string; origin: string; fee: { amount: string; currency: string }; currencies: string[]; ruling_window_secs: number; conformance: string }
+/** An adjudicator's listing, as on the record and at `<origin>/.well-known/adjudicator`. */
+export interface AdjudicatorListing { v: 1; identity: string; origin: string; price: { amount: string; currency: string }; sealing_key: string; response_window_secs: number; conformance: string }
+
+/** One grant asked of the host. `self: true` is a sign-in as the agent itself (no person's grant behind it). */
+export interface GrantRequest { audience: string; scopes: ScopeEntry[]; self?: boolean }
+
 export interface AgreementsOptions {
   agent: any; // DeviceAgent from @browserid-ng/agent
   chain?: Chain; repo?: string;
-  verify?: (presentation: string, audience: string) => Promise<{ ok: boolean; email?: string; grantee?: string; scopes?: ScopeEntry[]; reason?: string }>;
-  obtainWarrant?: (audience: string, scopes: ScopeEntry[]) => Promise<void>;
+  /** Origin of the manager that commits money for this agent's person. Needed by `commit`. */
+  manager?: string;
+  obtainWarrants?: (grants: GrantRequest[]) => Promise<void>;
+  obtainWarrant?: (audience: string, scopes: ScopeEntry[], grant?: GrantRequest) => Promise<void>;
+  extraGrants?: GrantRequest[];
   onApproveUrl?: (url: string) => void;
-  broker?: string;
-  paymaster?: { origin: string; identity?: string; price?: { amount: string; currency: string } };
-  adjudicator?: { identity: string; origin?: string; sealing_key?: string; price?: { amount: string; currency: string } };
+  broker?: string; index?: string;
+  /** In place of the record's listing for that identity. The well-known document is still checked. */
+  paymaster?: Partial<PaymasterListing> & { identity: string; origin: string };
+  adjudicator?: Partial<AdjudicatorListing> & { identity: string; origin: string };
   contribution?: { recipient: string; percentage: number };
+  termsStore?: { get(id: string): any; set(id: string, v: any): void };
+  goalStore?: { get(id: string): any; set(id: string, v: any): void };
+  windows?: { response?: string };
   http?: typeof fetch;
 }
 
 export class AgreementError extends Error { code: string }
 
+/** A best-effort call that failed. */
+export interface Soft { error: string; detail: string }
+export type Stage = "none" | "proposed" | "binding" | "active" | "delivered" | "acknowledged" | "disputed" | "ruled" | "settled";
+/** Read from the record only. `settled` is the one final stage; `outcome` then says how. */
+export interface Status {
+  id: string; stage: Stage; outcome: "acknowledged" | "ruled" | "abandoned" | null;
+  proposal: any; acceptance: any;
+  /** The paymaster's entries at its own place. */
+  committed: { v: 1; id: string } | null; settled: { v: 1; id: string; outcome: string } | null;
+  /** The entries of the adjudicator the agreement currently names. */
+  opened: { v: 1; id: string; window_secs: number } | null; ruling: any;
+  /** The adjudicator the agreement currently names: the proposal's, or the replacement the paymaster took up. */
+  adjudicator: string | null;
+  evidence: any[];
+  dispute: null | {
+    disputed_by: string; against: string | null; opened: boolean;
+    /** `opened`'s record time + its `window_secs`; null until the case is open. */
+    respond_by: number | null; responded: boolean; you_must_respond: boolean;
+    /** The dispute's record time + the paymaster's `ruling_window_secs`; null once ruled. */
+    replace_adjudicator_from: number | null;
+    /** An identity both parties have named as replacement, if any. */
+    replacement: string | null; nominated: Record<string, string | null>;
+  };
+}
+
 export class Agreements {
   constructor(o: AgreementsOptions);
   readonly email: string;
-  discover(): Promise<{ paymasters: any[]; adjudicators: any[]; contribution: { recipient: string; percentage: number } | null }>;
-  /** The id is derived from the proposal. A failure carries `e.resume` (`{ salt, expires_at?, default_deadline_at? }`); pass its members back to retry the SAME proposal. */
-  propose(terms: Terms, o: { acceptor: string; payer?: string; adjudicator?: any; paymaster?: any; contribution?: any; expires_at?: number; mode?: "commitment" | "public"; salt?: string; default_deadline_at?: number }): Promise<{ id: string; terms: FullTerms; salt: string; commitment: string; proposal: any; sealed_terms: string | null; submission: string }>;
+  discover(): Promise<{ paymasters: PaymasterListing[]; adjudicators: AdjudicatorListing[]; contribution: { recipient: string; percentage: number } | null; index: string; my_reputation: any }>;
+  /** Names the paymaster and the adjudicator by identity, after checking each listing against its well-known document. The id is derived from the proposal. A failure carries `e.resume` (`{ salt, expires_at?, default_deadline_at? }`); pass its members back to retry the SAME proposal. */
+  propose(terms: Terms, o: { acceptor: string; payer?: string; adjudicator?: string; paymaster?: string; contribution?: any; expires_at?: number; mode?: "commitment" | "public"; salt?: string; default_deadline_at?: number; goal?: string }): Promise<{ id: string; terms: FullTerms; salt: string; commitment: string; proposal: any; submission: string }>;
   accept(id: string, terms?: FullTerms): Promise<{ id: string; acceptance: any; submission: string }>;
-  fund(id: string): Promise<any>;
-  deliver(id: string, o?: { content?: any; commitment?: string; note?: string; public?: boolean }): Promise<any>;
-  settle(id: string, o?: { note?: string }): Promise<any>;
+  /** Payer only: `POST <manager>/api/commit`, signed in as itself. A refusal's code is `e.code`. */
+  commit(id: string): Promise<{ state: "committed" }>;
+  deliver(id: string, o?: { content?: any; commitment?: string; note?: string; public?: boolean; obligation?: number }): Promise<any>;
+  /** Accepting writes the acknowledgement, then tells the paymaster to look (`look`). */
+  settle(id: string, o?: { note?: string; ok?: boolean; reason?: "not_received" | "not_met" }): Promise<any>;
+  /** Writes the dispute, sends the adjudicator the sealed terms (`material`), tells the paymaster to look (`look`). */
   dispute(id: string, o?: { note?: string }): Promise<any>;
-  status(id: string): Promise<{ id: string; stage: string; proposal: any; acceptance: any; lock: any; ruling: any; evidence: any[]; escrow: any }>;
+  /** Writes the response, sends each opened delivery (`material[]`), tells the adjudicator to look (`look`). */
+  respond(id: string, o?: { note?: string; reveals?: { evidence_id: string; content: any }[]; reveal?: boolean }): Promise<any>;
+  replaceAdjudicator(id: string, adjudicator: string): Promise<any>;
+  /** Tell the service that owes this agreement its next entry to read the record again. Safe to repeat. */
+  look(id: string): Promise<{ id: string; stage: Stage; asked: "paymaster" | "adjudicator" | null; why?: string; result?: any | Soft }>;
+  status(id: string): Promise<Status>;
+  obligations(id: string): Promise<ObligationState[]>;
+  nextStep(): Promise<{ action: string; agreement?: string; goal?: string; why: string; then?: string; [k: string]: any }>;
   post(path: string, id: string, payload: any, schema?: string): Promise<{ submission: string; path: string; id: string }>;
 }
 
-export function contractAudience(id: string, repo?: string): string;
+/** How long `nextStep` leaves a service alone after it was told to look (seconds on the record's clock). */
+export const LOOK_AGAIN_SECS: number;
 /** `/agreements/<id>/`: everything about one agreement. Throws `bad_id` unless `id` is `agr_` + 43 base64url characters. */
 export function agreementPath(id: string): string;
 /** `/agreements/<id>/<writer>/`: one writer's own place; only that writer may create there. */
@@ -65,7 +117,7 @@ export function isAgreementId(id: unknown): boolean;
 export function agreementWriteAllowed(path: string, author: string): boolean;
 export function totalOf(terms: FullTerms | Terms): number;
 export class DaemonChain implements Chain { constructor(o?: { daemon?: string; repo?: string; turbo?: { endpoint?: string; appId?: number; key?: string }; http?: typeof fetch }); get: Chain["get"]; list: Chain["list"]; now: Chain["now"]; submit: Chain["submit"]; repo: string }
-export class MemoryChain implements Chain { constructor(o?: { start?: number }); get: Chain["get"]; list: Chain["list"]; now: Chain["now"]; submit: Chain["submit"]; put(path: string, id: string, payload: any, author?: string): void; /** Move the record's clock forward. */ advance(seconds?: number): this; objects: any[] }
+export class MemoryChain implements Chain { constructor(o?: { start?: number }); get: Chain["get"]; list: Chain["list"]; now: Chain["now"]; submit: Chain["submit"]; put(path: string, id: string, payload: any, author?: string, o?: { schema?: string; related?: any[]; grantor?: string }): boolean; /** Move the record's clock forward. */ advance(seconds?: number): this; objects: any[] }
 export const CHAIN_DEFAULTS: { daemon: string; repo: string; turbo: { endpoint: string; appId: number } };
 export function buildEnvelope(m: any): { wire: Buffer; headers: Record<string, string> };
 export function parseEnvelope(wire: Buffer | Uint8Array): { headers: Record<string, string>; payload: Buffer };
@@ -92,6 +144,6 @@ export interface ObligationState extends Obligation {
   state: "met" | "pending" | "late" | "blocked" | "handed_off" | "delivered" | "unanswered" | "contested"; met_at: number | null; response_due_at?: number | null; dispute_right: string | null;
 }
 export function contentCommitment(content: unknown): string;
-export function deriveObligations(obligations: Obligation[], ctx: { evidence?: any[]; lock?: boolean; now: number; parties?: any; roles?: any; responseWindow?: string }): ObligationState[];
+export function deriveObligations(obligations: Obligation[], ctx: { evidence?: any[]; committed?: boolean; now: number; parties?: any; roles?: any; responseWindow?: string }): ObligationState[];
 /** ISO-8601 duration (days/hours/minutes/seconds) → seconds, or null. */
 export function windowSecs(iso: string): number | null;

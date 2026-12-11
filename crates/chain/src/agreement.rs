@@ -9,7 +9,7 @@
 //! | proposal   | `/agreements/<id>/<proposer>/`         | `proposal` |
 //! | acceptance | `/agreements/<id>/<acceptor>/`         | `acceptance` |
 //! | evidence   | `/agreements/<id>/<party>/evidence/`   | `ev_…`     |
-//! | lock       | `/agreements/<id>/<paymaster>/`        | `lock`     |
+//! | committed, settled | `/agreements/<id>/<paymaster>/` | `committed`, `settled` |
 //! | ruling     | `/agreements/<id>/<adjudicator>/`      | `ruling`   |
 //!
 //! The record only lets an identity write under its own name, so nobody can
@@ -122,10 +122,10 @@ mod tests {
         fn put(&self, path: &str, id: &str, creator: &str, value: Value) {
             let mut objs = self.0.lock().unwrap();
             let block = objs.len() as u64 + 100;
-            objs.push(ObjectView { path: path.into(), id: id.into(), creator: creator.into(), value, confirmed: true, block: Some(block), time: Some(1_800_000_000) });
+            objs.push(ObjectView { path: path.into(), id: id.into(), creator: creator.into(), grantor: None, value, confirmed: true, block: Some(block), time: Some(1_800_000_000) });
         }
         fn pending(&self, path: &str, id: &str, creator: &str, value: Value) {
-            self.0.lock().unwrap().push(ObjectView { path: path.into(), id: id.into(), creator: creator.into(), value, confirmed: false, block: None, time: None });
+            self.0.lock().unwrap().push(ObjectView { path: path.into(), id: id.into(), creator: creator.into(), grantor: None, value, confirmed: false, block: None, time: None });
         }
     }
     #[async_trait]

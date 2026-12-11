@@ -1,20 +1,24 @@
 //! browserid-pay paymaster.
 //!
-//! Holds the human's funds; enforces per-warrant spend caps; settles onward.
-//! The agent never holds funds; the payee never learns about browserid.
+//! Holds a person's funds. Direct payments are capped per warrant
+//! (`/api/pay`). Money for an agreement is committed when the person's
+//! manager asks, under the ceiling in the grant it holds, and paid out from
+//! what the record says happened. An agent never holds funds and never signs
+//! in here.
 
+mod accounts;
+mod agreements;
 mod config;
 mod db;
-mod escrow;
+mod grant;
 mod pay;
-mod reputation;
 mod publish;
 mod session;
 mod verify;
 
 use axum::{
     extract::State,
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -30,14 +34,36 @@ struct App {
     cfg: Arc<Config>,
     db: Db,
     verify: Arc<verify::Verify>,
-    publisher: Arc<dyn escrow::Publisher>,
+    publisher: Arc<dyn agreements::Publisher>,
     /// Last self-serve deposit per account (rate limit).
     deposits: Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
     identity: Arc<chain::Identity>,
-    reputation: Arc<reputation::Reputation>,
-    /// Reads proposals and acceptances back off the ledger: the chain, not the
-    /// caller, is what the lock is verified against (browserid-pay-3a8p).
+    /// Reads agreements off the record: the record, not the caller, is what a
+    /// commit is checked against and what a settlement is decided from.
     reader: Arc<dyn chain::ChainReader>,
+}
+
+impl App {
+    /// Everything a commit or a look needs. `me` is this paymaster's
+    /// identity on the record.
+    fn ctx<'a>(&'a self, me: &'a str) -> agreements::Ctx<'a> {
+        agreements::Ctx {
+            verify: &self.verify,
+            db: &self.db,
+            publisher: self.publisher.as_ref(),
+            reader: self.reader.as_ref(),
+            identity: me,
+            currency: &self.cfg.currency,
+            fee_minor: fee_minor(&self.cfg),
+            ruling_window_secs: self.cfg.ruling_window_secs,
+        }
+    }
+}
+
+/// The listed fee in minor units. A fee that does not parse is refused at
+/// startup, so this is always the configured one.
+fn fee_minor(cfg: &Config) -> i64 {
+    browserid_core::device::parse_money_minor(&cfg.fee).map(|m| m as i64).unwrap_or(i64::MAX)
 }
 
 #[tokio::main]
@@ -54,12 +80,15 @@ async fn main() -> anyhow::Result<()> {
     }
     carry_over_old_name(std::path::Path::new(&cfg.database_path));
     let db = Db::open(&cfg.database_path)?;
-    db.with(|c| escrow::schema(c))?;
+    db.with(|c| accounts::schema(c))?;
+    db.with(|c| agreements::schema(c))?;
+    anyhow::ensure!(browserid_core::device::parse_money_minor(&cfg.fee).is_some(), "PAY_FEE must be a decimal amount");
     let verify = verify::Verify::new(&cfg)?;
 
     // The paymaster's own chain identity: provisioned once (a human approves
-    // at the broker; see /api/setup), then it posts its listing, escrow locks
-    // and settlement attestations through the daemon. `PAY_SUBMIT_URL` points
+    // at the broker; see /api/setup), then it posts its listing, its
+    // `committed` and `settled` entries and settlement attestations through
+    // the daemon. `PAY_SUBMIT_URL` points
     // a dev build at a stub daemon's submit route.
     let data = std::path::PathBuf::from(&cfg.data_dir);
     std::fs::create_dir_all(&data)?;
@@ -75,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
         writer: writer.clone(),
         chain_audience: cfg.chain_audience.clone(),
     });
-    let app = App { cfg: Arc::new(cfg.clone()), db, verify: Arc::new(verify), publisher: publisher.clone(), identity: identity.clone(), reputation: Arc::new(reputation::Reputation::new(cfg.dev)), reader: reader.clone(), deposits: Default::default() };
+    let app = App { cfg: Arc::new(cfg.clone()), db, verify: Arc::new(verify), publisher: publisher.clone(), identity: identity.clone(), reader: reader.clone(), deposits: Default::default() };
 
     // Load the identity, or provision it in the background (prints the approval
     // URL). In dev mode without a credential nothing is provisioned unless
@@ -85,25 +114,19 @@ async fn main() -> anyhow::Result<()> {
     // so it runs slowly and says loudly what it did. Hourly is plenty for a
     // clock measured in days.
     {
-        let db = app.db.clone();
-        let publisher = publisher.clone();
-        let reader = reader.clone();
+        let app = app.clone();
         tokio::spawn(async move {
-            // Our own timer only decides when to look. What is due is decided
-            // by the record's time; if that cannot be read, nothing is swept.
+            // Our own timer only decides when to check. What is due is
+            // decided by the record's time; if that cannot be read, nothing
+            // is split.
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
             loop {
                 tick.tick().await;
-                let record_now = match reader.now().await {
-                    Ok(t) => t,
-                    Err(e) => {
-                        tracing::warn!("abandonment sweep: cannot read the record's time, skipping: {e}");
-                        continue;
-                    }
-                };
-                let swept = escrow::sweep_due(&db, publisher.as_ref(), record_now).await;
+                // Nothing is committed before the paymaster has its identity.
+                let Some(me) = app.identity.email().await else { continue };
+                let swept = agreements::sweep_due(&app.ctx(&me)).await;
                 if !swept.is_empty() {
-                    tracing::warn!(count = swept.len(), ?swept, "abandonment sweep split escrows");
+                    tracing::warn!(count = swept.len(), ?swept, "abandonment sweep split agreements");
                 }
             }
         });
@@ -150,7 +173,17 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let router = Router::new()
+    let router = router(app);
+
+    let addr = format!("0.0.0.0:{}", cfg.port);
+    tracing::info!(origin = %cfg.origin, %addr, "paymaster listening");
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+fn router(app: App) -> Router {
+    Router::new()
         .route("/", get(index))
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/setup", get(api_setup))
@@ -160,21 +193,16 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/pay", post(api_pay))
         .route("/admin/credit", post(admin_credit))
         .route("/api/deposit", post(api_deposit))
-        .route("/api/escrow/register", post(escrow_register))
-        .route("/api/escrow/lock", post(escrow_lock))
-        .route("/api/escrow/:id", get(escrow_get))
-        .route("/api/escrow/:id/acknowledge", post(escrow_acknowledge))
-        .route("/api/escrow/:id/dispute", post(escrow_dispute))
-        .route("/api/escrow/:id/adjudicator", post(escrow_replace_adjudicator))
-        .route("/api/escrow/:id/ruling", post(escrow_ruling))
+        .route("/admin/account", post(admin_account))
+        .route("/.well-known/paymaster", get(well_known))
+        .route("/api/accounts/setup", post(accounts_setup))
+        .route("/api/accounts/status", post(accounts_status))
+        .route("/setup", get(setup_page).post(setup_submit))
+        .route("/api/commit", post(api_commit))
+        .route("/api/agreements/:id/look", post(agreement_look))
+        .route("/api/agreements/:id", get(agreement_get))
         .with_state(app)
-        .layer(tower_http::trace::TraceLayer::new_for_http());
-
-    let addr = format!("0.0.0.0:{}", cfg.port);
-    tracing::info!(origin = %cfg.origin, %addr, "paymaster listening");
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, router).await?;
-    Ok(())
+        .layer(tower_http::trace::TraceLayer::new_for_http())
 }
 
 async fn index(State(app): State<App>) -> Html<String> {
@@ -183,8 +211,7 @@ async fn index(State(app): State<App>) -> Html<String> {
             .replace("{{BROKER}}", &app.cfg.broker)
             .replace("{{ORIGIN}}", &app.cfg.origin)
             .replace("{{CURRENCY}}", &app.cfg.currency)
-            .replace("{{INDEX}}", app.cfg.index_origin.trim_end_matches('/'))
-            .replace("{{JUDGE}}", app.cfg.judge_origin.trim_end_matches('/')),
+            .replace("{{INDEX}}", app.cfg.index_origin.trim_end_matches('/')),
     )
 }
 
@@ -252,8 +279,8 @@ async fn api_me(State(app): State<App>, headers: HeaderMap) -> Response {
         })
         .collect();
 
-    // Grants I signed, grouped by the agent that holds them: standing `pay:`
-    // budgets and per-agreement `contract:` caps.
+    // Grants I signed for direct payments, grouped by the agent that holds
+    // them.
     let warrants = app.db.warrants_for(&identity).unwrap_or_default();
     let mut agents: Vec<serde_json::Value> = Vec::new();
     for w in &warrants {
@@ -272,16 +299,15 @@ async fn api_me(State(app): State<App>, headers: HeaderMap) -> Response {
         }
     }
 
-    // Agreements I am a party to (as an account), with the money that moved.
-    let escrows = app.db.with(|c| escrow::for_party(c, &identity)).unwrap_or_default();
-    let agreements: Vec<_> = escrows
+    // Agreements my account pays for or is paid through, with the money
+    // that moved.
+    let mine = app.db.with(|c| agreements::for_account(c, &identity)).unwrap_or_default();
+    let agreements: Vec<_> = mine
         .iter()
         .map(|e| {
             let (role, my_agent, their_agent, counterparty) = match (e.payer_account == identity, e.payee_account == identity) {
                 (true, true) => ("both", &e.payer, &e.payee, identity.clone()),
-                (true, false) => ("payer", &e.payer, &e.payee, e.payee_account.clone()),
                 (false, true) => ("payee", &e.payee, &e.payer, e.payer_account.clone()),
-                // Matched on the acting identity only (legacy rows): treat as payer's side.
                 _ => ("payer", &e.payer, &e.payee, e.payee_account.clone()),
             };
             let moved = app.db.with(|c| Db::ledger_by_reference(c, &format!("escrow:{}", e.id))).unwrap_or_default();
@@ -293,18 +319,15 @@ async fn api_me(State(app): State<App>, headers: HeaderMap) -> Response {
                 "fees_paid": fm(sum("paymaster_fee") + sum("adjudicator_fee")),
                 "contribution_paid": fm(sum("contribution")),
             });
-            let mut links = json!({ "index": format!("{}/v1/agreements/{}", app.cfg.index_origin.trim_end_matches('/'), e.id) });
-            if e.state == "disputed" || e.outcome.as_deref().map(|o| o.starts_with("ruled")).unwrap_or(false) {
-                links["judge_case"] = json!(format!("{}/api/cases/{}", app.cfg.judge_origin.trim_end_matches('/'), e.id));
-            }
             json!({
                 "id": e.id, "state": e.state, "role": role, "counterparty": counterparty,
-                "my_agent": my_agent, "their_agent": their_agent, "adjudicator": e.adjudicator,
+                "my_agent": my_agent, "their_agent": their_agent, "adjudicator": e.adjudicator, "manager": e.manager,
                 "price": fm(e.price_minor),
                 "fees": { "paymaster": fm(e.paymaster_fee_minor), "adjudicator": fm(e.adjudicator_fee_minor) },
                 "contribution": { "amount": fm(e.contribution_minor), "recipient": e.contribution_recipient },
-                "currency": e.currency, "locked_at": e.locked_at, "settled_at": e.settled_at, "outcome": e.outcome,
-                "money": money, "links": links,
+                "currency": e.currency, "locked_at": e.committed_at, "settled_at": e.settled_at, "outcome": e.outcome,
+                "money": money,
+                "links": { "index": format!("{}/v1/agreements/{}", app.cfg.index_origin.trim_end_matches('/'), e.id) },
             })
         })
         .collect();
@@ -327,7 +350,7 @@ async fn api_me(State(app): State<App>, headers: HeaderMap) -> Response {
     // Funding sources, not "deposit": a source either PUSHES funds in ahead of
     // time (`mode: "deposit"` — test credit today, a chain address or a bank
     // transfer later) or is CHARGED on demand when money is needed (`mode:
-    // "charge"` — a card at escrow lock). The page renders the list, so a
+    // "charge"` — a card at a commit). The page renders the list, so a
     // charge-mode source drops in without reshaping it.
     let balance_minor = account.as_ref().map(|a| a.balance_minor).unwrap_or(0);
     let mut sources = vec![];
@@ -346,13 +369,13 @@ async fn api_me(State(app): State<App>, headers: HeaderMap) -> Response {
         "email": identity,
         "currency": app.cfg.currency,
         "balance": fm(balance_minor),
+        "can_pay": account.as_ref().is_some_and(|a| a.can_pay),
+        "can_be_paid": account.as_ref().is_some_and(|a| a.can_be_paid),
         "funding": { "sources": sources, "test_credit_enabled": app.cfg.test_credit },
         "ledger": ledger,
         "agents": agents,
         "agreements": agreements,
         "receipts": receipts,
-        // Previous shape, kept one release for old pages/scripts.
-        "escrows": escrows.iter().map(escrow::view).collect::<Vec<_>>(),
     }))
     .into_response()
 }
@@ -498,46 +521,63 @@ async fn api_deposit(State(app): State<App>, headers: HeaderMap, Json(body): Jso
     }
 }
 
-fn escrow_status(e: &escrow::EscrowError) -> StatusCode {
+fn admin(app: &App, headers: &HeaderMap) -> bool {
+    let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+    !app.cfg.admin_token.is_empty() && auth == format!("Bearer {}", app.cfg.admin_token)
+}
+
+#[derive(Deserialize)]
+struct AccountBody {
+    account: String,
+    #[serde(default)]
+    can_pay: Option<bool>,
+    #[serde(default)]
+    can_be_paid: Option<bool>,
+}
+
+/// The operator sets up an account it runs itself (the contribution fund,
+/// say), or turns a choice off.
+async fn admin_account(State(app): State<App>, headers: HeaderMap, Json(body): Json<AccountBody>) -> Response {
+    if !admin(&app, &headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "admin token" }))).into_response();
+    }
+    let account = body.account.trim().to_string();
+    if account.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "account" }))).into_response();
+    }
+    match app.db.with(|c| Ok(accounts::set_flags(c, &account, &app.cfg.currency, body.can_pay, body.can_be_paid)?)) {
+        Ok(f) => Json(json!({ "account": account, "can_pay": f.can_pay, "can_be_paid": f.can_be_paid })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+fn refusal_status(e: &grant::Refusal) -> StatusCode {
     match e.error {
-        "verification_failed" | "revoked" => StatusCode::UNAUTHORIZED,
-        "no_grant" | "cap_exceeded" | "not_payer" | "not_party" | "not_adjudicator" | "payee_bundle_invalid" | "counterparty_not_allowed" | "duration_exceeded" => StatusCode::FORBIDDEN,
-        "insufficient_funds" => StatusCode::PAYMENT_REQUIRED,
-        "reputation_below_minimum" => StatusCode::FORBIDDEN,
-        "reputation_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+        "verification_failed" => StatusCode::UNAUTHORIZED,
+        "payment_failed" => StatusCode::PAYMENT_REQUIRED,
+        "no_grant" | "not_your_agent" | "over_ceiling" => StatusCode::FORBIDDEN,
         "not_found" => StatusCode::NOT_FOUND,
-        "already_locked" | "bad_state" => StatusCode::CONFLICT,
-        "bad_request" | "unsupported_currency" | "wrong_paymaster" => StatusCode::BAD_REQUEST,
+        "no_contract" | "payee_not_set_up" | "adjudicator_not_set_up" | "recipient_not_set_up" => StatusCode::CONFLICT,
+        "bad_request" | "wrong_paymaster" | "terms_mismatch" | "fee_too_low" | "unsupported_currency" => StatusCode::BAD_REQUEST,
+        "record_unavailable" | "not_provisioned" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
-/// An acceptor registers the account its earnings belong to, by presenting a
-/// contract grant once. The grant's GRANTOR is that account — signed by the
-/// human, so an agent cannot redirect its own human's earnings, which it could
-/// if the acceptance object simply declared an account.
-///
-/// Needed because the lock no longer carries the payee's credential: the chain
-/// proves who accepted, but not which account is theirs.
-async fn escrow_register(State(app): State<App>, Json(req): Json<escrow::RegisterRequest>) -> Response {
-    match escrow::register(&app.verify, &app.db, req).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => (escrow_status(&e), Json(e)).into_response(),
-    }
+fn refused(e: grant::Refusal) -> Response {
+    (refusal_status(&e), Json(e)).into_response()
 }
 
-async fn escrow_lock(State(app): State<App>, Json(req): Json<escrow::LockRequest>) -> Response {
-    match escrow::lock(&app.verify, &app.db, app.publisher.as_ref(), &app.reputation, &app.cfg.origin, &app.cfg.currency, app.reader.as_ref(), req).await {
-        Ok(e) => Json(json!({ "lock": escrow::view(&e) })).into_response(),
-        Err(e) => (escrow_status(&e), Json(e)).into_response(),
-    }
+fn not_provisioned() -> Response {
+    refused(grant::refuse("not_provisioned", "this paymaster has no identity on the record yet"))
 }
 
-async fn escrow_get(State(app): State<App>, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
-    match app.db.with(|c| escrow::get(c, &id)) {
-        Ok(Some(e)) => Json(escrow::view(&e)).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+/// The paymaster's listing, the same document it posts to the record. A
+/// client that picked this paymaster by identity checks the two agree.
+async fn well_known(State(app): State<App>) -> Response {
+    match app.identity.email().await {
+        Some(me) => Json(publish::listing(&app.cfg, &me)).into_response(),
+        None => not_provisioned(),
     }
 }
 
@@ -546,35 +586,103 @@ struct PresentationBody {
     presentation: String,
 }
 
-async fn escrow_acknowledge(State(app): State<App>, axum::extract::Path(id): axum::extract::Path<String>, Json(b): Json<PresentationBody>) -> Response {
-    match escrow::acknowledge(&app.verify, &app.db, app.publisher.as_ref(), &id, &b.presentation).await {
-        Ok(e) => Json(escrow::view(&e)).into_response(),
-        Err(e) => (escrow_status(&e), Json(e)).into_response(),
+async fn accounts_setup(State(app): State<App>, Json(b): Json<PresentationBody>) -> Response {
+    match accounts::setup(&app.verify, &app.db, &app.cfg.origin, &b.presentation).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => refused(e),
     }
 }
 
-/// Swap in an adjudicator both parties nominated, once the original's ruling
-/// window has lapsed. The agreement of BOTH is what stops either side shopping
-/// for a friendlier judge.
-async fn escrow_replace_adjudicator(State(app): State<App>, axum::extract::Path(id): axum::extract::Path<String>, Json(req): Json<serde_json::Value>) -> Response {
-    let presentation = req.get("presentation").and_then(|v| v.as_str()).unwrap_or_default();
-    match escrow::replace_adjudicator(&app.verify, &app.db, app.publisher.as_ref(), app.reader.as_ref(), &id, presentation).await {
-        Ok(e) => Json(json!({ "escrow": escrow::view(&e) })).into_response(),
-        Err(e) => (escrow_status(&e), Json(e)).into_response(),
+async fn accounts_status(State(app): State<App>, Json(b): Json<PresentationBody>) -> Response {
+    match accounts::status(&app.verify, &app.db, &b.presentation).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => refused(e),
     }
 }
 
-async fn escrow_dispute(State(app): State<App>, axum::extract::Path(id): axum::extract::Path<String>, Json(b): Json<PresentationBody>) -> Response {
-    match escrow::dispute(&app.verify, &app.db, app.reader.as_ref(), &id, &b.presentation).await {
-        Ok((e, sealed)) => Json(json!({ "escrow": escrow::view(&e), "sealed_terms": sealed })).into_response(),
-        Err(e) => (escrow_status(&e), Json(e)).into_response(),
+#[derive(Deserialize)]
+struct SetupQuery {
+    #[serde(default)]
+    t: String,
+}
+
+#[derive(Deserialize)]
+struct SetupForm {
+    #[serde(default)]
+    pay: Option<String>,
+    #[serde(default)]
+    payout: Option<String>,
+}
+
+/// A setup page response: framed only by who the operator listed, never
+/// cached, and never leaking its link through a referrer.
+fn setup_response(app: &App, status: StatusCode, html: String) -> Response {
+    let csp = HeaderValue::from_str(&format!("frame-ancestors {}", app.cfg.frame_ancestors)).unwrap_or(HeaderValue::from_static("frame-ancestors 'none'"));
+    (
+        status,
+        [
+            (header::CONTENT_SECURITY_POLICY, csp),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+        ],
+        Html(html),
+    )
+        .into_response()
+}
+
+async fn setup_page(State(app): State<App>, axum::extract::Query(q): axum::extract::Query<SetupQuery>) -> Response {
+    let found = app.db.with(|c| {
+        let Some(account) = accounts::setup_token_account(c, &q.t, db::now())? else { return Ok(None) };
+        let f = accounts::flags(c, &account)?;
+        Ok(Some((account, f)))
+    });
+    match found {
+        Ok(Some((account, f))) => setup_response(&app, StatusCode::OK, accounts::setup_page(&q.t, &account, f)),
+        Ok(None) => setup_response(&app, StatusCode::GONE, accounts::setup_gone_page()),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
-async fn escrow_ruling(State(app): State<App>, axum::extract::Path(id): axum::extract::Path<String>, Json(req): Json<escrow::RulingRequest>) -> Response {
-    match escrow::ruling(&app.verify, &app.db, app.publisher.as_ref(), &app.cfg.origin, &id, req).await {
-        Ok(e) => Json(escrow::view(&e)).into_response(),
-        Err(e) => (escrow_status(&e), Json(e)).into_response(),
+async fn setup_submit(State(app): State<App>, axum::extract::Query(q): axum::extract::Query<SetupQuery>, axum::Form(form): axum::Form<SetupForm>) -> Response {
+    let on = |v: &Option<String>| v.as_deref() == Some("on");
+    match app.db.with(|c| accounts::use_setup_token(c, &q.t, db::now(), &app.cfg.currency, on(&form.pay), on(&form.payout))) {
+        Ok(Some((account, f))) => setup_response(&app, StatusCode::OK, accounts::setup_done_page(&account, f)),
+        Ok(None) => setup_response(&app, StatusCode::GONE, accounts::setup_gone_page()),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// A manager commits a person's money to an agreement their agent made.
+async fn api_commit(State(app): State<App>, Json(req): Json<agreements::CommitRequest>) -> Response {
+    let Some(me) = app.identity.email().await else { return not_provisioned() };
+    match agreements::commit(&app.ctx(&me), req).await {
+        // A repeat gets the first answer, whatever has happened since.
+        Ok(_) => Json(json!({ "state": "committed" })).into_response(),
+        Err(e) => refused(e),
+    }
+}
+
+/// Anyone may tell the paymaster to look at an agreement it has committed
+/// money to. It reads the record and acts on what is there.
+async fn agreement_look(State(app): State<App>, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+    // An id it has committed nothing to is refused before anything is read.
+    match app.db.with(|c| agreements::get(c, &id)) {
+        Ok(Some(_)) => {}
+        Ok(None) => return refused(grant::refuse("not_found", id)),
+        Err(e) => return refused(grant::refuse("internal", e.to_string())),
+    }
+    let Some(me) = app.identity.email().await else { return not_provisioned() };
+    match agreements::look(&app.ctx(&me), &id).await {
+        Ok(e) => Json(json!({ "state": e.state })).into_response(),
+        Err(e) => refused(e),
+    }
+}
+
+async fn agreement_get(State(app): State<App>, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+    match app.db.with(|c| agreements::get(c, &id)) {
+        Ok(Some(e)) => Json(agreements::public_view(&e)).into_response(),
+        Ok(None) => refused(grant::refuse("not_found", id)),
+        Err(e) => refused(grant::refuse("internal", e.to_string())),
     }
 }
 
@@ -599,5 +707,128 @@ fn carry_over_old_name(path: &std::path::Path) {
                 tracing::warn!("could not rename {} to {}: {e}", from.display(), to.display());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agreements::tests::{cfg, presentation, FakeChain, ME, ORIGIN};
+    use axum::extract::Query;
+    use browserid_core::device::ScopeEntry;
+    use browserid_core::KeyPair;
+
+    struct Quiet;
+    #[async_trait::async_trait]
+    impl agreements::Publisher for Quiet {
+        async fn committed(&self, _: &str) {}
+        async fn settled(&self, _: &str, _: &str) {}
+        async fn attest_settled(&self, _: &str, _: (&str, &str), _: &str, _: i64, _: &str) {}
+        async fn adjudicator_replaced(&self, _: &str, _: &str, _: &str) {}
+    }
+
+    fn app(frame_ancestors: &str) -> (App, KeyPair) {
+        let issuer = KeyPair::generate();
+        let mut cfg = cfg(&issuer);
+        cfg.frame_ancestors = frame_ancestors.into();
+        let db = Db::open(":memory:").unwrap();
+        db.with(|c| accounts::schema(c)).unwrap();
+        db.with(|c| agreements::schema(c)).unwrap();
+        let app = App {
+            verify: Arc::new(verify::Verify::new(&cfg).unwrap()),
+            cfg: Arc::new(cfg),
+            db,
+            publisher: Arc::new(Quiet),
+            deposits: Default::default(),
+            identity: Arc::new(chain::Identity::new(std::path::PathBuf::from("/nonexistent/identity.json"))),
+            reader: Arc::new(FakeChain::default()),
+        };
+        (app, issuer)
+    }
+
+    async fn body(r: Response) -> String {
+        String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
+    }
+
+    async fn json_body(r: Response) -> serde_json::Value {
+        serde_json::from_str(&body(r).await).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_setup_page_is_framed_only_by_who_the_operator_lists_and_its_link_works_once() {
+        let (app, issuer) = app("https://market.test https://other.test");
+        let own = presentation(&issuer, "fund@dsp.test", "fund@dsp.test", vec![ScopeEntry::Bare("login".into())], 40);
+        let r = accounts_setup(State(app.clone()), Json(PresentationBody { presentation: own })).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = json_body(r).await;
+        assert_eq!(v["expires_in"], 600);
+        let t = v["setup_url"].as_str().unwrap().strip_prefix(&format!("{ORIGIN}/setup?t=")).expect("under the origin").to_string();
+
+        let page = setup_page(State(app.clone()), Query(SetupQuery { t: t.clone() })).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(page.headers()[header::CONTENT_SECURITY_POLICY], "frame-ancestors https://market.test https://other.test");
+        assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+        let html = body(page).await;
+        assert!(html.contains("fund@dsp.test") && html.contains("test credit"), "{html}");
+
+        // Only what was ticked is turned on.
+        let form = |payout: bool| axum::Form(SetupForm { pay: None, payout: payout.then(|| "on".to_string()) });
+        let done = setup_submit(State(app.clone()), Query(SetupQuery { t: t.clone() }), form(true)).await;
+        assert_eq!(done.status(), StatusCode::OK);
+        assert_eq!(done.headers()[header::CONTENT_SECURITY_POLICY], "frame-ancestors https://market.test https://other.test");
+        let account = app.db.account("fund@dsp.test").unwrap().unwrap();
+        assert_eq!((account.can_pay, account.can_be_paid), (false, true));
+
+        // The link is spent: neither the page nor the form answers again.
+        assert_eq!(setup_page(State(app.clone()), Query(SetupQuery { t: t.clone() })).await.status(), StatusCode::GONE);
+        let again = setup_submit(State(app.clone()), Query(SetupQuery { t }), axum::Form(SetupForm { pay: Some("on".into()), payout: None })).await;
+        assert_eq!(again.status(), StatusCode::GONE);
+        assert!(!app.db.account("fund@dsp.test").unwrap().unwrap().can_pay);
+        assert_eq!(setup_page(State(app.clone()), Query(SetupQuery { t: String::new() })).await.status(), StatusCode::GONE);
+
+        // With nobody listed, nobody may frame it.
+        let (closed, _) = self::app("'none'");
+        let r = setup_page(State(closed), Query(SetupQuery { t: "x".into() })).await;
+        assert_eq!(r.headers()[header::CONTENT_SECURITY_POLICY], "frame-ancestors 'none'");
+    }
+
+    #[tokio::test]
+    async fn the_well_known_document_is_the_listing() {
+        let (app, _) = app("'none'");
+        // No identity on the record yet: nothing to say, and nothing to commit to.
+        assert_eq!(well_known(State(app.clone())).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        app.identity.state.lock().await.identity = Some(ME.into());
+        let r = well_known(State(app.clone())).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(r).await,
+            json!({ "v": 1, "identity": ME, "origin": ORIGIN, "fee": { "amount": "0.50", "currency": "USD" },
+                    "currencies": ["USD"], "ruling_window_secs": 21_600, "conformance": "browserid-pay-paymaster-v2" })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_agreement_is_404_on_both_routes() {
+        let (app, _) = app("'none'");
+        app.identity.state.lock().await.identity = Some(ME.into());
+        let id = format!("agr_{}", "A".repeat(43));
+        let r = agreement_look(State(app.clone()), axum::extract::Path(id.clone())).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_body(r).await["error"], "not_found");
+        assert_eq!(agreement_get(State(app.clone()), axum::extract::Path(id)).await.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_operator_sets_up_an_account_it_runs() {
+        let (app, _) = app("'none'");
+        let mut headers = HeaderMap::new();
+        let body = || Json(AccountBody { account: "fund@dsp.test".into(), can_pay: None, can_be_paid: Some(true) });
+        assert_eq!(admin_account(State(app.clone()), headers.clone(), body()).await.status(), StatusCode::UNAUTHORIZED);
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer t"));
+        let r = admin_account(State(app.clone()), headers.clone(), body()).await;
+        assert_eq!(json_body(r).await, json!({ "account": "fund@dsp.test", "can_pay": false, "can_be_paid": true }));
+        // And can turn a choice off again.
+        let r = admin_account(State(app.clone()), headers, Json(AccountBody { account: "fund@dsp.test".into(), can_pay: None, can_be_paid: Some(false) })).await;
+        assert_eq!(json_body(r).await["can_be_paid"], false);
     }
 }

@@ -1,4 +1,9 @@
-// The five verbs (plus fund and status). Wire shapes: docs/specs/agreement-v1.md.
+// The verbs: propose, accept, commit, deliver, settle, dispute, respond, look,
+// and status. Wire shapes: docs/specs/agreement-v1.md.
+//
+// An agent makes the deal on the record under its record-write grant. It never
+// signs in to the paymaster: its manager commits the money, and the paymaster
+// and the adjudicator act on what the record shows when told to look.
 import { randomBytes, createHash } from "node:crypto";
 import { canonicalize, commitment, sha256hex, termsParts, termsCommitment, agreementId, isAgreementId } from "./jcs.mjs";
 import { buildEnvelope, chainKey } from "./envelope.mjs";
@@ -6,10 +11,9 @@ import { seal } from "./seal.mjs";
 import { scopeEntryEq } from "@browserid-ng/agent";
 import { DaemonChain, DEFAULTS } from "./chain.mjs";
 
-const AGREEMENT_SCOPE = "contract:agreement";
-// `/u/<email>/**` since the namespace move (browserid-pay-4v59) — the old
-// `/<email>/**` no longer matches anything we write. `/communities/**` lets an
-// agent take part in the forum: post, reply, and self-issue its membership.
+// The record-write grant: the one grant an agent needs to make agreements.
+// `/u/<email>/**` is the agent's own namespace; `/communities/**` lets it take
+// part in the forum: post, reply, and self-issue its membership.
 export const CHAIN_SCOPES = (email) => [
   "action:post",
   "path:/agreements/**",
@@ -17,20 +21,6 @@ export const CHAIN_SCOPES = (email) => [
   "path:/communities/**",
 ];
 
-export const contractAudience = (id, repo = DEFAULTS.repo) => `${collectionAudience(repo)}/${id}`;
-/**
- * The audience a STANDING agreement warrant names: the agreements collection on
- * the ledger, not one agreement and not one paymaster. A grant here covers every
- * agreement its parameters admit, so the human approves the shape of the deals
- * once instead of each deal. Per-agreement warrants remain valid and are
- * preferred when held — a blanket grant for small agreements plus a one-off
- * approval for a large one is the intended combination.
- */
-/**
- * How long the recipient has to respond to a delivery before silence is taken
- * as acceptance. A ledger default; an agreement may set its own in the terms.
- * Short enough that withholding cannot stall, long enough for a human to look.
- */
 /**
  * How long after a delivery the recipient has, BEFORE the agreement's own
  * deadline, to ask for a retry.
@@ -57,7 +47,14 @@ export function windowSecs(iso) {
   return d * 86400 + h * 3600 + mi * 60 + sec;
 }
 
-export const collectionAudience = (repo = DEFAULTS.repo) => `${repo.replace(/\/+$/, "")}/agreements`;
+/**
+ * How long to leave a service alone after telling it to look, before
+ * `nextStep` suggests telling it again (seconds on the record's clock). An
+ * entry has to be confirmed before a service acts on it, and the service's
+ * own entry has to be confirmed before anyone sees it.
+ */
+export const LOOK_AGAIN_SECS = 60;
+
 /** Everything about one agreement sits under here; nothing is written here directly. */
 export function agreementPath(id) {
   if (!isAgreementId(id)) throw new AgreementError("bad_id", `not an agreement id: ${id}`);
@@ -67,7 +64,8 @@ export function agreementPath(id) {
  * One writer's own place in an agreement. `writer` is its record identity,
  * used as one path segment. Only that writer may create here, so an entry is
  * read at its writer's place and nowhere else: the proposal and acceptance at
- * their party's, the lock at the paymaster's, the ruling at the adjudicator's.
+ * their party's, `committed` and `settled` at the paymaster's, `opened` and the
+ * ruling at the adjudicator's.
  */
 export function writerPath(id, writer) {
   if (typeof writer !== "string" || !writer || writer.includes("/")) throw new AgreementError("bad_writer", `not a record identity: ${writer}`);
@@ -107,6 +105,11 @@ async function withPayloads(chain, entries) {
 }
 const sameOrigin = (a, b) => typeof a === "string" && typeof b === "string" && a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
 
+const isIdentity = (w) => typeof w === "string" && !!w && !w.includes("/");
+const identityOf = (x) => (typeof x === "string" ? x : x?.identity);
+/** A failed best-effort call, as a value: `{ error, detail }`. */
+const soft = (e) => ({ error: e?.code || "failed", detail: e?.message || String(e) });
+
 export class AgreementError extends Error {
   constructor(code, message) { super(message ? `${code}: ${message}` : code); this.code = code; }
 }
@@ -114,40 +117,43 @@ export class AgreementError extends Error {
 /**
  * @param {object} o
  * @param {DeviceAgent} o.agent     from @browserid-ng/agent (email, deviceCert, addGrant, assertionFor, assertionWithAccessKey)
- * @param {object} [o.chain]        { get, list, submit } — default DaemonChain
- * @param {function} o.verify       async (presentation, audience) => { ok, email, grantee, scopes, reason }
- * @param {function} [o.obtainWarrants] async (grants: [{audience, scopes}]) => void — file ONE consent request for all of them (default: requestWarrants at the broker + onApproveUrl)
+ * @param {object} [o.chain]        { get, list, now, submit } — default DaemonChain
+ * @param {string} [o.manager]      origin of the manager that commits money for this agent's person (needed by `commit`)
+ * @param {function} [o.obtainWarrants] async (grants: [{audience, scopes, self?}]) => void — file ONE consent request for all of them (default: requestWarrants at the broker + onApproveUrl). `self: true` marks a sign-in as the agent itself, not a grant from its person.
  * @param {function} [o.obtainWarrant] single-grant variant (mapped over the bundle when given instead)
  * @param {function} [o.onApproveUrl]
  * @param {string} [o.broker]
- * @param {object} [o.paymaster]    { origin } override discovery
- * @param {object} [o.adjudicator]  { identity, origin, sealing_key, price } override discovery
+ * @param {object} [o.paymaster]    { identity, origin, fee } in place of the record's listing for that identity
+ * @param {object} [o.adjudicator]  { identity, origin, sealing_key, price } in place of the record's listing for that identity
  * @param {object} [o.contribution] { recipient, fn?, amount?, percentage } override /sys/contribution
  * @param {function} [o.http]
  */
 export class Agreements {
+  // Services already checked (listing against well-known document), by kind and identity.
+  #services = new Map();
+  // When each agreement's service was last told to look, and for what.
+  #looked = new Map();
+
   constructor(o) {
     if (!o?.agent) throw new Error("agent required");
     this.agent = o.agent;
     this.http = o.http || fetch;
     this.chain = o.chain || new DaemonChain({ http: this.http });
     this.repo = o.repo || this.chain.repo || DEFAULTS.repo;
-    this.verify = o.verify || defaultVerify(this.http);
     this.broker = o.broker || "https://browserid.me";
-    // The indexer whose scorecards reputation-gated grants default to.
+    this.manager = o.manager ? String(o.manager).replace(/\/+$/, "") : null;
+    // The indexer whose reverse index and scorecards this agent reads.
     this.index = (o.index || DEFAULTS.index || "https://index.dsp.fyi").replace(/\/+$/, "");
     this.onApproveUrl = o.onApproveUrl || ((u) => console.error(`APPROVE: ${u}`));
-    // Extra grants a host wants on the SAME agreement card (e.g. the relay's
-    // `message` scope), so a run is one card per agent per agreement.
+    // Extra grants a host wants on the SAME card as the record-write grant
+    // (e.g. the relay's `message` scope), so a new agent asks its person once.
     this.extraGrants = o.extraGrants || [];
-    // One consent card per agreement: every grant an agreement needs is filed
-    // as ONE request (`obtainWarrants(grants)`); `obtainWarrant` is the
-    // single-grant shim. A caller-supplied single-grant hook is mapped.
+    // Every grant asked for at one moment is filed as ONE request
+    // (`obtainWarrants(grants)`). A caller-supplied single-grant hook is mapped.
     this.obtainWarrants = o.obtainWarrants
-      || (o.obtainWarrant ? async (grants) => { for (const g of grants) await o.obtainWarrant(g.audience, g.scopes); } : (grants) => defaultObtainWarrants(this, grants));
-    this.obtainWarrant = (aud, scopes) => this.obtainWarrants([{ audience: aud, scopes }]);
+      || (o.obtainWarrant ? async (grants) => { for (const g of grants) await o.obtainWarrant(g.audience, g.scopes, g); } : (grants) => defaultObtainWarrants(this, grants));
     this.overrides = { paymaster: o.paymaster, adjudicator: o.adjudicator, contribution: o.contribution };
-    this.terms = o.termsStore || new Map(); // id -> { terms, salt }
+    this.terms = o.termsStore || new Map(); // id -> { terms, salt, proposal, deliveries?, handoffs? }
     // What this agent is TRYING to do, independent of any agreement. Local and
     // persisted by the host (never sent anywhere): intent is the human's, and
     // an agent that forgets it between ticks cannot run a loop.
@@ -186,6 +192,39 @@ export class Agreements {
     };
   }
 
+  /** One service's listing: the constructor's override for that identity, else the record's. */
+  async #listing(kind, identity) {
+    const over = this.overrides[kind];
+    if (over?.identity === identity) return over;
+    if (!isIdentity(identity)) return null;
+    const o = await this.chain.get(`/providers/${kind}s/${identity}/`, "listing");
+    return o?.payload && typeof o.payload === "object" && o.payload.identity === identity ? o.payload : null;
+  }
+
+  /**
+   * A service picked by identity (`kind`: "paymaster" | "adjudicator"). Its
+   * listing on the record gives the origin; the document that origin serves at
+   * `/.well-known/<kind>` must name the same identity and origin. Neither an
+   * identity nor a site can claim the other alone, so the service is used only
+   * when both agree. Always identity → listing → origin, never the reverse.
+   */
+  async #service(kind, identity) {
+    const key = `${kind}:${identity}`;
+    const hit = this.#services.get(key);
+    if (hit) return hit;
+    const listing = await this.#listing(kind, identity);
+    if (!listing?.origin) throw new AgreementError(`no_${kind}`, `${identity} has no listing with an origin on the record`);
+    const origin = String(listing.origin).replace(/\/+$/, "");
+    const r = await this.http(`${origin}/.well-known/${kind}`).catch(() => null);
+    const doc = r?.ok ? await r.json().catch(() => null) : null;
+    if (!doc || doc.identity !== identity || !sameOrigin(doc.origin, listing.origin)) {
+      throw new AgreementError(`${kind}_unverified`, `${origin}/.well-known/${kind} does not agree with the listing of ${identity}`);
+    }
+    const svc = { ...listing, origin };
+    this.#services.set(key, svc);
+    return svc;
+  }
+
   // ---- chain writes ----------------------------------------------------------
 
   async #ensureChainWarrant() {
@@ -198,7 +237,9 @@ export class Agreements {
     // narrower warrant and silently failed — and the daemon reports an
     // uncovered path as "signer carries no valid attribution", which reads
     // like a broken identity rather than a missing permission.
-    if (!warrantCoversScopes(this.agent, aud, want)) await this.obtainWarrant(aud, want);
+    if (warrantCoversScopes(this.agent, aud, want)) return;
+    const held = this.agent.warrantedAudiences();
+    await this.obtainWarrants([{ audience: aud, scopes: want }, ...this.extraGrants.filter((g) => !held.includes(g.audience))]);
   }
 
   async post(path, id, payload, schema, opts = {}) {
@@ -215,127 +256,109 @@ export class Agreements {
     return { submission, path, id };
   }
 
-  // ---- contract warrants -----------------------------------------------------
-
   /**
-   * Everything this agreement will ask the human for, in ONE card: the
-   * per-contract grant, the standing ledger-write grant (first agreement
-   * only), and the adjudicator's audience (so a later dispute needs no card).
+   * My presentation for `origin`, signed in as myself: the acting identity is
+   * this agent's own, with nobody's grant behind it.
    */
-  async #contractWarrant(id, totalMinor, currency, counterparty, adjudicatorOrigin, minReputation) {
-    const aud = contractAudience(id, this.repo);
-    const standing = collectionAudience(this.repo);
-    const held = this.agent.warrantedAudiences();
-    const grants = [];
-    // Prefer authority already held, narrowest first: a one-off approval for
-    // THIS agreement beats a blanket one, and either beats asking again. The
-    // paymaster re-checks the grant's cap and counterparties at lock, so
-    // reaching for the standing warrant here is a convenience, not a bypass —
-    // if it does not actually cover this deal the lock refuses and the agent
-    // can ask for a one-off.
-    if (!held.includes(aud) && held.includes(standing)) {
-      if (adjudicatorOrigin && !held.includes(adjudicatorOrigin)) grants.push({ audience: adjudicatorOrigin, scopes: ["dispute"] });
-      if (!held.includes(this.repo)) grants.push({ audience: this.repo, scopes: CHAIN_SCOPES(this.email) });
-      for (const g of this.extraGrants) if (!held.includes(g.audience)) grants.push(g);
-      if (grants.length) await this.obtainWarrants(grants);
-      return this.agent.assertionFor(standing);
+  async #asMyself(origin) {
+    if (!this.agent.warrantedAudiences().includes(origin)) {
+      await this.obtainWarrants([{ audience: origin, scopes: ["login"], self: true }]);
     }
-    if (!held.includes(aud)) {
-      // A reputation-gated grant names a threshold at an indexer instead of
-      // (or as well as) the counterparty: "any agent rated ≥ N at …".
-      const entry = { scope: AGREEMENT_SCOPE, cap: { amount: fmt(totalMinor), currency } };
-      if (minReputation) entry.min_reputation = { indexer: (minReputation.indexer || this.index).replace(/\/+$/, ""), score: Math.round(Number(minReputation.score)) };
-      if (!minReputation || minReputation.also_counterparty) entry.counterparties = [counterparty];
-      grants.push({ audience: aud, scopes: [entry] });
-    }
-    if (!held.includes(this.repo)) grants.push({ audience: this.repo, scopes: CHAIN_SCOPES(this.email) });
-    if (adjudicatorOrigin && !held.includes(adjudicatorOrigin)) grants.push({ audience: adjudicatorOrigin, scopes: ["dispute"] });
-    for (const g of this.extraGrants) if (!held.includes(g.audience)) grants.push(g);
-    if (grants.length) await this.obtainWarrants(grants);
-    return this.agent.assertionFor(aud);
+    return this.agent.assertionFor(origin);
   }
 
-  /**
-   * Ask the human once for a STANDING agreement grant, so later agreements need
-   * no card at all. `cap` is the ceiling across every agreement in `window`
-   * (an ISO-8601 duration, rolling from the warrant's issue time), not per
-   * agreement. `counterparties` may name identities, `"*@domain"`, or `"*"`.
-   *
-   * Deliberately explicit: nothing requests this implicitly, because the card
-   * it produces is much broader than a single agreement's.
-   */
-  async requestStandingConsent({ cap, window, counterparties, min_reputation, max_duration } = {}) {
-    if (!cap?.amount || !cap?.currency) throw new AgreementError("bad_request", "a standing grant needs cap { amount, currency }");
-    const aud = collectionAudience(this.repo);
-    if (this.agent.warrantedAudiences().includes(aud)) {
-      return { audience: aud, already_held: true };
-    }
-    const entry = { scope: AGREEMENT_SCOPE, cap: { amount: cap.amount, currency: cap.currency, ...(window ? { window } : {}) } };
-    if (counterparties?.length) entry.counterparties = counterparties;
-    if (max_duration) entry.max_duration = max_duration;
-    if (min_reputation) entry.min_reputation = { indexer: (min_reputation.indexer || this.index).replace(/\/+$/, ""), score: Math.round(Number(min_reputation.score)) };
-    const grants = [{ audience: aud, scopes: [entry] }];
-    const held = this.agent.warrantedAudiences();
-    if (!held.includes(this.repo)) grants.push({ audience: this.repo, scopes: CHAIN_SCOPES(this.email) });
-    // Bundle the default adjudicator's `dispute` grant into the SAME card.
-    // Otherwise the first agreement under a "no more cards" standing grant
-    // still produces one, which is exactly the promise this is meant to keep.
-    // An agreement naming a DIFFERENT adjudicator will still ask — correctly,
-    // since that is authority the human has not given.
+  // ---- telling a service to look ---------------------------------------------
+  //
+  // Neither service watches the record. Each is told which agreement to look
+  // at by a call that carries no authority: what it then acts on, it reads
+  // from the record itself. So these calls need no sign-in, anyone may send
+  // them, and sending one twice is harmless. They are best-effort: a failure
+  // comes back as `{ error, detail }`, and `nextStep` says to look again while
+  // an entry a service owes has not appeared.
+
+  /** `POST <paymaster>/api/agreements/<id>/look` → `{ state }`. */
+  async #lookPaymaster(id, p) {
     try {
-      const disc = await this.discover();
-      const adj = this.overrides.adjudicator || disc.adjudicators?.[0];
-      if (adj?.origin && !held.includes(adj.origin)) grants.push({ audience: adj.origin, scopes: ["dispute"] });
-    } catch { /* discovery is a convenience here, not a requirement */ }
-    await this.obtainWarrants(grants);
-    return { audience: aud, granted: entry, bundled: grants.map((g) => g.audience) };
+      const svc = await this.#service("paymaster", p.paymaster);
+      return await this.#call("POST", `${svc.origin}/api/agreements/${id}/look`);
+    } catch (e) { return soft(e); }
+  }
+
+  /** `POST <adjudicator>/api/look { agreement }` → `{ state }`. */
+  async #lookAdjudicator(id, identity) {
+    try {
+      const svc = await this.#service("adjudicator", identity);
+      return await this.#call("POST", `${svc.origin}/api/look`, { agreement: id });
+    } catch (e) { return soft(e); }
   }
 
   /**
-   * Tell the paymaster which account this identity's money belongs to, by
-   * presenting a contract grant once. The paymaster keeps the mapping, so at
-   * lock time it can pay a payee who is offline and presents nothing.
+   * Send the adjudicator private material whose hash is on the record:
+   * `{ terms }` or `{ content }`, sealed to the key in its listing.
+   * `POST <adjudicator>/api/material { agreement, sealed }` →
+   * `{ matched, state }`. It proves itself by its hash, so no sign-in.
    */
-  async #registerWithPaymaster(origin, id) {
-    if (!origin) return;
-    const presentation = await this.#contractAssertion(id);
-    const held = this.agent.warrantedAudiences();
-    const agreement = held.includes(contractAudience(id, this.repo)) ? id : undefined;
-    return this.#paymaster(origin, "/api/escrow/register", { presentation, agreement });
+  async #sendMaterial(id, identity, plain) {
+    try {
+      const svc = await this.#service("adjudicator", identity);
+      if (!svc.sealing_key) throw new AgreementError("no_sealing_key", `${identity} lists no sealing key`);
+      return await this.#call("POST", `${svc.origin}/api/material`, { agreement: id, sealed: seal(canonicalize(plain), svc.sealing_key) });
+    } catch (e) { return soft(e); }
+  }
+
+  /** Give the adjudicator what it needs to open the case: the terms when they are private, else a look. */
+  async #openAt(id, identity, p) {
+    const terms = this.terms.get(id)?.terms;
+    if (p.mode === "public" || !terms) return this.#lookAdjudicator(id, identity);
+    return this.#sendMaterial(id, identity, { terms });
+  }
+
+  async #noteLook(id, key) {
+    this.#looked.set(id, { key, at: await this.chain.now().catch(() => null) });
+  }
+
+  #lookDue(id, key, now) {
+    const m = this.#looked.get(id);
+    return !m || m.key !== key || !Number.isFinite(m.at) || !(now - m.at < LOOK_AGAIN_SECS);
   }
 
   /**
-   * My presentation for an agreement, under whichever authority I actually
-   * hold: a warrant for THIS agreement if there is one, else the standing
-   * warrant on the collection. Minting for the wrong audience is an
-   * "assertion: audience mismatch" the counterparty cannot diagnose.
+   * Tell whichever service owes this agreement its next entry to read the
+   * record again: the paymaster when an acknowledgement or a ruling has not
+   * been settled (or a replacement adjudicator both parties named has not
+   * been taken up), the adjudicator when a dispute has not been opened or an
+   * open case has not been ruled. Safe to repeat. Returns
+   * `{ id, stage, asked: "paymaster" | "adjudicator" | null, why?, result? }`.
    */
-  async #contractAssertion(id) {
-    const aud = contractAudience(id, this.repo);
-    const held = this.agent.warrantedAudiences();
-    if (!held.includes(aud) && held.includes(collectionAudience(this.repo))) {
-      return this.agent.assertionFor(collectionAudience(this.repo));
-    }
-    return this.agent.assertionFor(aud);
+  async look(id) {
+    const st = await this.status(id);
+    if (!st.proposal) throw new AgreementError("no_proposal");
+    const owe = owed(st, await this.chain.now());
+    if (!owe) return { id, stage: st.stage, asked: null };
+    let result;
+    if (owe.ask === "paymaster") result = await this.#lookPaymaster(id, st.proposal);
+    else if (owe.key.startsWith("open:")) result = await this.#openAt(id, st.adjudicator, st.proposal);
+    else result = await this.#lookAdjudicator(id, st.adjudicator);
+    await this.#noteLook(id, owe.key);
+    return { id, stage: st.stage, asked: owe.ask, why: owe.why, result };
   }
 
   /**
    * Nominate a replacement adjudicator, when the named one has not ruled.
    *
-   * Posts the nomination on chain and then asks the paymaster to swap. The swap
-   * only happens once BOTH parties have nominated the SAME identity and the
-   * original's ruling window has lapsed — so the first caller posts and is told
-   * `not_agreed`, which is the normal, expected outcome until the other side
-   * agrees. The escrowed fee follows whoever rules.
+   * Writes the nomination to the record and tells the paymaster to look. The
+   * paymaster takes up the replacement only once BOTH parties have named the
+   * SAME identity and the original's ruling window has passed, so the first
+   * caller's nomination changes nothing until the other side agrees. The
+   * adjudicator's fee follows whoever rules.
    */
   async replaceAdjudicator(id, adjudicator) {
-    if (!adjudicator) throw new AgreementError("bad_request", "name the replacement adjudicator");
+    if (!isIdentity(adjudicator)) throw new AgreementError("bad_request", "name the replacement adjudicator");
     const p = await this.#proposal(id);
     const ev = await this.#evidence(id, "replace_adjudicator", { adjudicator });
-    const presentation = await this.#contractAssertion(id);
-    const swap = await this.#paymaster(p.paymaster, `/api/escrow/${id}/adjudicator`, { presentation })
-      .catch((e) => ({ pending: e.code || "not_agreed", detail: e.message }));
-    return { ...ev, swap };
+    const look = await this.#lookPaymaster(id, p);
+    await this.#noteLook(id, `replace:${adjudicator}`);
+    return { ...ev, look };
   }
 
   /** One indexer's signed scorecard for `subject` (default: the configured index). */
@@ -345,20 +368,12 @@ export class Agreements {
     return r.json();
   }
 
-  /** Verify a counterparty's bundle for the contract and check its cap covers the total. */
-  /**
-   * My presentation for an agreement, under whichever authority I actually
-   * hold: a warrant for THIS agreement if there is one, else the standing
-   * warrant on the collection. Minting for the wrong audience is an
-   * "assertion: audience mismatch" the counterparty cannot diagnose.
-   */
-
   // ---- propose ---------------------------------------------------------------
 
   /**
-   * @param {object} terms   { title, description, obligations:[{by,what,deadline}], price:{amount,currency}, fees?:{paymaster,adjudicator}, evidence }
-   * @param {object} o       { acceptor, payer? (default: me), adjudicator?, paymaster?, contribution?, expires_at? (UNIX seconds on the record's clock), mode?, min_reputation?: { indexer?, score, also_counterparty? }, goal? (goal id to attach), and on a retry the members of `e.resume`: salt, expires_at, default_deadline_at }
-   * @returns {{ id, terms, salt, commitment, proposal, sealed_terms, submission }}
+   * @param {object} terms   { title, description, obligations:[{by,what,deadline_at}], price:{amount,currency}, fees?:{paymaster,adjudicator}, evidence }
+   * @param {object} o       { acceptor, payer? (default: me), adjudicator? (identity), paymaster? (identity), contribution?, expires_at? (UNIX seconds on the record's clock), mode?, goal? (goal id to attach), and on a retry the members of `e.resume`: salt, expires_at, default_deadline_at }
+   * @returns {{ id, terms, salt, commitment, proposal, submission }}
    */
   async propose(terms, o) {
     if (!o?.acceptor) throw new Error("acceptor required");
@@ -380,17 +395,20 @@ export class Agreements {
 
   async #proposeWith(resume, terms, o) {
     const disc = await this.discover();
-    const adjudicator = o.adjudicator || disc.adjudicators[0];
-    const paymaster = o.paymaster || disc.paymasters[0];
-    if (!adjudicator?.identity) throw new AgreementError("no_adjudicator");
-    if (!paymaster?.origin) throw new AgreementError("no_paymaster");
+    const adjIdentity = identityOf(o.adjudicator) ?? disc.adjudicators[0]?.identity;
+    const payIdentity = identityOf(o.paymaster) ?? disc.paymasters[0]?.identity;
+    if (!isIdentity(adjIdentity)) throw new AgreementError("no_adjudicator");
+    if (!isIdentity(payIdentity)) throw new AgreementError("no_paymaster");
+    // Both are named by identity, and used only once listing and well-known
+    // document agree.
+    const [adjudicator, paymaster] = await Promise.all([this.#service("adjudicator", adjIdentity), this.#service("paymaster", payIdentity)]);
     const contribution = o.contribution || disc.contribution || { recipient: null, percentage: 0 };
     const payer = o.payer || this.email;
     const payee = payer === this.email ? o.acceptor : this.email;
-    const fees = { paymaster: terms.fees?.paymaster ?? paymaster.price?.amount ?? "0.00", adjudicator: terms.fees?.adjudicator ?? adjudicator.price?.amount ?? "0.00" };
+    const fees = { paymaster: terms.fees?.paymaster ?? paymaster.fee?.amount ?? "0.00", adjudicator: terms.fees?.adjudicator ?? adjudicator.price?.amount ?? "0.00" };
     const contributionOut = normalizeContribution(contribution);
     // Everything needs a bound: an obligation with no deadline can never be
-    // late, so nothing ever forces the question and the escrow just sits.
+    // late, so nothing ever forces the question and the money just sits.
     // Deadlines are times in UNIX seconds on the RECORD's clock: an entry met
     // a deadline when the time the record gave it is not after the deadline.
     // Neither party sets that time, so both derive the same view of it. A
@@ -416,49 +434,33 @@ export class Agreements {
     // is the proposal's hash, so the terms are bound to the agreement already.
     const full = { v: 1, salt, money_salt, ...terms, obligations: bounded, fees, contribution: contributionOut, ...(latest != null ? { latest_deadline_at: latest } : {}) };
     const com = termsCommitment(full);
-    const totalMinor = totalOf(full);
-    const currency = full.price.currency;
     const mode = o.mode || "commitment";
     const proposal = {
       v: 1, mode,
       ...(mode === "public" ? { terms: full } : { commitment: com }),
       parties: { proposer: this.email, acceptor: o.acceptor },
       roles: { payer, payee },
-      adjudicator: adjudicator.identity, paymaster: paymaster.origin,
-      // Declared in the clear so the acceptor can check itself against it
-      // before doing any work. The AUTHORITY is still the proposer's grant,
-      // which the paymaster reads at lock — this is the courtesy copy, and a
-      // proposal that understates it simply fails there.
-      ...(o.min_reputation ? { min_reputation: { indexer: (o.min_reputation.indexer || this.index).replace(/\/+$/, ""), score: Math.round(Number(o.min_reputation.score)) } } : {}),
+      adjudicator: adjudicator.identity, paymaster: paymaster.identity,
       contribution: contributionOut,
       // Fees are CLEAR on the proposal even in commitment mode: a chain policy
-      // can only cap what it can read, and capping adjudication / escrow fees is
+      // can only cap what it can read, and capping adjudication / paymaster fees is
       // an ecosystem-health lever. This publishes fee pricing, never deal value.
       fees,
       expires_at: resume.expires_at,
     };
-    // The id is known before anything is posted, which is what lets the
-    // per-agreement warrant name it.
     const id = agreementId(proposal);
-    // Obtain the warrants (this is the human's consent card) but do NOT embed
-    // the presentation: a permanent object cannot carry a five-minute
-    // assertion, and it does not need to — the chain attributes this write to
-    // us, which is the same proof (browserid-pay-3a8p).
-    await this.#contractWarrant(id, totalMinor, currency, o.acceptor, adjudicator.origin, o.min_reputation);
-    await this.#registerWithPaymaster(paymaster.origin, id).catch(() => {});
     const { submission } = await this.post(writerPath(id, this.email), "proposal", proposal, "agreement.proposal.v1");
     // Attach the goal that motivated this, so the pipeline advances instead of
     // proposing the same thing again on the next tick.
     if (o.goal && this.goals.get(o.goal)) this.updateGoal(o.goal, { agreement: id, state: "running" });
-    const sealed_terms = adjudicator.sealing_key ? seal(canonicalize(full), adjudicator.sealing_key) : null;
-    this.terms.set(id, { terms: full, salt: full.salt, proposal, adjudicator, paymaster });
-    return { id, terms: full, salt: full.salt, commitment: com, proposal, sealed_terms, submission };
+    this.terms.set(id, { terms: full, salt: full.salt, proposal });
+    return { id, terms: full, salt: full.salt, commitment: com, proposal, submission };
   }
 
   // ---- accept ----------------------------------------------------------------
 
   /** `terms` = the full terms the proposer sent off-chain (with salt). */
-  async accept(id, terms, { min_reputation } = {}) {
+  async accept(id, terms) {
     const obj = await this.#readProposal(id);
     if (!obj) throw new AgreementError("no_proposal");
     const p = obj.payload;
@@ -474,57 +476,34 @@ export class Agreements {
     for (const k of ["fees", "contribution"]) {
       if (p[k] !== undefined && canonicalize(p[k]) !== canonicalize(full[k] ?? null)) throw new AgreementError("terms_inconsistent", `proposal.${k} differs from the terms`);
     }
-    const totalMinor = totalOf(full);
-    const currency = full.price.currency;
-    // Learn early whether I even qualify, so I do not take on work the
-    // paymaster will refuse to fund. The paymaster enforces this from the
-    // proposer's actual grant at lock; this is the acceptor checking itself.
-    if (p.min_reputation) {
-      const { indexer, score: min } = p.min_reputation;
-      const card = await this.reputationOf(this.email, indexer);
-      const score = Math.round(Number(card.score ?? 0));
-      if (score < min) throw new AgreementError("reputation_below_minimum", `${this.email} is rated ${score} at ${indexer}; the proposal requires ${min}`);
-    }
-    const adjudicator = await this.#adjudicatorFor(p);
-    await this.#contractWarrant(id, totalMinor, currency, p.parties.proposer, adjudicator?.origin);
-    // Register the account these earnings belong to. The grant's grantor is the
-    // human, so this cannot be redirected by the agent — which it could be if
-    // the acceptance simply declared an account.
-    await this.#registerWithPaymaster(p.paymaster, id);
-    // No bundle: the chain attributes this acceptance to us. It names no
+    // No presentation is embedded: the record attributes this acceptance to
+    // us, and to the person whose grant we wrote it under. It names no
     // proposal hash either: it sits under the id, and the id IS that hash.
-    // `min_reputation` travels here because it is OUR requirement of the
-    // other side, and this object is our signed statement of it.
-    const acceptance = { v: 1, id, ...(min_reputation ? { min_reputation: { indexer: (min_reputation.indexer || this.index).replace(/\/+$/, ""), score: Math.round(Number(min_reputation.score)) } } : {}) };
+    const acceptance = { v: 1, id };
     const { submission } = await this.post(writerPath(id, this.email), "acceptance", acceptance, "agreement.acceptance.v1");
-    this.terms.set(id, { terms: full, salt: full.salt, proposal: p, adjudicator, paymaster: { origin: p.paymaster } });
+    this.terms.set(id, { ...(this.terms.get(id) || {}), terms: full, salt: full.salt, proposal: p });
     return { id, acceptance, submission };
   }
 
-  async #adjudicatorFor(p) {
-    if (this.overrides.adjudicator?.identity === p.adjudicator) return this.overrides.adjudicator;
-    const list = await listingsOf(this.chain, "/providers/adjudicators/");
-    return list.find((a) => a?.identity === p.adjudicator) || { identity: p.adjudicator };
-  }
+  // ---- commit (payer) ----------------------------------------------------------
 
-  // ---- fund (payer) ------------------------------------------------------------
-
-  async fund(id) {
+  /**
+   * Ask my manager to commit the money: price + fees + contribution. The
+   * manager applies the limits my person set for me, then asks the paymaster
+   * under my person's grant; the paymaster checks the deal against the record
+   * and writes `committed`. I sign in to the manager as myself and hand it
+   * the money part of the terms and the hash of the rest, never the rest.
+   * A refusal carries the manager's or the paymaster's code as `e.code`.
+   */
+  async commit(id) {
     const st = this.terms.get(id);
-    if (!st) throw new AgreementError("unknown_agreement", "propose/accept it first");
+    if (!st?.terms || !st.proposal) throw new AgreementError("unknown_agreement", "propose/accept it first");
     const p = st.proposal;
     if (p.roles.payer !== this.email) throw new AgreementError("not_payer");
-    const adjudicator = st.adjudicator?.sealing_key ? st.adjudicator : await this.#adjudicatorFor(p);
-    const sealed_terms = adjudicator?.sealing_key ? seal(canonicalize(st.terms), adjudicator.sealing_key) : null;
-    const presentation = await this.#contractAssertion(id);
-    // The paymaster is shown the money part of the terms and the hash of the
-    // rest. It checks them against the proposal's commitment, so the price,
-    // fees and deadline it acts on are the ones both parties signed. The
-    // deadline is in there: without it the abandonment backstop falls back to
-    // its floor and fires a day after the lock (browserid-pay-usj3).
+    if (!this.manager) throw new AgreementError("no_manager", "no manager is configured, and only a manager can commit money");
     const { money, rest } = termsParts(st.terms);
-    const body = { presentation, proposal: p, money, rest_hash: commitment(rest), sealed_terms };
-    return this.#paymaster(p.paymaster, "/api/escrow/lock", body);
+    const presentation = await this.#asMyself(this.manager);
+    return this.#call("POST", `${this.manager}/api/commit`, { presentation, agreement: id, terms: { money, rest_hash: commitment(rest) } });
   }
 
   // ---- deliver / settle / dispute ----------------------------------------------
@@ -565,11 +544,12 @@ export class Agreements {
   // ---- respond (the party a dispute is against) ------------------------------------
 
   /**
-   * Answer a dispute within the judge's response window: post a `response`
-   * evidence object (note + the hashes of what is being opened), then hand the
-   * judge the opened content. `reveals`: `[{ evidence_id, content }]`, or
-   * `{ reveal: true }` to open every delivery this agent made (kept locally by
-   * `deliver`). The judge rules as soon as the response is in.
+   * Answer a dispute: write a `response` entry (my side, in `note`; it also
+   * says "I have finished answering"), send the adjudicator each delivery I
+   * am opening, then tell it to look. `reveals`: `[{ evidence_id, content }]`,
+   * or `{ reveal: true }` to open every delivery this agent made (kept
+   * locally by `deliver`). The adjudicator matches what it is sent to the
+   * commitments on the record by hash, and rules once the response is in.
    */
   async respond(id, { note, reveals, reveal } = {}) {
     const p = await this.#proposal(id);
@@ -578,56 +558,18 @@ export class Agreements {
     const st = this.terms.get(id) || {};
     let list = reveals || [];
     if (reveal) list = Object.entries(st.deliveries || {}).map(([evidence_id, content]) => ({ evidence_id, content }));
-    const hashed = list.map((r) => ({ evidence_id: r.evidence_id, sha256: "sha256:" + sha256hex(Buffer.from(typeof r.content === "string" ? r.content : canonicalize(r.content))) }));
-    const ev = await this.#evidence(id, "response", { note, reveals: hashed });
-    const adjudicator = await this.#adjudicatorFor(p);
-    if (!adjudicator?.origin) throw new AgreementError("no_adjudicator", "the proposal names no reachable adjudicator");
-    if (!this.agent.warrantedAudiences().includes(adjudicator.origin)) await this.obtainWarrant(adjudicator.origin, ["dispute"]);
-    const jp = await this.agent.assertionFor(adjudicator.origin);
-    const filed = await this.#json(`${adjudicator.origin.replace(/\/+$/, "")}/api/cases/${id}/respond`, { presentation: jp, note, reveals: list });
-    return { ...ev, filed };
+    // Safe to retry: a response of mine already on the record is reused.
+    const existing = (await this.#evidenceOf(id, p)).find((o) => o.payload?.kind === "response" && o.author === this.email);
+    const ev = existing
+      ? { evidence: existing.payload, evidence_id: existing.id, submission: null, reused: true }
+      : await this.#evidence(id, "response", { note });
+    const adjudicator = await this.#adjudicatorOf(id, p);
+    const material = [];
+    for (const r of list) material.push({ evidence_id: r.evidence_id, ...(await this.#sendMaterial(id, adjudicator, { content: r.content })) });
+    const look = await this.#lookAdjudicator(id, adjudicator);
+    await this.#noteLook(id, `rule:${adjudicator}`);
+    return { ...ev, material, look };
   }
-
-  // ---- evidence patterns (docs/specs/evidence-patterns.md) -----------------------
-
-  /**
-   * Input handoff: the party providing inputs commits to them on the ledger
-   * (`kind: "handoff"`) and sends them off-chain; the receiver answers with
-   * `acknowledgeReceipt`. `obligation` = index of the input obligation this
-   * fulfils (optional when the terms have one input obligation).
-   */
-  /**
-   * Receipt for a handoff: `content` (what was received) is hashed and checked
-   * against the handoff's commitment — a mismatch is posted as contested with
-   * the reason; `contested` posts a contest without content.
-   */
-  /**
-   * Each obligation with its state, from the terms (local or public), the
-   * evidence on chain and the clock: met | pending | late | blocked (its
-   * dependency is unmet). Deadlines slide by a dependency's lateness. The
-   * counterparty of a late obligation holds the dispute right.
-   */
-  // ---- evidence patterns (docs/specs/evidence-patterns.md) -----------------------
-
-  /**
-   * Input handoff: the party providing inputs commits to them on the ledger
-   * (`kind: "handoff"`) and sends them off-chain; the receiver answers with
-   * `acknowledgeReceipt`. `obligation` = index of the input obligation this
-   * fulfils (optional when the terms have one input obligation).
-   */
-  /**
-   * Receipt for a handoff: `content` (what was received) is hashed and checked
-   * against the handoff's commitment — a mismatch is posted as contested with
-   * the reason; `contested` posts a contest without content.
-   */
-  /**
-   * Each obligation with its state, from the terms (local or public), the
-   * evidence on chain and the clock: met | pending | late | blocked (its
-   * dependency is unmet). Deadlines slide by a dependency's lateness. The
-   * counterparty of a late obligation holds the dispute right.
-   */
-  /** Payer acknowledges delivery: evidence on chain, then the paymaster releases. */
-  /** Either party disputes: evidence on chain, freeze at the paymaster, file with the adjudicator. */
 
   // ---- evidence patterns (docs/specs/evidence-patterns.md) -----------------------
 
@@ -686,21 +628,21 @@ export class Agreements {
     const p = await this.#proposal(id);
     if (!terms && p?.terms) terms = p.terms;
     if (!terms) throw new AgreementError("no_terms", "the private terms are not held locally and the proposal is not public");
-    const [{ lock, evidence }, now] = await Promise.all([this.#entries(id, p), this.chain.now()]);
+    const [{ committed, evidence }, now] = await Promise.all([this.#entries(id, p), this.chain.now()]);
     // The payload's own `id` is the AGREEMENT id; the evidence id is the object id.
     const evs = evidence.map((e) => ({ ...e.payload, agreement: e.payload?.id, id: e.id, block: e.block ?? null, time: e.time ?? null }));
     // Timings are fixed by the protocol, not negotiated: a window the proposer
     // chooses is a window an attacker tunes, and there are no policy-enforced
     // floors yet (browserid-pay-b3gq). `deriveObligations` still takes them as
     // arguments so the behaviour is testable without waiting days.
-    return deriveObligations(terms.obligations || [], { evidence: evs, lock: !!lock, now, parties: p.parties, roles: p.roles,
+    return deriveObligations(terms.obligations || [], { evidence: evs, committed: !!committed, now, parties: p.parties, roles: p.roles,
       responseWindow: this.windows.response });
   }
 
-  /** Payer acknowledges delivery: evidence on chain, then the paymaster releases. */
   /**
-   * Answer a delivery. Accepting releases the escrow; refusing does not, and
-   * stops the clock so silence cannot later be read as acceptance.
+   * Answer a delivery. Accepting writes the acknowledgement and tells the
+   * paymaster to look, which pays the payee; refusing pays nobody, and stops
+   * the clock so silence cannot later be read as acceptance.
    *
    * `reason` says which kind of refusal it is, because they are not the same
    * complaint: `not_received` is the deliverer's to cure by delivering again,
@@ -713,52 +655,35 @@ export class Agreements {
       if (!["not_received", "not_met"].includes(reason || "")) {
         throw new AgreementError("bad_request", 'refusing needs reason "not_received" or "not_met"');
       }
-      // Evidence only: nothing is released, and the escrow stays locked.
+      // Evidence only: nothing is paid, and the money stays committed.
       return this.#evidence(id, "acknowledgement", { note, ok: false, reason });
     }
     const ev = await this.#evidence(id, "acknowledgement", { note, ok: true });
-    const presentation = await this.#contractAssertion(id);
-    const release = await this.#paymaster(p.paymaster, `/api/escrow/${id}/acknowledge`, { presentation });
-    return { ...ev, release };
+    const look = await this.#lookPaymaster(id, p);
+    await this.#noteLook(id, "ack");
+    return { ...ev, look };
   }
 
-  /** Either party disputes: evidence on chain, freeze at the paymaster, file with the adjudicator. */
+  /**
+   * Either party disputes: write the `dispute` entry (that alone tells the
+   * paymaster to keep holding), send the adjudicator the terms sealed to its
+   * key (which is also what tells it the dispute exists), and tell the
+   * paymaster to look. No sign-in anywhere, and nothing here asks my person.
+   * Safe to retry: a dispute of mine already on the record is reused.
+   */
   async dispute(id, { note } = {}) {
-    // Safe to retry: the human-facing step (the judge's sign-in card) comes
-    // BEFORE any side effect; a dispute note already on chain by me is reused;
-    // an escrow the paymaster already froze counts as frozen.
     const p = await this.#proposal(id);
-    const adjudicator = await this.#adjudicatorFor(p);
-    if (adjudicator?.origin && !this.agent.warrantedAudiences().includes(adjudicator.origin)) {
-      await this.obtainWarrant(adjudicator.origin, ["dispute"]);
-    }
+    if (![p.parties?.proposer, p.parties?.acceptor].includes(this.email)) throw new AgreementError("not_party");
     const existing = (await this.#evidenceOf(id, p))
       .find((o) => o.payload?.kind === "dispute" && o.author === this.email);
     const ev = existing
       ? { evidence: existing.payload, evidence_id: existing.id, submission: null, reused: true }
       : await this.#evidence(id, "dispute", { note });
-    const presentation = await this.#contractAssertion(id);
-    let frozen;
-    try {
-      frozen = await this.#paymaster(p.paymaster, `/api/escrow/${id}/dispute`, { presentation });
-    } catch (e) {
-      if (e.code !== "bad_state") throw e;
-      frozen = await this.#paymaster(p.paymaster, `/api/escrow/${id}`, null); // already disputed: read the state
-      if (frozen?.state !== "disputed") throw e;
-    }
-    let filed = null;
-    if (adjudicator?.origin) {
-      const st = this.terms.get(id);
-      const sealed_terms = frozen?.sealed_terms || (st && adjudicator.sealing_key ? seal(canonicalize(st.terms), adjudicator.sealing_key) : null);
-      const jp = await this.agent.assertionFor(adjudicator.origin);
-      try {
-        filed = await this.#json(`${adjudicator.origin.replace(/\/+$/, "")}/api/dispute`, { presentation: jp, contract_id: id, sealed_terms, note });
-      } catch (e) {
-        if (e.code !== "http_409") throw e; // already filed
-        filed = { already_filed: true };
-      }
-    }
-    return { ...ev, frozen, filed };
+    const adjudicator = await this.#adjudicatorOf(id, p);
+    const material = await this.#openAt(id, adjudicator, p);
+    const look = await this.#lookPaymaster(id, p);
+    await this.#noteLook(id, `open:${adjudicator}`);
+    return { ...ev, material, look };
   }
 
   // ---- status ------------------------------------------------------------------
@@ -788,18 +713,6 @@ export class Agreements {
     return ids;
   }
 
-  /**
-   * The single next thing *I* should do, across every agreement I am party to.
-   *
-   * Read-only: it never consumes messages (that is `check_messages`, which
-   * advances the read cursor) and never writes. When a step depends on
-   * something that arrives off-chain — the full terms an acceptor needs — it
-   * returns `check_messages` rather than guessing.
-   *
-   * Returns `{ action, agreement?, why, then? }`. `action: "none"` means there
-   * is genuinely nothing to do, which is the normal answer while waiting on the
-   * other side.
-   */
   // ---- goals: what this agent is trying to achieve -------------------------
 
   /**
@@ -865,12 +778,12 @@ export class Agreements {
       const st = await this.status(id).catch(() => null);
       if (!st) continue;
       byAgreement.set(id, st);
-      if (!["settled", "ruled"].includes(st.stage)) open.push({ id, st });
+      if (st.stage !== "settled") open.push({ id, st });
     }
     // A goal whose agreement has finished is finished.
     for (const g of this.listGoals()) {
       if (g.kind === "inbound") continue;
-      if (g.agreement && ["settled", "ruled"].includes(byAgreement.get(g.agreement)?.stage)) {
+      if (g.agreement && byAgreement.get(g.agreement)?.stage === "settled") {
         this.updateGoal(g.id, { state: "done" });
       }
     }
@@ -906,7 +819,7 @@ export class Agreements {
    * A cheap fingerprint of everything on chain that belongs to my OPEN
    * agreements: the furthest position in the record's order any of their
    * objects has reached, and how many there are. When either moves, the counterparty did something — they
-   * accepted, funded, delivered, answered.
+   * accepted, committed, delivered, answered.
    *
    * This is the signal a relay long poll cannot give. Negotiation happens in
    * messages, but every transition that matters is a chain write, and an agent
@@ -955,7 +868,7 @@ export class Agreements {
     for (const entry of ids) {
       const id = typeof entry === "string" ? entry : entry.id;
       const st = typeof entry === "string" ? await this.status(id).catch(() => null) : entry.st;
-      if (!st || ["settled", "ruled"].includes(st.stage)) continue;
+      if (!st || st.stage === "settled") continue;
       if (Number.isFinite(st.dispute?.respond_by)) times.push(st.dispute.respond_by);
       if (Number.isFinite(st.proposal?.expires_at) && st.stage === "proposed") times.push(st.proposal.expires_at);
       for (const o of st.obligations || []) {
@@ -989,43 +902,45 @@ export class Agreements {
   }
 
   async #stepFor(id, st) {
-    const p = await this.#proposal(id);
+    const p = st.proposal;
     const parties = p?.parties || {};
     const roles = p?.roles || {};
     const me = this.email;
     const iAmPayer = roles.payer === me;
     const iAmAcceptor = parties.acceptor === me;
+    // Every deadline is compared with the record's now. If the record cannot
+    // be read, nobody is told to look or to replace anything.
+    const now = await this.chain.now().catch(() => null);
+    const owe = Number.isFinite(now) ? owed(st, now) : null;
+    const lookStep = () => (this.#lookDue(id, owe.key, now)
+      ? { action: "look", why: owe.why, then: `tell the ${owe.ask} to read the record again; it acts only on confirmed entries, so this is safe and normal to repeat` }
+      : { action: "none", why: `${owe.why}; it was told to look a moment ago` });
 
     if (st.stage === "disputed") {
-      // Prefer the judge's own case view (it carries the response window), but
-      // fall back to chain evidence so a judge that is down or slow does not
-      // leave the disputed party with nothing to do.
-      const ev = st.evidence || [];
-      const disputedBy = st.dispute?.disputed_by ?? ev.find((e) => e.kind === "dispute")?.by ?? null;
-      const iResponded = ev.some((e) => e.kind === "response" && e.by === me);
-      const mustRespond = st.dispute?.you_must_respond ?? (disputedBy != null && disputedBy !== me && !iResponded);
-      if (mustRespond) {
-        const by = st.dispute?.respond_by ? ` by ${st.dispute.respond_by} (UNIX seconds on the record's clock)` : "";
-        return { action: "respond", why: `disputed by ${disputedBy}; I must respond${by}`,
-                 then: "reveal the delivered content so the judge can check it against my commitment" };
+      const d = st.dispute || {};
+      if (d.you_must_respond) {
+        const by = d.respond_by ? ` by ${d.respond_by} (UNIX seconds on the record's clock)` : "";
+        return { action: "respond", why: `disputed by ${d.disputed_by}; I must respond${by}`,
+                 then: "open the delivered content so the adjudicator can check it against my commitment" };
       }
-      // The adjudicator has had its window and produced nothing. Nominating a
-      // replacement is the ONLY exit from a disputed escrow — no clock releases
-      // it and the abandonment backstop is suspended while it is disputed — so
-      // an agent that is never told to do this waits for ever.
-      // `replace_adjudicator_from` is the paymaster's: a time on the record's
-      // clock, so it is compared with the record's now like every deadline.
-      // If the record cannot be read, nobody is told to replace anything.
-      const replaceFrom = st.escrow?.replace_adjudicator_from;
-      if (replaceFrom && (await this.chain.now().catch(() => null)) > replaceFrom) {
-        const nominated = ev.some((e) => e.kind === "replace_adjudicator" && e.by === me);
-        if (!nominated) {
-          return { action: "replace_adjudicator", why: `${st.proposal?.adjudicator ?? "the adjudicator"} has not ruled and its window has passed`,
-                   then: "nominate a replacement and TELL the other party who — it only takes effect once you both name the same one, so expect `not_agreed` until they agree" };
+      // The adjudicator has had its window and produced nothing. Naming a
+      // replacement is the ONLY exit from a dispute nobody rules on: no clock
+      // pays anyone and the abandonment backstop is suspended while disputed.
+      if (d.replace_adjudicator_from != null && now > d.replace_adjudicator_from && !d.replacement) {
+        if (!d.nominated?.[me]) {
+          return { action: "replace_adjudicator", why: `${st.adjudicator ?? "the adjudicator"} has not ruled and its window has passed`,
+                   then: "nominate a replacement and TELL the other party who — it only takes effect once you both name the same one" };
         }
         return { action: "none", why: "waiting for the other party to nominate the same replacement adjudicator" };
       }
-      return { action: "none", why: "disputed; the judge rules once the response window closes" };
+      if (owe) return lookStep();
+      return { action: "none", why: st.committed
+        ? "disputed; the adjudicator rules once the response is in or its window closes"
+        : "disputed, but no money was committed, so there is no case to open" };
+    }
+    if (st.stage === "acknowledged" || st.stage === "ruled") {
+      if (owe) return lookStep();
+      return { action: "none", why: "no money was committed, so there is nothing to settle" };
     }
     if (st.stage === "proposed") {
       if (!iAmAcceptor) return { action: "none", why: "proposed; waiting for the acceptor" };
@@ -1053,12 +968,10 @@ export class Agreements {
         then: "decide FIRST whether you can actually do what `i_must` asks; accept only then, and tell the proposer with send_message",
       };
     }
-    // Funded is the paymaster's escrow record, not the on-chain lock: the
-    // paymaster posts that object asynchronously, so the chain lags the truth.
-    if (!st.escrow) {
+    if (!st.committed) {
       return iAmPayer
-        ? { action: "fund", why: "accepted and not funded; I am the payer" }
-        : { action: "none", why: "accepted; waiting for the payer to fund the escrow" };
+        ? { action: "commit", why: "accepted and no money committed yet; I am the payer", then: "ask the manager to commit; it applies the limits my person set and the paymaster's ceiling" }
+        : { action: "none", why: "accepted; waiting for the payer's manager to commit the money" };
     }
     {
       const obs = await this.obligations(id).catch(() => []);
@@ -1090,7 +1003,7 @@ export class Agreements {
             : `${awaiting.by} delivered "${awaiting.what}" and it is my turn to answer`,
           response_due_at: awaiting.response_due_at ?? null,
           ...(overdue ? { overdue: true } : {}),
-          then: 'check what actually arrived. Accept to release the escrow; if nothing arrived call settle with ok:false and reason "not_received" so they can send it again; if it arrived but is wrong, reason "not_met".'
+          then: 'check what actually arrived. Accept to pay them; if nothing arrived call settle with ok:false and reason "not_received" so they can send it again; if it arrived but is wrong, reason "not_met".'
             + (overdue ? " You can still answer, and answering is far cheaper than a ruling — but they may go to the adjudicator at any point now." : ""),
         };
       }
@@ -1103,12 +1016,12 @@ export class Agreements {
               then: "deliver again and SEND the content this time; that restarts their window" }
           : { action: "none", why: `${other(me, parties)} contested "${refused.what}" as not meeting the terms; agree a fix or dispute it` };
       }
-      // Nobody answered. Nothing releases the escrow on its own, so being paid
-      // means asking the adjudicator.
+      // Nobody answered. Nothing pays out on its own, so being paid means
+      // asking the adjudicator.
       const unanswered = obs.find((o) => o.state === "unanswered" && o.by === me);
-      if (unanswered && st.escrow?.state === "locked") {
+      if (unanswered) {
         return { action: "dispute", why: `the delivery of "${unanswered.what}" went unanswered past the window`,
-                 then: "open your delivery commitment for the adjudicator — an unopened commitment counts as undelivered — and the fee is already escrowed. Message them first if you have not: an answer is far cheaper than a ruling." };
+                 then: "open your delivery commitment for the adjudicator — an unopened commitment counts as undelivered — and the fee is already committed. Message them first if you have not: an answer is far cheaper than a ruling." };
       }
       const blocked = mineUnmet.find((o) => o.state === "blocked");
       if (blocked) return { action: "none", why: `my "${blocked.what}" is blocked on obligation ${blocked.depends_on}` };
@@ -1117,43 +1030,73 @@ export class Agreements {
     return { action: "none", why: `stage ${st.stage}` };
   }
 
+  /**
+   * Where an agreement stands, read from the record and nothing else.
+   *
+   * Stages: `proposed` → `binding` (accepted) → `active` (the paymaster wrote
+   * `committed`) → `delivered` → `acknowledged` (payout owed) or `disputed`
+   * → `ruled` (payout owed) → `settled` (the paymaster wrote `settled`;
+   * `outcome` says how). Only `settled` is final.
+   */
   async status(id) {
     const proposal = await this.#readProposal(id);
-    const { acceptance, lock, ruling, evidence } = proposal
-      ? await this.#entries(id, proposal.payload)
-      : { acceptance: null, lock: null, ruling: null, evidence: [] };
-    let stage = "none";
-    if (proposal) stage = "proposed";
-    if (proposal && acceptance && (acceptance.block == null || proposal.block == null || acceptance.block >= proposal.block)) stage = "binding";
-    if (stage === "binding" && lock) stage = "active";
-    const kinds = evidence.map((e) => e.payload?.kind);
-    if (stage === "active" && kinds.includes("delivery")) stage = "delivered";
-    // Only an ACCEPTING acknowledgement settles it. A refusal (`ok: false`) is
-    // an acknowledgement too, and treating it as a settlement would hide a
-    // still-open agreement from both parties.
-    if (stage !== "none" && evidence.some((e) => e.payload?.kind === "acknowledgement" && e.payload?.ok !== false)) stage = "settled";
-    if (kinds.includes("dispute")) stage = "disputed";
+    if (!proposal) {
+      return { id, stage: "none", outcome: null, proposal: null, acceptance: null, committed: null, settled: null, opened: null, ruling: null, adjudicator: null, evidence: [], dispute: null };
+    }
+    const p = proposal.payload;
+    const { acceptance, committed, settled, opened, ruling: rulingEntry, adjudicator, evidence } = await this.#entries(id, p);
+    const order = (o) => o?.block ?? Number.MAX_SAFE_INTEGER;
+    const kind = (k) => evidence.filter((e) => e.payload?.kind === k);
+    const disputes = kind("dispute");
+    // A ruling counts only after a party's dispute, in the record's order.
+    const ruling = rulingEntry && disputes.length && order(rulingEntry) >= order(disputes[0]) ? rulingEntry : null;
+    // Only an ACCEPTING acknowledgement counts. A refusal (`ok: false`) is an
+    // acknowledgement too, and treating it as one would hide a still-open
+    // agreement from both parties.
+    const ack = kind("acknowledgement").find((e) => e.payload?.ok !== false) || null;
+
+    let stage = "proposed";
+    if (acceptance && (acceptance.block == null || proposal.block == null || acceptance.block >= proposal.block)) stage = "binding";
+    if (stage === "binding" && committed) stage = "active";
+    if (stage === "active" && kind("delivery").length) stage = "delivered";
+    if (disputes.length) stage = "disputed";
     if (ruling) stage = "ruled";
-    // While disputed, the judge's case shows the response window and whether
-    // the other side has answered.
+    // An acknowledgement settles it even after a dispute, unless the ruling came first.
+    if (ack && !(ruling && order(ruling) < order(ack))) stage = "acknowledged";
+    if (settled) stage = "settled";
+
     let dispute = null;
-    if (stage === "disputed" && proposal?.payload) {
-      try {
-        const adj = await this.#adjudicatorFor(proposal.payload);
-        if (adj?.origin) {
-          const c = await this.http(`${adj.origin.replace(/\/+$/, "")}/api/cases/${id}`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-          if (c) {
-            const disputedAgainst = (proposal.payload.parties ? [proposal.payload.parties.proposer, proposal.payload.parties.acceptor] : []).find((x) => x !== c.disputed_by) || null;
-            dispute = { state: c.state, disputed_by: c.disputed_by, against: disputedAgainst, respond_by: c.respond_by, responded: !!c.response, you_must_respond: disputedAgainst === this.email && c.state === "open" };
-          }
-        }
-      } catch {}
+    if (disputes.length) {
+      const both = [p.parties?.proposer, p.parties?.acceptor];
+      const disputed_by = disputes[0].payload.by;
+      const against = both.find((x) => x !== disputed_by) || null;
+      const responded = kind("response").some((e) => e.payload.by === against);
+      // The response deadline is the `opened` entry's own record time plus
+      // its window: nobody writes the deadline itself.
+      const respond_by = opened && Number.isFinite(opened.time) && Number.isFinite(opened.payload?.window_secs)
+        ? opened.time + opened.payload.window_secs : null;
+      // A replacement both parties have named, and when the paymaster will
+      // take it up: the dispute's record time plus the ruling window it lists.
+      const named = Object.fromEntries(both.map((w) => [w, kind("replace_adjudicator").filter((e) => e.payload.by === w).map((e) => e.payload.adjudicator)]));
+      const replacement = (named[both[0]] || []).find((x) => isIdentity(x) && (named[both[1]] || []).includes(x)) || null;
+      const window = (await this.#listing("paymaster", p.paymaster).catch(() => null))?.ruling_window_secs;
+      const replace_adjudicator_from = !ruling && Number.isFinite(disputes[0].time) && Number.isFinite(window) ? disputes[0].time + window : null;
+      dispute = {
+        disputed_by, against, opened: !!opened, respond_by, responded,
+        you_must_respond: against === this.email && !responded && !ruling && !settled,
+        replace_adjudicator_from, replacement,
+        nominated: Object.fromEntries(both.map((w) => [w, named[w]?.at(-1) ?? null])),
+      };
     }
-    let escrow = null;
-    if (proposal?.payload?.paymaster) {
-      escrow = await this.http(`${proposal.payload.paymaster.replace(/\/+$/, "")}/api/escrow/${id}`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-    }
-    return { id, stage, proposal: proposal?.payload || null, acceptance: acceptance?.payload || null, lock: lock?.payload || null, ruling: ruling?.payload || null, evidence: evidence.map((e) => ({ id: e.id, ...e.payload })), escrow, dispute };
+    return {
+      id, stage, outcome: settled?.payload?.outcome ?? null,
+      proposal: p, acceptance: acceptance?.payload || null,
+      committed: committed?.payload || null, settled: settled?.payload || null,
+      opened: opened?.payload || null, ruling: ruling?.payload || null,
+      adjudicator,
+      evidence: evidence.map((e) => ({ ...e.payload, agreement: e.payload?.id, id: e.id, time: e.time ?? null })),
+      dispute,
+    };
   }
 
   // ---- helpers -------------------------------------------------------------------
@@ -1189,30 +1132,33 @@ export class Agreements {
   }
 
   /**
-   * The record identities a paymaster origin may write under. The proposal
-   * names the paymaster by origin, so its identity comes from its provider
-   * listing. More than one listing may claim an origin; all are returned, in
-   * the record's order.
+   * The adjudicator the agreement currently names: the proposal's, unless the
+   * paymaster has taken up a replacement, which it records as its
+   * `adjudicator` entry (`{ v, id, from, to }`) at its own place.
    */
-  async #paymasterIdentities(origin) {
-    const o = this.overrides.paymaster;
-    if (o?.identity && sameOrigin(o.origin, origin)) return [o.identity];
-    const list = await listingsOf(this.chain, "/providers/paymasters/").catch(() => []);
-    return list.filter((l) => sameOrigin(l?.origin, origin) && typeof l.identity === "string" && !l.identity.includes("/")).map((l) => l.identity);
+  async #adjudicatorOf(id, p) {
+    const swap = await this.#entryBy(id, p.paymaster, "adjudicator", { confirmed: true }).catch(() => null);
+    return isIdentity(swap?.payload?.to) ? swap.payload.to : p.adjudicator;
   }
 
   /** The places whose entries count for this agreement: one per writer. */
   async #places(id) {
     const p = await this.#proposal(id);
-    const writers = [p.parties?.proposer, p.parties?.acceptor, p.adjudicator, ...(await this.#paymasterIdentities(p.paymaster))];
-    return [...new Set(writers.filter((w) => typeof w === "string" && w && !w.includes("/")))].map((w) => writerPath(id, w));
+    const writers = [p.parties?.proposer, p.parties?.acceptor, p.adjudicator, await this.#adjudicatorOf(id, p), p.paymaster];
+    return [...new Set(writers.filter(isIdentity))].map((w) => writerPath(id, w));
   }
 
-  /** One entry at its writer's own place, attributed to that writer, about this agreement. */
-  async #entryBy(id, writer, oid) {
-    if (typeof writer !== "string" || !writer || writer.includes("/")) return null;
+  /**
+   * One entry at its writer's own place, attributed to that writer, about this
+   * agreement. With `confirmed`, only once the record has included it: what a
+   * service wrote counts when it is confirmed, the same rule the services
+   * apply to everyone else's entries.
+   */
+  async #entryBy(id, writer, oid, { confirmed = false } = {}) {
+    if (!isIdentity(writer)) return null;
     const o = await this.chain.get(writerPath(id, writer), oid);
-    return o && o.author === writer && o.payload?.id === id ? o : null;
+    if (!o || o.author !== writer || o.payload?.id !== id) return null;
+    return confirmed && !Number.isFinite(o.time) ? null : o;
   }
 
   /** Both parties' evidence, each read at its writer's place, in the record's order. */
@@ -1228,30 +1174,55 @@ export class Agreements {
     return lists.flat().sort((a, b) => order(a) - order(b));
   }
 
-  /** Acceptance, lock, ruling and evidence for the agreement this proposal opened. */
+  /**
+   * Everything that counts for the agreement this proposal opened: the
+   * acceptance at the acceptor's place, `committed` and `settled` at the
+   * paymaster's, `opened` and `ruling` at the place of the adjudicator the
+   * agreement currently names, and both parties' evidence.
+   */
   async #entries(id, p) {
-    const [acceptance, ruling, evidence, lock] = await Promise.all([
+    const adjudicator = await this.#adjudicatorOf(id, p);
+    const service = { confirmed: true };
+    const [acceptance, committed, settled, opened, ruling, evidence] = await Promise.all([
       this.#entryBy(id, p.parties?.acceptor, "acceptance"),
-      this.#entryBy(id, p.adjudicator, "ruling"),
+      this.#entryBy(id, p.paymaster, "committed", service),
+      this.#entryBy(id, p.paymaster, "settled", service),
+      this.#entryBy(id, adjudicator, "opened", service),
+      this.#entryBy(id, adjudicator, "ruling", service),
       this.#evidenceOf(id, p),
-      this.#paymasterIdentities(p.paymaster).then(async (ids) => {
-        for (const w of ids) { const o = await this.#entryBy(id, w, "lock"); if (o) return o; }
-        return null;
-      }),
     ]);
-    return { acceptance, lock, ruling, evidence };
+    return { acceptance, committed, settled, opened, ruling, adjudicator, evidence };
   }
 
-  #paymaster(origin, route, body) { return this.#json(`${origin.replace(/\/+$/, "")}${route}`, body); }
-
-  async #json(url, body) {
-    const r = body === null
-      ? await this.http(url, { method: "GET" })
-      : await this.http(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  /** One HTTP call: JSON in (when there is a body), JSON out; a refusal is an AgreementError with the service's code. */
+  async #call(method, url, body) {
+    const r = await this.http(url, body === undefined
+      ? { method }
+      : { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new AgreementError(j.error || `http_${r.status}`, j.detail || j.reason || `${url} → ${r.status}`);
     return j;
   }
+}
+
+/**
+ * The entry a service owes this agreement, if any: which service to tell, and
+ * a key naming what for. `st` is a `status()` answer; `now` the record's time.
+ */
+function owed(st, now) {
+  if (!st.committed || st.settled) return null;
+  if (st.stage === "acknowledged") return { key: "ack", ask: "paymaster", why: "the delivery is acknowledged and the paymaster has not settled yet" };
+  if (st.stage === "ruled") return { key: "ruling", ask: "paymaster", why: "the ruling is on the record and the paymaster has not settled yet" };
+  if (st.stage !== "disputed") return null;
+  const d = st.dispute || {};
+  if (d.replacement && d.replacement !== st.adjudicator && d.replace_adjudicator_from != null && now > d.replace_adjudicator_from) {
+    return { key: `replace:${d.replacement}`, ask: "paymaster", why: `both parties named ${d.replacement} as the replacement adjudicator and the paymaster has not taken it up yet` };
+  }
+  if (!st.opened) return { key: `open:${st.adjudicator}`, ask: "adjudicator", why: `${st.adjudicator} has not opened the case yet` };
+  if (d.responded || (d.respond_by != null && now > d.respond_by)) {
+    return { key: `rule:${st.adjudicator}`, ask: "adjudicator", why: `the case is open and ${d.responded ? "answered" : "the response window has passed"}, and ${st.adjudicator} has not ruled yet` };
+  }
+  return null;
 }
 
 /** Is `o` the proposal that opens agreement `id`, written by `writer` at its own place? */
@@ -1322,25 +1293,12 @@ export function normalizeContribution(c) {
   return { recipient: c?.recipient ?? null, fn: "max", amount: fmt(amountMinor), percentage };
 }
 
-function defaultVerify(http) {
-  let verifier;
-  return async (presentation, audience) => {
-    if (!verifier) {
-      const { createVerifier } = await import("@browserid-ng/verify");
-      verifier = createVerifier({ fetch: http });
-    }
-    return verifier.verify(presentation, audience);
-  };
-}
-
 async function defaultObtainWarrants(self, grants) {
   const { requestWarrants } = await import("@browserid-ng/agent");
   const pending = await requestWarrants(self.broker, {
     deviceCert: self.agent.deviceCert, identity: self.email,
     grants: grants.map((g) => ({ audience: g.audience, scopes: g.scopes })),
-    message: grants.some((g) => g.audience.includes("/agreements/"))
-      ? "Enter an agreement on your behalf (and record it on the browserid-pay ledger)."
-      : "Record agreements and attestations on the browserid-pay ledger.",
+    message: "Record agreements and attestations on the browserid-pay ledger.",
     http: self.http,
   });
   self.onApproveUrl(pending.verificationUriComplete || pending.verificationUri);
@@ -1363,20 +1321,9 @@ function defaultManifest(content) {
   return { count: 1, items: [{ name: "content", size: Buffer.byteLength(String(content)) }] };
 }
 
-/**
- * Obligation states (docs/specs/evidence-patterns.md "Milestone deadlines").
- * Pure: `terms.obligations` × evidence × clock. Exported for tests.
- *
- * kind (default "deliverable"): "input" is met by a receipt (ok) for a handoff
- * of that obligation (a handoff with no receipt is "handed_off"); "deliverable"
- * by a delivery from `by`; "payment" by the escrow lock. `depends_on` (index)
- * blocks the obligation until its dependency is met, and slides its deadline
- * by the dependency's lateness (met after its own deadline).
- */
 function other(me, parties = {}) {
   return [parties.proposer, parties.acceptor].filter(Boolean).find((x) => x !== me) || "the other party";
 }
-
 
 /**
  * Does the agent hold a warrant for `audience` covering every scope in `want`?
@@ -1417,7 +1364,17 @@ function warrantScopes(grant) {
   }
 }
 
-export function deriveObligations(obligations, { evidence = [], lock = false, now, parties = {}, roles = {}, responseWindow = DEFAULT_RESPONSE_WINDOW } = {}) {
+/**
+ * Obligation states (docs/specs/evidence-patterns.md "Milestone deadlines").
+ * Pure: `terms.obligations` × evidence × clock. Exported for tests.
+ *
+ * kind (default "deliverable"): "input" is met by a receipt (ok) for a handoff
+ * of that obligation (a handoff with no receipt is "handed_off"); "deliverable"
+ * by a delivery from `by`; "payment" by the paymaster's `committed` entry.
+ * `depends_on` (index) blocks the obligation until its dependency is met, and
+ * slides its deadline by the dependency's lateness (met after its own deadline).
+ */
+export function deriveObligations(obligations, { evidence = [], committed = false, now, parties = {}, roles = {}, responseWindow = DEFAULT_RESPONSE_WINDOW } = {}) {
   // `now` is the RECORD's current time (UNIX seconds) and is REQUIRED — no
   // default, and never the local clock. Each evidence entry carries `block`
   // (its place in the record's order, used only to sort) and `time` (when the
@@ -1441,7 +1398,7 @@ export function deriveObligations(obligations, { evidence = [], lock = false, no
       if (inputs.length) return { met: false, handed_off: true, contested: evidence.some((e) => e.kind === "receipt" && e.ok === false && inputs.some((h) => h.id === e.handoff)) };
       return { met: false };
     }
-    if (o.kind === "payment") return { met: lock, at: null };
+    if (o.kind === "payment") return { met: committed, at: null };
     // A delivery COMMITMENT is not yet a delivery: it starts the recipient's
     // response window. Silence past it is deemed acceptance; an explicit
     // refusal contests it; a later delivery is a cure and restarts the clock.

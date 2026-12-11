@@ -1,0 +1,109 @@
+//! Reading one agreement from the record, the way the adjudicator trusts it.
+//!
+//! Only entries that have landed count (confirmed, with the record's time),
+//! each read at its writer's own path and attributed to that writer, and
+//! (all but the proposal) naming the agreement's id in their payload.
+
+use anyhow::Result;
+use chain::agreement as agr;
+use chain::{ChainReader, ObjectView};
+use serde_json::Value;
+
+/// An agreement's proposal and who it names.
+pub struct Agreement {
+    pub proposal: Value,
+    pub proposer: String,
+    pub acceptor: String,
+    /// The paymaster's record identity, from the proposal.
+    pub paymaster: String,
+    /// The adjudicator the agreement currently names: the one in the
+    /// paymaster's `adjudicator` entry when it has replaced the original,
+    /// else the proposal's.
+    pub adjudicator: String,
+    /// The acceptor's acceptance has landed.
+    pub accepted: bool,
+}
+
+impl Agreement {
+    /// A public proposal carries its terms in the open.
+    pub fn public(&self) -> bool {
+        self.proposal["mode"].as_str() == Some("public")
+    }
+    pub fn other_party(&self, who: &str) -> &str {
+        if who == self.proposer { &self.acceptor } else { &self.proposer }
+    }
+}
+
+/// The entry has landed: it is confirmed and the record gave it a time.
+pub fn landed(o: &ObjectView) -> bool {
+    o.confirmed && o.time.is_some()
+}
+
+fn names(o: &ObjectView, id: &str) -> bool {
+    o.value["id"].as_str() == Some(id)
+}
+
+/// An identity usable as one path segment.
+fn segment(s: &&str) -> bool {
+    !s.is_empty() && !s.contains('/')
+}
+
+/// The agreement `id`, or `None` while the record has no landed proposal for
+/// it (or one that names no acceptor or paymaster).
+pub async fn read(reader: &dyn ChainReader, id: &str) -> Result<Option<Agreement>> {
+    let Some(p) = agr::find_proposal(reader, id).await?.filter(landed) else { return Ok(None) };
+    let v = p.value;
+    let s = |ptr: &str| v.pointer(ptr).and_then(|x| x.as_str()).filter(segment).map(String::from);
+    let (Some(proposer), Some(acceptor), Some(paymaster)) = (s("/parties/proposer"), s("/parties/acceptor"), s("/paymaster")) else {
+        return Ok(None);
+    };
+    let accepted = agr::read_entry(reader, id, &acceptor, "acceptance").await?.is_some_and(|o| landed(&o) && names(&o, id));
+    let replacement = agr::read_entry(reader, id, &paymaster, "adjudicator")
+        .await?
+        .filter(|o| landed(o) && names(o, id))
+        .and_then(|o| o.value["to"].as_str().map(String::from));
+    let adjudicator = replacement.or_else(|| s("/adjudicator")).unwrap_or_default();
+    Ok(Some(Agreement { proposal: v, proposer, acceptor, paymaster, adjudicator, accepted }))
+}
+
+/// The paymaster the proposal names has written `committed`.
+pub async fn committed(reader: &dyn ChainReader, id: &str, a: &Agreement) -> Result<bool> {
+    Ok(agr::read_entry(reader, id, &a.paymaster, "committed").await?.is_some_and(|o| landed(&o) && names(&o, id)))
+}
+
+/// Both parties' evidence in the record's order, read through the record's
+/// time `through`: each entry names the agreement and, as `by`, its own
+/// writer. Entries that have not landed stay in, last and unconfirmed, as
+/// the model is told how to read them; they never open a case or trigger a
+/// ruling.
+pub async fn evidence(reader: &dyn ChainReader, id: &str, a: &Agreement, through: i64) -> Result<Vec<ObjectView>> {
+    let all = agr::read_evidence(reader, id, &[&a.proposer, &a.acceptor]).await?;
+    Ok(all
+        .into_iter()
+        .filter(|o| names(o, id) && o.value["by"].as_str() == Some(o.creator.as_str()))
+        .filter(|o| !o.confirmed || o.time.is_some_and(|t| t <= through))
+        .collect())
+}
+
+/// The first landed entry of `kind`, by `by` when given.
+pub fn first<'a>(evidence: &'a [ObjectView], kind: &str, by: Option<&str>) -> Option<&'a ObjectView> {
+    evidence.iter().find(|o| landed(o) && o.value["kind"].as_str() == Some(kind) && by.map_or(true, |b| o.creator == b))
+}
+
+/// Landed `delivery` and `handoff` entries: the ones that carry a commitment
+/// somebody can open.
+pub fn openable(evidence: &[ObjectView]) -> impl Iterator<Item = (&ObjectView, &str)> {
+    evidence.iter().filter(|o| landed(o) && matches!(o.value["kind"].as_str(), Some("delivery" | "handoff"))).filter_map(|o| {
+        let c = o.value["commitment"].as_str()?;
+        Some((o, c))
+    })
+}
+
+/// The origin in a paymaster's listing, read by identity.
+pub async fn paymaster_origin(reader: &dyn ChainReader, identity: &str) -> Result<Option<String>> {
+    let listing = reader.get_object(&chain::listing_path("paymasters", identity), chain::LISTING_ID).await?;
+    Ok(listing
+        .filter(|o| landed(o) && o.creator == identity && o.value["identity"].as_str() == Some(identity))
+        .and_then(|o| o.value["origin"].as_str().map(|s| s.trim_end_matches('/').to_string()))
+        .filter(|o| o.starts_with("https://") || o.starts_with("http://")))
+}

@@ -1,22 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Agreements, MemoryChain, deriveObligations, contentCommitment, generateSealingKey } from "../index.mjs";
-import { FakeAgent, fakeVerify, fakeServers } from "./fakes.mjs";
+import { deriveObligations, contentCommitment } from "../index.mjs";
+import { fakeWorld } from "./fakes.mjs";
 
-const REPO = "sbo+raw://avail:turing:506/";
 
-function world(servers) {
-  const chain = new MemoryChain();
-  const judgeKey = generateSealingKey();
-  chain.put("/sys/", "contribution", { recipient: "fund@dsp.fyi", suggested_percentage: 1.0 });
-  chain.put("/providers/paymasters/escrow@dsp.fyi/", "listing", { v: 1, identity: "escrow@dsp.fyi", origin: servers.origin, price: { amount: "0.50", currency: "USD" } });
-  chain.put("/providers/adjudicators/judge@dsp.fyi/", "listing", { v: 1, identity: "judge@dsp.fyi", origin: servers.origin, price: { amount: "5.00", currency: "USD" }, sealing_key: judgeKey.publicKey });
-  const mk = (email) => {
-    const agent = new FakeAgent(email);
-    return { agent, sdk: new Agreements({ agent, chain, repo: REPO, verify: fakeVerify, obtainWarrants: agent.obtainAll, http: fetch }) };
-  };
-  return { chain, alice: mk("alice@x.test"), bob: mk("bob@y.test") };
-}
+const world = () => fakeWorld();
 
 // Deadlines are times on the record's clock (UNIX seconds). These are far
 // enough ahead that nothing in the test can reach them — the test is about state transitions, not lateness.
@@ -31,9 +19,8 @@ const TERMS = {
 };
 
 test("handoff → receipt verifies the hash; obligations move blocked → pending → met", async () => {
-  const servers = await fakeServers();
+  const w = await world();
   try {
-    const w = world(servers);
     const p = await w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test" });
     await w.bob.sdk.accept(p.id, p.terms);
 
@@ -67,7 +54,7 @@ test("handoff → receipt verifies the hash; obligations move blocked → pendin
     await assert.rejects(w.bob.sdk.acknowledgeReceipt(p.id, { handoff_id: "ev_nope", content: papers }), /no_handoff/);
     await assert.rejects(w.bob.sdk.acknowledgeReceipt(p.id, { handoff_id: h.evidence_id }), /bad_request/);
   } finally {
-    await servers.close();
+    await w.close();
   }
 });
 
@@ -82,7 +69,7 @@ test("deriveObligations: lateness, sliding deadlines, dispute rights", () => {
   ];
   const parties = { proposer: "a", acceptor: "b" };
   // Nothing happened, past every deadline: a is late on inputs; b is blocked, not late; payment late.
-  let s = deriveObligations(obligations, { evidence: [], lock: false, now: 3000, parties });
+  let s = deriveObligations(obligations, { evidence: [], committed: false, now: 3000, parties });
   assert.deepEqual(s.map((o) => o.state), ["late", "blocked", "late"]);
   assert.equal(s[0].dispute_right, "b", "the party let down holds the dispute right");
   assert.equal(s[1].dispute_right, null);
@@ -91,14 +78,14 @@ test("deriveObligations: lateness, sliding deadlines, dispute rights", () => {
     { id: "h1", kind: "handoff", by: "a", block: 1400, time: 1400, obligation: 0, commitment: "sha256:x" },
     { id: "r1", kind: "receipt", by: "b", block: 1500, time: 1500, handoff: "h1", ok: true, obligation: 0 },
   ];
-  s = deriveObligations(obligations, { evidence: ev, lock: true, now: 2200, parties });
+  s = deriveObligations(obligations, { evidence: ev, committed: true, now: 2200, parties });
   assert.deepEqual(s.map((o) => o.state), ["met", "pending", "met"]);
   assert.equal(s[1].effective_deadline_at, 2500);
-  s = deriveObligations(obligations, { evidence: ev, lock: true, now: 2600, parties });
+  s = deriveObligations(obligations, { evidence: ev, committed: true, now: 2600, parties });
   assert.equal(s[1].state, "late");
   assert.equal(s[1].dispute_right, "a");
   // A contested receipt.
-  s = deriveObligations(obligations, { evidence: [ev[0], { ...ev[1], id: "r2", ok: false, reason: "wrong files" }], lock: true, now: 1600, parties });
+  s = deriveObligations(obligations, { evidence: [ev[0], { ...ev[1], id: "r2", ok: false, reason: "wrong files" }], committed: true, now: 1600, parties });
   assert.equal(s[0].state, "contested");
   assert.equal(s[0].dispute_right, "b");
   // Untyped obligations are still deliverables, and a delivery no longer
@@ -238,23 +225,23 @@ test("one delivery answers ONE milestone, not every deliverable the party owes",
   const parties = { proposer: "alice", acceptor: "carl" };
   const first = [{ id: "d1", kind: "delivery", by: "carl", block: 1900, time: 1900, commitment: "sha256:a" }];
 
-  let s = deriveObligations(obligations, { evidence: first, lock: true, now: 1950, parties });
+  let s = deriveObligations(obligations, { evidence: first, committed: true, now: 1950, parties });
   assert.equal(s[0].state, "delivered", "the first milestone is answered");
   assert.equal(s[1].state, "pending", "the final mark is NOT delivered by someone else's commitment");
 
   // Accepting milestone 1 must not carry milestone 2 with it.
   const acked = [...first, { id: "e1", kind: "acknowledgement", by: "alice", block: 1960, time: 1960, ok: true }];
-  s = deriveObligations(obligations, { evidence: acked, lock: true, now: 1970, parties });
+  s = deriveObligations(obligations, { evidence: acked, committed: true, now: 1970, parties });
   assert.equal(s[0].state, "met");
   assert.equal(s[1].state, "pending", "the final mark is still owed after the first is accepted");
 
   // Tagging is what the ledger reads; the note is prose.
   const tagged = [...acked, { id: "d2", kind: "delivery", by: "carl", block: 3900, time: 3900, obligation: 1, commitment: "sha256:b" }];
-  s = deriveObligations(obligations, { evidence: tagged, lock: true, now: 3950, parties });
+  s = deriveObligations(obligations, { evidence: tagged, committed: true, now: 3950, parties });
   assert.deepEqual(s.map((o) => o.state), ["met", "delivered"]);
 
   // A single-deliverable agreement is untouched: no tag needed, no change.
   const one = [{ by: "carl", what: "the logo", deadline_at: 2000, kind: "deliverable" }];
-  s = deriveObligations(one, { evidence: first, lock: true, now: 1950, parties });
+  s = deriveObligations(one, { evidence: first, committed: true, now: 1950, parties });
   assert.equal(s[0].state, "delivered");
 });

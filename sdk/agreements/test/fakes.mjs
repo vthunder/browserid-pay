@@ -1,55 +1,72 @@
 // Test doubles: a fake agent (ML-DSA keys, self-made "presentations" that
-// carry the identity in a parseable warrant), a fake verifier that reads
-// them back, and in-process paymaster + judge HTTP servers.
+// carry the identity in a parseable warrant), a fake verifier that reads them
+// back, and in-process stand-ins for the paymaster, the adjudicator and the
+// manager. Each stand-in serves the routes of docs/specs/agreement-v1.md with
+// the same bodies, answers and refusal codes, and reads and writes the same
+// MemoryChain the agents use, so a test meets what the real services give.
 import { createServer } from "node:http";
+import { randomBytes } from "node:crypto";
 import { KeyPair } from "@browserid-ng/agent";
-import { agreementId } from "../index.mjs";
+import {
+  Agreements, MemoryChain, agreementId, isAgreementId, writerPath, evidencePath, totalOf,
+  commitment, combineParts, termsParts, termsCommitment, contentCommitment, generateSealingKey, open,
+} from "../index.mjs";
+
+export const REPO = "sbo+raw://avail:turing:506/";
+export const PAYMASTER = "escrow@dsp.fyi", JUDGE = "judge@dsp.fyi", MANAGER = "manager@dsp.fyi", FUND = "fund@dsp.fyi";
 
 const b64uJson = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const jwsLike = (claims) => `${b64uJson({ alg: "ML-DSA-44" })}.${b64uJson(claims)}.sig`;
+const minor = (s) => { const [a, b = ""] = String(s).split("."); return Number(a) * 100 + Number(b.padEnd(2, "0")); };
 
-/** Looks like a DeviceAgent to the SDK. `grants` are recorded so tests can
- *  assert what the human would have been asked to sign. */
+/** A four-part presentation in the fakes' own format: only the warrant says anything. */
+export function fakePresentation({ grantor, grantee, audience, scopes }) {
+  const warrant = jwsLike({ typ: "browserid-warrant-v2", grantor, grantee, audience, scopes });
+  return `${jwsLike({ typ: "access" })}~${jwsLike({ aud: audience })}~${warrant}~${jwsLike({ typ: "config" })}`;
+}
+
+/**
+ * Looks like a DeviceAgent to the SDK. `person` is whose grants the agent
+ * acts under (default: itself). Every ask is recorded, so a test can assert
+ * what the person would have been shown.
+ */
 export class FakeAgent {
-  constructor(email) {
+  constructor(email, { person } = {}) {
     this.email = email;
+    this.person = person || email;
     this.deviceCert = jwsLike({ typ: "browserid-device-cert-v1", identities: [email] });
-    this.grants = new Map(); // audience -> scopes
-    this.requested = [];
+    this.grants = new Map(); // audience -> { scopes, grantor }
     this.cards = []; // one entry per consent card (bundled grants)
   }
   warrantedAudiences() { return [...this.grants.keys()]; }
   /** Mirrors DeviceAgent: the raw `warrant~config_cert` per audience, which is
    *  all the SDK has to read held scopes from. */
   storedGrants() {
-    return [...this.grants.entries()].map(([audience, scopes]) => ({
+    return [...this.grants.entries()].map(([audience, g]) => ({
       audience,
-      grant: `${jwsLike({ typ: "browserid-warrant-v2", audience, scopes })}~${jwsLike({ typ: "config" })}`,
+      grant: `${jwsLike({ typ: "browserid-warrant-v2", audience, scopes: g.scopes })}~${jwsLike({ typ: "config" })}`,
     }));
   }
-  addGrant(pair) {
-    const claims = JSON.parse(Buffer.from(pair.split("~")[0].split(".")[1], "base64url").toString());
-    this.grants.set(claims.audience, claims.scopes);
-  }
-  grant(audience, scopes) { this.grants.set(audience, scopes); }
+  grant(audience, scopes, grantor = this.person) { this.grants.set(audience, { scopes, grantor }); }
   #presentation(audience) {
-    const scopes = this.grants.get(audience);
-    if (!scopes) { const e = new Error(`no warrant for ${audience}`); e.name = "NoWarrantError"; throw e; }
-    const warrant = jwsLike({ typ: "browserid-warrant-v2", grantor: this.email, grantee: this.email, audience, scopes });
-    return `${jwsLike({ typ: "access" })}~${jwsLike({ aud: audience })}~${warrant}~${jwsLike({ typ: "config" })}`;
+    const g = this.grants.get(audience);
+    if (!g) { const e = new Error(`no warrant for ${audience}`); e.name = "NoWarrantError"; throw e; }
+    return fakePresentation({ grantor: g.grantor, grantee: this.email, audience, scopes: g.scopes });
   }
   async assertionFor(audience) { return this.#presentation(audience); }
   async assertionWithAccessKey(audience) {
     const accessKey = KeyPair.generate();
     return { presentation: this.#presentation(audience), accessKey, accessCert: "cert" };
   }
-  /** obtainWarrant hook: auto-approve, record the ask. */
-  obtain = async (audience, scopes) => { this.requested.push({ audience, scopes }); this.grants.set(audience, scopes); };
-  /** obtainWarrants hook: ONE card carrying every grant; auto-approve, record the card. */
-  obtainAll = async (grants) => { this.cards.push(grants); for (const g of grants) this.grants.set(g.audience, g.scopes); };
+  /** obtainWarrants hook: ONE card carrying every grant; auto-approve, record the card.
+   *  A `self` ask is the agent signing in as itself: nobody's grant is behind it. */
+  obtainAll = async (grants) => {
+    this.cards.push(grants);
+    for (const g of grants) this.grant(g.audience, g.scopes, g.self ? this.email : this.person);
+  };
 }
 
-/** Reads the fake presentation back: identity + scopes from its warrant. */
+/** Reads the fake presentation back: `email` is the grantor, `grantee` the acting identity. */
 export async function fakeVerify(presentation, audience) {
   try {
     const w = JSON.parse(Buffer.from(presentation.split("~")[2].split(".")[1], "base64url").toString());
@@ -58,53 +75,349 @@ export async function fakeVerify(presentation, audience) {
   } catch (e) { return { ok: false, reason: String(e) }; }
 }
 
-/** Minimal paymaster + judge in one process; records calls. */
-export async function fakeServers() {
-  const view = {};
+// ---- plumbing ------------------------------------------------------------------
+
+/** One HTTP listener. `handle(req)` gets `{ method, path, query, body, form }` and returns `[status, json]` or `[status, html, "text/html"]`. */
+async function listen(handle) {
   const calls = [];
-  const escrows = new Map();
   const srv = createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
-    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
-    calls.push({ method: req.method, url: req.url, body });
-    const json = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
-    let m;
-    // The acceptor registers which account its earnings belong to; the real
-    // paymaster keeps the mapping so it can pay a payee who is offline.
-    if (req.url === "/api/escrow/register") return json(200, { registered: true });
-    if (req.url === "/api/escrow/lock") {
-      // The proposal carries no id: the id is its hash.
-      const id = agreementId(body.proposal);
-      escrows.set(id, { id, state: "locked", sealed_terms: body.sealed_terms, price: body.money?.price });
-      return json(200, { lock: { v: 1, id, locked_at: 1 }, state: "locked" });
-    }
-    if ((m = /^\/api\/escrow\/([^/]+)\/(acknowledge|dispute)$/.exec(req.url))) {
-      const e = escrows.get(m[1]);
-      if (!e) return json(404, { error: "unknown_escrow" });
-      e.state = m[2] === "acknowledge" ? "released" : "disputed";
-      return json(200, { state: e.state, sealed_terms: e.sealed_terms });
-    }
-    if ((m = /^\/api\/escrow\/([^/]+)\/adjudicator$/.exec(req.url))) {
-      // The real paymaster refuses until both parties have nominated the same
-      // identity; the stub just accepts, since the agreement rule is tested in
-      // the paymaster, not here.
-      return json(200, { escrow: escrows.get(m[1]) ?? null });
-    }
-    if ((m = /^\/api\/escrow\/([^/]+)$/.exec(req.url))) {
-      const e = escrows.get(m[1]);
-      // `view.escrowPatch` lets a test set fields the real paymaster computes
-      // server-side (e.g. when an adjudicator may be replaced).
-      return e ? json(200, { ...e, ...(view.escrowPatch || {}) }) : json(404, { error: "unknown_escrow" });
-    }
-    if (req.url === "/api/dispute") return json(200, { filed: true, contract_id: body.contract_id });
-    json(404, { error: "no_route" });
+    const raw = Buffer.concat(chunks).toString();
+    const u = new URL(req.url, "http://x");
+    const isForm = (req.headers["content-type"] || "").includes("x-www-form-urlencoded");
+    let body = null;
+    if (raw && !isForm) { try { body = JSON.parse(raw); } catch { body = null; } }
+    const call = { method: req.method, url: req.url, path: u.pathname, query: u.searchParams, body, form: isForm ? new URLSearchParams(raw) : null };
+    calls.push(call);
+    let out;
+    try { out = await handle(call); } catch (e) { out = [500, { error: "fake_failed", detail: String(e?.stack || e) }]; }
+    const [status, payload, type = "application/json"] = out || [404, { error: "no_route" }];
+    res.writeHead(status, { "content-type": type });
+    res.end(type === "application/json" ? JSON.stringify(payload) : payload);
   });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-  const origin = `http://127.0.0.1:${srv.address().port}`;
+  return { origin: `http://127.0.0.1:${srv.address().port}`, calls, close: () => new Promise((r) => srv.close(r)) };
+}
+
+const refuse = (status, error, detail = error) => [status, { error, detail }];
+
+// What both services read off the record. Only entries at their writer's own
+// place, attributed to that writer and naming this agreement, count.
+async function readAgreement(chain, id) {
+  const root = `/agreements/${id}/`;
+  const proposal = (await chain.list(root)).find((o) => {
+    const writer = o.path.slice(root.length, -1);
+    return o.id === "proposal" && o.path === `${root}${writer}/` && o.author === writer
+      && o.payload?.parties?.proposer === writer && agreementId(o.payload) === id;
+  });
+  if (!proposal) return null;
+  const p = proposal.payload;
+  const by = async (writer, oid) => {
+    const o = await chain.get(writerPath(id, writer), oid);
+    return o && o.author === writer && o.payload?.id === id ? o : null;
+  };
+  const acceptance = await by(p.parties.acceptor, "acceptance");
+  const parties = [p.parties.proposer, p.parties.acceptor];
+  const evidence = [];
+  for (const w of parties) {
+    const at = evidencePath(id, w);
+    for (const o of await chain.list(at)) {
+      if (o.path === at && o.author === w && o.payload?.id === id && o.payload?.by === w) evidence.push(o);
+    }
+  }
+  evidence.sort((a, b) => a.block - b.block);
+  const swap = await by(p.paymaster, "adjudicator");
   return {
-    origin, calls, escrows,
-    set escrowPatch(v) { view.escrowPatch = v; },
-    close: () => new Promise((r) => srv.close(r)),
+    p, proposal, acceptance, parties, evidence, by,
+    adjudicator: swap?.payload?.to || p.adjudicator,
+    committed: await by(p.paymaster, "committed"),
+    kind: (k) => evidence.filter((e) => e.payload.kind === k),
+  };
+}
+/** The person behind an entry: whose grant it was written under, else its writer. */
+const personBehind = (entry) => entry.grantor || entry.author;
+
+// ---- the paymaster -------------------------------------------------------------
+
+/**
+ * `GET /.well-known/paymaster`, `POST /api/accounts/setup` + the setup form,
+ * `POST /api/accounts/status`, `POST /api/commit`,
+ * `POST /api/agreements/<id>/look`, `GET /api/agreements/<id>`.
+ * `account(identity, { can_pay, can_be_paid })` stands in for `/admin/account`.
+ */
+export async function fakePaymaster(chain, { identity = PAYMASTER, fee = "0.50", ruling_window_secs = 21600 } = {}) {
+  const accounts = new Map();   // identity -> { can_pay, can_be_paid }
+  const agreements = new Map(); // id -> { state, outcome, dispute }
+  const used = new Map();       // `${account}|${manager}` -> minor units committed
+  const tokens = new Map();     // setup token -> account
+  let listing;
+  const account = (who, patch = {}) => { const a = { can_pay: false, can_be_paid: false, ...(accounts.get(who) || {}), ...patch }; accounts.set(who, a); return a; };
+
+  // Who is calling: the grantor when the presentation carries `scope`, or the
+  // identity itself when it is signed in as itself.
+  const caller = async (presentation, scopes) => {
+    const v = await fakeVerify(presentation || "", listing.origin);
+    if (!v.ok) return null;
+    const named = (want) => (v.scopes || []).find((s) => (typeof s === "string" ? s : s.scope) === want);
+    const entry = scopes.map(named).find(Boolean);
+    const self = !v.grantee || v.grantee === v.email;
+    if (!entry && !self) return null;
+    return { account: v.email, manager: entry ? v.grantee : null, entry: typeof entry === "object" ? entry : null, self: !entry };
+  };
+
+  async function commit({ presentation, agreement: id, terms }) {
+    const done = agreements.get(id);
+    // 1
+    const who = await caller(presentation, ["pay:commit"]);
+    const cap = who?.entry?.cap;
+    if (!who || who.self || !cap?.amount) return refuse(403, "no_grant");
+    if (done) return [200, { state: "committed" }]; // a repeat: the first result, nothing charged
+    // 2
+    const a = isAgreementId(id) ? await readAgreement(chain, id) : null;
+    if (!a || !a.acceptance || a.acceptance.block < a.proposal.block || a.acceptance.time > a.p.expires_at) return refuse(409, "no_contract");
+    const p = a.p;
+    // 3
+    if (p.paymaster !== identity) return refuse(409, "wrong_paymaster");
+    // 4
+    const payerEntry = p.roles.payer === p.parties.proposer ? a.proposal : a.acceptance;
+    const payeeEntry = p.roles.payer === p.parties.proposer ? a.acceptance : a.proposal;
+    if (personBehind(payerEntry) !== who.account) return refuse(403, "not_your_agent");
+    // 5
+    const money = p.mode === "public" ? termsParts(p.terms).money : terms?.money;
+    if (!accounts.get(personBehind(payeeEntry))?.can_be_paid) return refuse(409, "payee_not_set_up");
+    if (!accounts.get(a.adjudicator)?.can_be_paid) return refuse(409, "adjudicator_not_set_up");
+    // 6
+    if (p.mode !== "public" && (!money || combineParts(commitment(money), terms.rest_hash) !== p.commitment)) return refuse(409, "terms_mismatch");
+    const total = totalOf(money);
+    if (total > totalOf({ ...money, contribution: null }) && !accounts.get(money.contribution?.recipient)?.can_be_paid) return refuse(409, "recipient_not_set_up");
+    if (minor(money.fees?.paymaster ?? "0") < minor(fee)) return refuse(409, "fee_too_low");
+    if (money.price.currency !== "USD" || cap.currency !== "USD") return refuse(409, "unsupported_currency");
+    // 7
+    const key = `${who.account}|${who.manager}`;
+    if (total > minor(cap.amount) - (used.get(key) || 0)) return refuse(403, "over_ceiling");
+    // 8
+    if (!accounts.get(who.account)?.can_pay) return refuse(402, "payment_failed");
+    used.set(key, (used.get(key) || 0) + total);
+    agreements.set(id, { state: "committed", outcome: null, dispute: null });
+    chain.put(writerPath(id, identity), "committed", { v: 1, id }, identity);
+    return [200, { state: "committed" }];
+  }
+
+  // Read the agreement's entries in record order and act on what is there.
+  async function look(id) {
+    const e = agreements.get(id);
+    if (e.state === "settled") return e;
+    const a = await readAgreement(chain, id);
+    const settle = (outcome) => { e.state = "settled"; e.outcome = outcome; chain.put(writerPath(id, identity), "settled", { v: 1, id, outcome }, identity); return e; };
+    const ack = a.kind("acknowledgement").find((x) => x.payload.by === a.p.roles.payer && x.payload.ok !== false);
+    const dispute = a.kind("dispute")[0];
+    const ruling = dispute ? await a.by(a.adjudicator, "ruling") : null;
+    const ruled = ruling && ruling.block > dispute.block ? ruling : null;
+    if (ack && !(ruled && ruled.block < ack.block)) return settle("acknowledged");
+    if (ruled) return settle("ruled");
+    if (dispute) {
+      e.state = "disputed"; e.dispute = dispute.time;
+      // Both parties naming the same replacement, past the ruling window.
+      const named = a.parties.map((w) => a.kind("replace_adjudicator").filter((x) => x.payload.by === w).map((x) => x.payload.adjudicator));
+      const to = named[0].find((x) => named[1].includes(x));
+      if (to && to !== a.adjudicator && (await chain.now()) > dispute.time + ruling_window_secs && accounts.get(to)?.can_be_paid) {
+        chain.put(writerPath(id, identity), "adjudicator", { v: 1, id, from: a.adjudicator, to }, identity);
+      }
+    }
+    return e;
+  }
+
+  const srv = await listen(async ({ method, path, query, body, form }) => {
+    let m;
+    if (method === "GET" && path === "/.well-known/paymaster") return [200, listing];
+    if (method === "POST" && path === "/api/accounts/setup") {
+      const who = await caller(body?.presentation, ["pay:setup"]);
+      if (!who) return refuse(403, "no_grant");
+      const t = randomBytes(8).toString("hex");
+      tokens.set(t, who.account);
+      return [200, { setup_url: `${listing.origin}/setup?t=${t}`, expires_in: 600 }];
+    }
+    if (path === "/setup") {
+      const who = tokens.get(query.get("t"));
+      if (!who) return [404, "<p>This link has been used or has expired.</p>", "text/html"];
+      if (method === "GET") return [200, "<form method=post><input type=checkbox name=pay><input type=checkbox name=payout><button>Save</button></form>", "text/html"];
+      tokens.delete(query.get("t"));
+      account(who, { ...(form?.get("pay") === "on" ? { can_pay: true } : {}), ...(form?.get("payout") === "on" ? { can_be_paid: true } : {}) });
+      return [200, "<p>Saved.</p>", "text/html"];
+    }
+    if (method === "POST" && path === "/api/accounts/status") {
+      const who = await caller(body?.presentation, ["pay:commit", "pay:setup"]);
+      if (!who) return refuse(403, "no_grant");
+      const a = account(who.account);
+      const cap = who.entry?.scope === "pay:commit" ? who.entry.cap : null;
+      const spent = used.get(`${who.account}|${who.manager}`) || 0;
+      return [200, { can_pay: a.can_pay, can_be_paid: a.can_be_paid, ceiling: cap ? { ...cap, used: (spent / 100).toFixed(2) } : null }];
+    }
+    if (method === "POST" && path === "/api/commit") return commit(body || {});
+    if (method === "POST" && (m = /^\/api\/agreements\/([^/]+)\/look$/.exec(path))) {
+      if (!agreements.has(m[1])) return refuse(404, "unknown_agreement");
+      return [200, { state: (await look(m[1])).state }];
+    }
+    if (method === "GET" && (m = /^\/api\/agreements\/([^/]+)$/.exec(path))) {
+      const e = agreements.get(m[1]);
+      return e ? [200, { id: m[1], state: e.state, outcome: e.outcome }] : refuse(404, "unknown_agreement");
+    }
+  });
+  listing = { v: 1, identity, origin: srv.origin, fee: { amount: fee, currency: "USD" }, currencies: ["USD"], ruling_window_secs, conformance: "browserid-pay-paymaster-v2" };
+  return { ...srv, identity, listing, account, accounts, agreements };
+}
+
+// ---- the adjudicator -----------------------------------------------------------
+
+/**
+ * `GET /.well-known/adjudicator`, `POST /api/material`, `POST /api/look`.
+ * Opens and rules from the record as the real one does; the ruling itself is
+ * canned (`ruling`). Set `rules = false` for an adjudicator that never rules.
+ */
+export async function fakeAdjudicator(chain, { identity = JUDGE, price = "5.00", response_window_secs = 300, key = generateSealingKey() } = {}) {
+  const held = new Map(); // id -> { terms: bool, opened: Set of commitments whose content arrived }
+  const self = {
+    rules: true,
+    ruling: { outcome: "split", split: { payee: "30.00", payer: "20.00" }, fee: "escrow", reasoning: "Half was delivered." },
+  };
+  let listing;
+  const mine = (id) => { if (!held.has(id)) held.set(id, { terms: false, opened: new Set() }); return held.get(id); };
+
+  async function look(id) {
+    const a = isAgreementId(id) ? await readAgreement(chain, id) : null;
+    if (!a || a.adjudicator !== identity) return "none";
+    const h = mine(id);
+    const at = writerPath(id, identity);
+    if (await chain.get(at, "ruling")) return "ruled";
+    let opened = await chain.get(at, "opened");
+    const dispute = a.kind("dispute")[0];
+    if (!opened) {
+      const ready = a.acceptance && dispute && a.committed && (h.terms || a.p.mode === "public");
+      if (!ready) return h.terms ? "waiting" : "none";
+      chain.put(at, "opened", { v: 1, id, window_secs: response_window_secs }, identity);
+      opened = await chain.get(at, "opened");
+    }
+    const against = a.parties.find((w) => w !== dispute.payload.by);
+    const answered = a.kind("response").some((x) => x.payload.by === against);
+    const now = await chain.now();
+    if (!self.rules || !(answered || now > opened.time + opened.payload.window_secs)) return "open";
+    chain.put(at, "ruling", { v: 1, id, ...self.ruling, considered: { through: now, opened: [...h.opened] } }, identity);
+    // Tell the paymaster, found through its listing on the record.
+    const pay = await chain.get(`/providers/paymasters/${a.p.paymaster}/`, "listing");
+    if (pay?.payload?.origin) await fetch(`${pay.payload.origin}/api/agreements/${id}/look`, { method: "POST" }).catch(() => {});
+    return "ruled";
+  }
+
+  const srv = await listen(async ({ method, path, body }) => {
+    if (method === "GET" && path === "/.well-known/adjudicator") return [200, listing];
+    if (method === "POST" && path === "/api/look") return [200, { state: await look(body?.agreement) }];
+    if (method === "POST" && path === "/api/material") {
+      const id = body?.agreement;
+      if (!isAgreementId(id)) return refuse(400, "bad_request");
+      let plain;
+      try { plain = JSON.parse(open(body.sealed, key.secretKey).toString()); } catch { return refuse(400, "bad_request"); }
+      const a = await readAgreement(chain, id);
+      if (!a) return refuse(404, "no_agreement");
+      if (a.adjudicator !== identity) return refuse(403, "wrong_adjudicator");
+      const h = mine(id);
+      let matched = [];
+      if (plain.terms !== undefined) {
+        if (a.p.mode !== "public" && termsCommitment(plain.terms) === a.p.commitment) { h.terms = true; matched = ["terms"]; }
+      } else if (plain.content !== undefined) {
+        const c = contentCommitment(plain.content);
+        matched = a.evidence.filter((e) => ["delivery", "handoff"].includes(e.payload.kind) && e.payload.commitment === c).map((e) => e.id);
+        if (matched.length) h.opened.add(c);
+      }
+      if (!matched.length) return refuse(422, "no_match");
+      return [200, { matched, state: await look(id) }];
+    }
+  });
+  listing = { v: 1, identity, origin: srv.origin, price: { amount: price, currency: "USD" }, sealing_key: key.publicKey, response_window_secs, conformance: "browserid-pay-adjudicator-v2" };
+  return Object.assign(self, srv, { identity, listing, key, held });
+}
+
+// ---- the manager ---------------------------------------------------------------
+
+/**
+ * `POST /api/commit { presentation, agreement, terms }`: the agent signed in
+ * as itself. Applies that agent's limits, then asks the paymaster under the
+ * person's grant and passes the answer back. `connect` and `connectAgent`
+ * stand in for the manager's own setup screens. `reputation(subject, indexer)`
+ * answers a score; the default asks the indexer the limit names.
+ */
+export async function fakeManager(chain, { identity = MANAGER, paymaster, reputation } = {}) {
+  const people = new Map(); // person -> the grant presentation they gave this manager
+  const agents = new Map(); // agent -> { person, limits }
+  const score = reputation || (async (subject, indexer) => (await (await fetch(`${indexer}/v1/reputation?subject=${encodeURIComponent(subject)}`)).json()).score);
+  const srv = await listen(async ({ method, path, body }) => {
+    if (!(method === "POST" && path === "/api/commit")) return;
+    const v = await fakeVerify(body?.presentation || "", srv.origin);
+    const a = v.ok ? agents.get(v.grantee || v.email) : null;
+    if (!a) return refuse(403, "unknown_agent");
+    const { limits, person } = a;
+    if (limits.paused) return refuse(403, "paused");
+    const ag = isAgreementId(body.agreement) ? await readAgreement(chain, body.agreement) : null;
+    const money = ag?.p.mode === "public" ? termsParts(ag.p.terms).money : body.terms?.money;
+    if (limits.max_per_deal && (!money || totalOf(money) > minor(limits.max_per_deal))) return refuse(403, "over_agent_limit");
+    if (limits.min_reputation) {
+      const other = ag?.parties.find((w) => w !== (v.grantee || v.email));
+      const s = other ? await score(other, limits.min_reputation.indexer).catch(() => null) : null;
+      if (!(Number(s) >= limits.min_reputation.score)) return refuse(403, "reputation_below_minimum");
+    }
+    const r = await fetch(`${paymaster}/api/commit`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ presentation: people.get(person), agreement: body.agreement, terms: body.terms }) });
+    return [r.status, await r.json().catch(() => ({}))];
+  });
+  return {
+    ...srv, identity, agents,
+    /** A person gives this manager their grant at the paymaster: `pay:setup` and `pay:commit` up to `cap`. */
+    connect(person, cap = { amount: "1000.00", currency: "USD", window: "P30D" }) {
+      people.set(person, fakePresentation({ grantor: person, grantee: identity, audience: paymaster, scopes: ["pay:setup", { scope: "pay:commit", cap }] }));
+    },
+    connectAgent(agent, person, limits = {}) { agents.set(agent, { person, limits }); },
+  };
+}
+
+// ---- a whole world -------------------------------------------------------------
+
+/**
+ * A record, the three services with their listings on it, and two agents:
+ * alice@x.test acting for al@people.test and bob@y.test for bo@people.test.
+ * Both people can pay and be paid, and have connected their agent at the
+ * manager with no limits.
+ */
+export async function fakeWorld({ windows, index = "http://127.0.0.1:1" } = {}) {
+  const chain = new MemoryChain();
+  const paymaster = await fakePaymaster(chain);
+  const judge = await fakeAdjudicator(chain);
+  const manager = await fakeManager(chain, { paymaster: paymaster.origin });
+  const extra = [];
+  chain.put("/sys/", "contribution", { recipient: FUND, suggested_percentage: 1.0 });
+  chain.put(`/providers/paymasters/${PAYMASTER}/`, "listing", paymaster.listing, PAYMASTER);
+  chain.put(`/providers/adjudicators/${JUDGE}/`, "listing", judge.listing, JUDGE);
+  paymaster.account(JUDGE, { can_be_paid: true });
+  paymaster.account(FUND, { can_be_paid: true });
+  const mk = (email, person, limits = {}) => {
+    const agent = new FakeAgent(email, { person });
+    paymaster.account(person, { can_pay: true, can_be_paid: true });
+    manager.connect(person);
+    manager.connectAgent(email, person, limits);
+    // No indexer in tests: `mine()` falls back to scanning the record.
+    const sdk = new Agreements({ agent, chain, repo: REPO, manager: manager.origin, obtainWarrants: agent.obtainAll, http: fetch, index, windows });
+    return { agent, sdk };
+  };
+  return {
+    chain, paymaster, judge, manager, mk,
+    alice: mk("alice@x.test", "al@people.test"), bob: mk("bob@y.test", "bo@people.test"),
+    /** A second adjudicator, listed and able to be paid. */
+    async addAdjudicator(identity) {
+      const j = await fakeAdjudicator(chain, { identity });
+      chain.put(`/providers/adjudicators/${identity}/`, "listing", j.listing, identity);
+      paymaster.account(identity, { can_be_paid: true });
+      extra.push(j);
+      return j;
+    },
+    close: () => Promise.all([paymaster, judge, manager, ...extra].map((s) => s.close())),
   };
 }

@@ -1,14 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Agreements, MemoryChain, forum, warrantCoversScopes } from "../index.mjs";
-import { FakeAgent, fakeVerify } from "./fakes.mjs";
+import { FakeAgent } from "./fakes.mjs";
 
 const REPO = "sbo+raw://avail:turing:506/";
 
 function world(email) {
   const agent = new FakeAgent(email);
   const sdk = new Agreements({
-    agent, chain: new MemoryChain(), repo: REPO, verify: fakeVerify,
+    agent, chain: new MemoryChain(), repo: REPO,
     obtainWarrants: agent.obtainAll, http: fetch, index: "http://127.0.0.1:1",
   });
   return { agent, sdk };

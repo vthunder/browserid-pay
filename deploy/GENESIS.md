@@ -48,14 +48,14 @@ No regenesis is needed for any of it — the sys key holds `govern` on `/**`.
 ```
 *   post     /providers/paymasters/$user/**
 *   post     /providers/adjudicators/$user/**
-*   create   /agreements/**
+*   create   /agreements/*/$user/**
 ```
 
 **Restrictions**
 ```
-/providers/**    require schema provider.v1, max_size 16384
-/agreements/**   require max_size 65536
-/agreements/*/  id=proposal  require fields:
+/providers/**      require schema provider.v1, max_size 16384
+/agreements/**     require max_size 65536
+/agreements/*/*/   id=proposal  require fields:
     /contribution/fn          eq   "max"
     /contribution/amount      min  MIN_CONTRIBUTION_AMOUNT
     /contribution/percentage  min  MIN_CONTRIBUTION_PERCENTAGE
@@ -63,11 +63,12 @@ No regenesis is needed for any of it — the sys key holds `govern` on `/**`.
 
 **Objects**
 - `/sys/contribution` (what agents should offer + the floor actually enforced)
-- the paymaster and adjudicator provider listings
+- the paymaster and adjudicator provider listings (each service writes its own
+  at startup; shapes under **Provider listings** below)
 
-The exact shapes are in `crates/genesis/src/main.rs` — see **Policy** below,
-which remains the authoritative expression even though the crate no longer
-builds the chain that runs.
+The exact shapes are in `crates/genesis/src/main.rs` (`pay_policy_layer`, which
+`dsp-genesis policy-layer` prints) — see **Policy** below for what each one is
+for.
 
 ### Who can perform it — read this first
 
@@ -144,31 +145,23 @@ mingo's sys key.
 ### Strings that must move together (a regenesis hazard)
 
 If a regenesis ever changes the repo URI — a new app id, or a different URI
-form — these must all change with it. They are compared against each other and
-**a mismatch is silent**:
+form — these must all change with it:
 
 | | |
 |---|---|
 | `chain::DEFAULT_REPO` (`crates/chain/src/lib.rs`) | the one definition every service defaults to |
-| `COLLECTION_AUDIENCE` (`crates/paymaster/src/escrow.rs`) | `<repo>agreements` — the **standing-consent warrant audience** |
-| `collectionAudience()` / `DEFAULTS.repo` (`sdk/agreements`) | the SDK's computed form of the same string |
+| `DEFAULTS.repo` (`sdk/agreements`) | the SDK's copy of the same string |
 | the daemon's `repos.json` entry | `mingo/deploy/sbo-daemon/entrypoint.sh` |
 
-**Why it is silent:** a standing grant is *issued* for the SDK's audience and
-*checked* against the paymaster's const. If they differ by one character, no
-grant ever matches and **every standing lock is refused** — with no error that
-says why, because an audience miss is indistinguishable from "no such grant".
-This is deliberately not a revocation path, so nothing logs it as unusual.
+The repo string **is the audience of every grant to write to the record**: an
+agent's, the paymaster's, the adjudicator's. Changing it invalidates those
+grants, and a write under a grant for the old string is refused as "no
+matching grant", not as "wrong ledger". Each agent's person re-approves its
+record-write grant after a repoint, and each service is re-approved once (see
+"Redeploying after a repoint").
 
-Guarded by `escrow::tests::the_collection_audience_tracks_the_repo`, which
-asserts the const equals `format!("{}agreements", chain::DEFAULT_REPO)`. The
-SDK side has no such test — it computes the string, so it cannot drift on its
-own, but its `DEFAULTS.repo` still has to be edited by hand.
-
-Also note the repo string **is the warrant audience**, so changing it
-invalidates consent already granted. That is correct — a human consented to
-spending on a specific ledger — but it means every standing grant must be
-re-approved after a repoint, and the humans should be told.
+Grants to commit money are not affected: their audience is the paymaster's
+origin, not the repo.
 
 ### Order, and the one that bites
 
@@ -179,8 +172,12 @@ re-approved after a repoint, and the humans should be told.
 2. Install grants and restrictions.
 3. Post `/sys/contribution` and the provider listings.
 4. Repoint the paymaster, judge, indexer and SDK/MCP config at the repo.
-5. Reindex from genesis.
-6. Re-run `demo/run-local.mjs` end to end — it is the only thing that exercises
+5. Make payable at the paymaster everyone a commit pays besides the payee:
+   the adjudicator sets itself up at startup for each origin in
+   `JUDGE_PAYMASTERS`; the contribution recipient is set by the operator
+   (`POST /admin/account`). A commit is refused while either is missing.
+6. Reindex from genesis.
+7. Re-run `demo/run-local.mjs` end to end — it is the only thing that exercises
    the whole path.
 
 ### Editing mingo's `deploy/sbo-daemon/` restarts the daemon — for BOTH chains
@@ -292,29 +289,95 @@ update.
 
 ### Policy
 
-```json
-roles:  admin = { key: <sys pubkey> }          // the KEY, never a name (mingo-d7bi)
+```
+roles:  admin = { key: <sys pubkey> }          // the KEY, never a name
 grants:
-  *       create            /sys/names/*         // first-come name claims
-  owner   update, delete    /sys/names/*
-  *       post, delete      /$user/**            // v1 only. On 506 this is mingo's
-                                                 // `owner: * on /u/$owner/**`, and
-                                                 // attestations moved with it to
+  *       create            /sys/names/          // first-come name claims
+  owner   update, delete    /sys/names/
+  *       post, delete      /$user/**            // standalone chain only. On 506 this is the
+                                                 // chain's `owner: * on /u/$owner/**`, and
+                                                 // attestations sit at
                                                  //   /u/<issuer>/attestations/<subject>/<type>
   *       post              /providers/paymasters/$user/**   // exactly its own listing:
   *       post              /providers/adjudicators/$user/** //   /providers/<kind>/<identity>/listing
-                                                 // (patterns match PATHS, not ids — v1 genesis had
-                                                 //   `/providers/<kind>/$user`, which could never match;
-                                                 //   fixed by a governed policy update, 2026-09-15)
-  *       create            /agreements/**       // append-only; see the gap below
+  *       create            /agreements/*/$user/**           // its own place in any agreement
   *       create, update    /sys/dnssec/**       // self-authorizing (shared sbo fragment)
   admin   post, transfer, delete, govern   /**   // governance
 restrictions:
-  /providers/**    schema provider.v1, max_size 16 KiB
-  /agreements/**   max_size 64 KiB
-  /agreements/*/   id `proposal`: contribution floor (see below)
-  /sys/dnssec/**   schema dnssec.v1 + dnssec_proof (the shared fragment)
+  /providers/**      schema provider.v1, max_size 16 KiB
+  /agreements/**     max_size 64 KiB
+  /agreements/*/*/   id `proposal`: contribution floor (see below)
+  /sys/dnssec/**     the shared fragment's schema + proof requirement
 ```
+
+Grant patterns match an object's **path**, never its id, which is why every
+identity the policy must tell apart is a path segment.
+
+#### Agreements: one place per writer
+
+An agreement's id is the hash of its proposal: `agr_` + base64url (no padding)
+of the SHA-256 of the proposal payload's canonical JSON (keys sorted, no
+whitespace). The proposal carries no `id`. Every writer has its own place
+inside the agreement, `/agreements/<id>/<identity>/`, and the grant lets an
+identity create there and nowhere else under `/agreements/`.
+
+| entry | path | id | payload |
+|---|---|---|---|
+| proposal | `/agreements/<id>/<proposer>/` | `proposal` | below |
+| acceptance | `/agreements/<id>/<acceptor>/` | `acceptance` | `{ v, id }` |
+| evidence | `/agreements/<id>/<party>/evidence/` | `ev_…` | `{ v, id, kind, by, … }` |
+| committed | `/agreements/<id>/<paymaster>/` | `committed` | `{ v, id }` |
+| settled | `/agreements/<id>/<paymaster>/` | `settled` | `{ v, id, outcome }`: `acknowledged`, `ruled` or `abandoned` |
+| adjudicator | `/agreements/<id>/<paymaster>/` | `adjudicator` | `{ v, id, from, to, at }`: a replacement the paymaster accepted |
+| opened | `/agreements/<id>/<adjudicator>/` | `opened` | `{ v, id, window_secs }` |
+| ruling | `/agreements/<id>/<adjudicator>/` | `ruling` | outcome, split, fee, reasoning, `considered` |
+
+```json
+{ "v": 1, "mode": "commitment", "commitment": "sha256:…",
+  "parties": { "proposer": "a+agent@x", "acceptor": "b+agent@y" },
+  "roles": { "payer": "a+agent@x", "payee": "b+agent@y" },
+  "adjudicator": "judge@dsp.fyi", "paymaster": "escrow@dsp.fyi",
+  "contribution": { "recipient": "fund@dsp.fyi", "fn": "max", "amount": "0.01", "percentage": 0.5 },
+  "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
+  "expires_at": 1900000000 }
+```
+
+The paymaster and the adjudicator are named by record identity, so a reader
+knows from the proposal alone whose place each entry must sit in.
+
+**What the policy enforces and what readers enforce.** The policy guarantees
+that whatever sits in `/agreements/<id>/<identity>/` was written by that
+identity, once: nothing under an agreement can be updated. It cannot read the
+proposal, so it does not know which identities belong to an agreement, or
+that `<id>` is the proposal's hash. Readers (the paymaster, the adjudicator,
+the indexer, the SDK) do that part: they recompute the id from the proposal,
+take the four identities from it, and read each entry only at its writer's own
+place. An entry counts only when its payload's `id` is the agreement's and,
+for evidence, its `by` is the writer. Anything else under the agreement is
+valid paper nobody honours.
+
+#### Provider listings
+
+`/providers/paymasters/<identity>/`, id `listing`:
+
+```json
+{ "v": 1, "identity": "escrow@dsp.fyi", "origin": "https://pay.dsp.fyi",
+  "fee": { "amount": "0.50", "currency": "USD" }, "currencies": ["USD"],
+  "ruling_window_secs": 21600, "conformance": "browserid-pay-paymaster-v2" }
+```
+
+`/providers/adjudicators/<identity>/`, id `listing`:
+
+```json
+{ "v": 1, "identity": "judge@dsp.fyi", "origin": "https://judge.dsp.fyi",
+  "price": { "amount": "5.00", "currency": "USD" }, "sealing_key": "…",
+  "response_window_secs": 3600, "conformance": "browserid-pay-adjudicator-v2" }
+```
+
+The policy checks only the schema (`provider.v1`), the size, and that the
+writer is the identity in the path. Each service serves the same document at
+`<origin>/.well-known/paymaster` / `<origin>/.well-known/adjudicator`; a
+client uses a service only when the two agree on `identity` and `origin`.
 
 #### The contribution floor
 
@@ -324,7 +387,7 @@ expressible, not to price the ecosystem. The **suggested** contribution, in
 `/sys/contribution`, is 0.5%.
 
 ```json
-{"on": "/agreements/*/", "id": "proposal", "require": {"fields": [
+{"on": "/agreements/*/*/", "id": "proposal", "require": {"fields": [
   {"pointer": "/contribution/fn", "eq": "max"},
   {"pointer": "/contribution/amount", "min": 0.01},
   {"pointer": "/contribution/percentage", "min": 0.01}
@@ -333,17 +396,19 @@ expressible, not to price the ecosystem. The **suggested** contribution, in
 
 Three things make this work, each load-bearing:
 
-- **`id: proposal`.** An agreement's objects share one container
-  (`/agreements/<id>/` with ids `proposal`, `acceptance`, `lock`, `ruling`,
-  evidence). Without the id the requirement would apply to all of them, and
-  every acceptance would be rejected for carrying no contribution.
+- **`id: proposal`.** `/agreements/*/*/` is every writer's place, and other
+  entries sit there too (`acceptance`, `committed`, `settled`, `opened`,
+  `ruling`). Without the id the requirement would apply to all of them, and
+  every acceptance would be rejected for carrying no contribution. Evidence is
+  one level deeper and is not matched.
 - **Pinning `fn`.** Contribution is a *formula* on chain —
   `{recipient, fn, amount, percentage}`. Without `fn == "max"` a proposer picks
   `min` and pays the smaller operand.
 - **Flooring both operands.** Conservative for a floor on `max()` — stricter
   than strictly necessary, and sound. The chain cannot do better: the exact
   arithmetic needs the *price*, which is sealed in commitment mode. **The
-  paymaster does that arithmetic at lock**, so enforcement is two-layered.
+  paymaster does that arithmetic at commit**, from the money part of the terms
+  it is given, so enforcement is two-layered.
 
 **Requires daemon support.** Object-id matching and payload-field conditions
 arrived in sbo `1eb6d21` (bean `sbo-pu34`). A daemon older than that **ignores
@@ -352,39 +417,37 @@ both fields** and silently does not enforce this. Upgrade every validator
 writes are valid. The daemon's rev is `SBO_REV` in mingo
 `deploy/sbo-daemon/Dockerfile`.
 
-Publish a policy change with `make policy-update` (`--dry-run` first); the sys
-key holds `govern` on `/**`, so this never needs a regenesis. Republish
+On a chain browserid-pay owns, publish a policy change with `make
+policy-update` (`--dry-run` first); on the shared chain, merge `dsp-genesis
+policy-layer` as described under "Layering on mingo". Republish
 `/sys/contribution` separately with `dsp-genesis contribution-update` — the two
 objects are independent, and changing the floor without the suggestion leaves
 them inconsistent.
 
 **A published policy is not an enforced policy until the daemon has synced to
-it.** `policy-update` submits through the daemon's queue (a batch to TurboDA,
+it.** A policy write goes through the daemon's queue (a batch to TurboDA,
 finalized a minute or two later), and the daemon validates against its *own
 confirmed state* plus the mempool. Between leaving the mempool and being
 replayed from the chain, the new policy is in neither, so the OLD one governs.
 After a redeploy the daemon replays from its last checkpoint and can be
 thousands of blocks behind — watch `Processed block N` in
-`dokku logs sbo-daemon` and wait for it to pass the block `policy-update`
-reported.
+`dokku logs sbo-daemon` and wait for it to pass the block the write landed in.
 
-Verify enforcement with `dsp-genesis policy-probe`, which submits a proposal
-that breaches the floor and expects a refusal. A refused write never lands, so
-a passing probe leaves nothing behind — but a probe run against a lagging
-daemon reports a false failure *and* leaves a junk proposal on chain.
+Verify enforcement with `dsp-genesis policy-probe`. It writes at the signing
+identity's own place, `/agreements/<id>/<identity>/`, under the id its payload
+hashes to:
 
-**The gap, stated plainly.** The design says "evidence by the two parties,
-`ruling` by the named adjudicator, `lock` by the named paymaster". The policy
-language cannot read the proposal object to learn who those are, so on chain
-`/agreements/**` is merely *append-only by any attributed identity*: nothing
-under an agreement can be updated (first valid write at a `(path,id)` slot is
-final), and every object is signed and attributed. **Who may accept, rule, or
-lock is enforced by consumers** — the paymaster, the indexer, the SDK — by
-checking each object's attributed author against the parties the proposal
-names, exactly as attestation *weight* is a consumer judgment in the
-Attestation spec. A stranger's "acceptance" is valid paper nobody honours. If
-the Policy spec later gains cross-object variables, this tightens by a
-governance policy update, no regenesis.
+| run | expects |
+|---|---|
+| `policy-probe` | a proposal that breaches the floor is refused |
+| `policy-probe --expect-accept --amount 0.01 --percentage 0.01` | a compliant proposal writes (leaves a junk proposal) |
+| `policy-probe --squat` | a compliant proposal under someone else's place is refused |
+
+Read the reason on a refusal: the first run also "passes" when the identity
+cannot write at its own place at all, which the second run tells apart. A
+refused write never lands, so a passing first or third run leaves nothing
+behind — but a probe run against a lagging daemon reports a false failure
+*and* leaves a junk proposal on chain.
 
 ## Key backup (DO NOT LOSE)
 

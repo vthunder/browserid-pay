@@ -5,7 +5,7 @@ use std::env;
 #[derive(Clone, Debug)]
 pub struct Config {
     pub port: u16,
-    /// Public origin — the audience a party's presentation must name.
+    /// Public origin, as published in the listing.
     pub origin: String,
     /// Persistent state dir: cases.db, judge-credential.json, judge-seal-key.json.
     pub data_dir: String,
@@ -17,22 +17,22 @@ pub struct Config {
     pub chain_audience: String,
     /// Daemon for reads (`/v1/*`).
     pub daemon: String,
-    /// Paymasters the judge may deliver rulings to (warrant audiences requested at provisioning).
+    /// Origins of the paymasters this adjudicator is paid at. It signs in
+    /// to each as itself and sets its account up to be paid there (a grant
+    /// for each origin is requested at provisioning).
     pub paymasters: Vec<String>,
-    pub accepted_fallbacks: Vec<String>,
     /// Published price per ruling (decimal, ISO 4217).
     pub price_amount: String,
     pub price_currency: String,
     pub anthropic_api_key: String,
     pub anthropic_model: String,
-    /// Dev mode: pinned issuers, no status checks, no chain writes unless AVAIL_* is set.
+    /// Dev mode: allows `JUDGE_SUBMIT_URL` and `JUDGE_FAKE_RULING`.
     pub dev: bool,
-    pub trust_issuers: Vec<(String, String)>,
-    /// How long the counterparty has to respond to a dispute before the judge
+    /// How long the other party has to respond to a dispute before the judge
     /// rules on the record as it stands, in seconds. Default an hour; 60s in
-    /// dev. It is counted on the record's clock, not this service's: the
-    /// window opens at the record's time when the case is filed and has passed
-    /// once the record's time is past its end (browserid-pay-e1ou, -m0zt).
+    /// dev. Published in the listing and written into each `opened` entry;
+    /// the window starts at that entry's own time on the record and has
+    /// passed once the record's time is past its end.
     pub response_window_secs: i64,
 }
 
@@ -53,17 +53,12 @@ impl Config {
             chain_audience: get("JUDGE_CHAIN_AUDIENCE", chain::DEFAULT_REPO),
             daemon: get("SBO_DAEMON", "https://da.sandmill.org"),
             paymasters: list("JUDGE_PAYMASTERS", "https://pay.dsp.fyi"),
-            accepted_fallbacks: list("JUDGE_ACCEPTED_FALLBACKS", "browserid.me"),
             price_amount: get("JUDGE_PRICE", "5.00"),
             price_currency: get("JUDGE_CURRENCY", "USD"),
             anthropic_api_key: get("ANTHROPIC_API_KEY", ""),
             anthropic_model: get("JUDGE_MODEL", "claude-fable-5-1"),
             dev,
             response_window_secs: get("JUDGE_RESPONSE_WINDOW_SECS", if dev { "60" } else { "3600" }).parse().expect("JUDGE_RESPONSE_WINDOW_SECS"),
-            trust_issuers: get("JUDGE_TRUST_ISSUER", "")
-                .split(',')
-                .filter_map(|s| s.trim().split_once('=').map(|(a, b)| (a.to_string(), b.to_string())))
-                .collect(),
         }
     }
 }

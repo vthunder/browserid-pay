@@ -19,6 +19,11 @@ pub struct Obj {
     /// identity here. Prefer it over `creator`, which may be a raw pubkey.
     #[serde(default)]
     pub owner_ref: Option<String>,
+    /// Whose grant the object was written under, when the writer acted for
+    /// someone else. Absent when it acted in its own name. Read it through
+    /// [`Obj::account`].
+    #[serde(default)]
+    pub grantor: Option<String>,
     #[serde(default)]
     pub content_schema: Option<String>,
     /// The object's place in the record's ORDER, and a cursor for `since_block`.
@@ -63,6 +68,12 @@ impl Obj {
             return v.clone();
         }
         serde_json::from_str(&self.payload_text).unwrap_or(Value::Null)
+    }
+
+    /// The account behind this object: the grantor when the writer acted
+    /// under a grant, else the writer itself.
+    pub fn account(&self) -> &str {
+        self.grantor.as_deref().filter(|g| !g.is_empty()).unwrap_or(&self.creator)
     }
 
     /// When this object landed in the record (UNIX seconds). `None` if it is
