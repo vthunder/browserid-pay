@@ -81,8 +81,20 @@ result and charges nothing.
 
 ## Flow 3: settling
 
-Nobody calls the paymaster to settle. For every committed agreement it
-follows the agreement's entries in record order, final entries only:
+The paymaster does not watch the record. It is told to look:
+
+`POST /api/agreements/<id>/look` (no body, no sign-in)
+
+On that call, for an agreement it has committed money to, it reads the
+agreement's entries in record order, final entries only, and acts on what
+it finds. The call carries no authority: everything acted on comes from
+the record, so anyone may send it and sending it twice is harmless.
+Whoever wrote the entry sends it (the payer's agent after an
+acknowledgement, a party after a dispute, the adjudicator after a ruling),
+and the party owed money can always send it again. An unknown id is
+refused without a read.
+
+What it acts on:
 
 - **Acknowledgement** by the payer's agent: pay the payee the price, keep
   its own fee, pay the contribution, return the adjudicator's fee to the
@@ -92,8 +104,8 @@ follows the agreement's entries in record order, final entries only:
   ruled, with the adjudicator's fee as the ruling's `fee` field says.
 - **Replacement of the adjudicator**: both parties' requests are record
   entries already; the paymaster now acts on seeing both, with no call to
-  trigger it. The **backstop** for an abandoned agreement runs on the
-  paymaster's own timer, as today.
+  trigger it beyond the look. The **backstop** for an abandoned agreement
+  runs on the paymaster's own timer over its own accounts, as today.
 
 It then writes `settled`, and the attestations it writes today.
 

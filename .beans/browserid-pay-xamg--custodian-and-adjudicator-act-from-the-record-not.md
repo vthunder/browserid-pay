@@ -5,7 +5,7 @@ status: draft
 type: feature
 priority: normal
 created_at: 2026-12-10T14:10:02Z
-updated_at: 2026-12-11T15:50:19Z
+updated_at: 2026-12-11T21:19:24Z
 ---
 
 Direction agreed with Dan 2026-12-10 (custodian: his pick of option 2 in the Dulybound walk-through; adjudicator: he called its public API a weird design, the same treatment was proposed and not objected to, confirm before building). Context: browserid-ng docs/plans/2026-11-13-managed-agents-design-draft.md, section 'Resources that read the record'; bean browserid-ng-kw2g.
@@ -95,3 +95,7 @@ Term changed again on 2026-12-11: **paymaster**, not payment provider (bean brow
 Interface draft written 2026-12-11: docs/plans/2026-12-11-paymaster-interface-design-draft.md (for Dan's review; three open questions at its end).
 
 2026-12-11 review of the interface draft (Dan): name the paymaster by identity (email) in the agreement, not URL; identity -> endpoints via its record listing, origin -> identity via /.well-known/paymaster, both must agree; a custom paymaster can be added by typing its email. One commitment over two salted parts (money, rest) so the paymaster sees only the money part. Ceiling counting as proposed. Backstop-with-card-charges question deferred.
+
+2026-12-11: adjudicator draft written, docs/plans/2026-12-11-adjudicator-from-the-record-design-draft.md. Rule: every input is a record entry or private material whose hash is on the record, so no presentations to or from the adjudicator. Four open questions at its end, awaiting Dan.
+
+2026-12-11 review of the adjudicator draft (Dan): pings direct from the writing agent to adjudicator and paymaster, no authority in them; window starts at opened; response entry kept with note, list of reveals dropped; private material direct; no manager approval to dispute; adjudicator must hold a paymaster account, checked at commit, paid at ruling. Timestamps: browserid-pay-m0zt.
