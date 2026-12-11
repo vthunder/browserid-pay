@@ -802,12 +802,12 @@ mod tests {
     #[test]
     fn only_the_u_namespace_is_read_as_an_attestation() {
         let payload = json!({ "subject": "alice@x.test", "type": "agreement:settled", "value": {} });
-        let good = obj("/u/escrow@dsp.fyi/attestations/alice@x.test/", "agreement:settled", 1, payload.clone());
+        let good = obj("/u/paymaster@dsp.fyi/attestations/alice@x.test/", "agreement:settled", 1, payload.clone());
         let parsed = parse_attestation(&good).expect("the /u/ shape parses");
-        assert_eq!(parsed.issuer, "escrow@dsp.fyi");
+        assert_eq!(parsed.issuer, "paymaster@dsp.fyi");
         assert_eq!(parsed.subject, "alice@x.test");
 
-        let old = obj("/escrow@dsp.fyi/attestations/alice@x.test/", "agreement:settled", 1, payload);
+        let old = obj("/paymaster@dsp.fyi/attestations/alice@x.test/", "agreement:settled", 1, payload);
         assert!(parse_attestation(&old).is_none(), "the pre-/u/ shape is not read at all");
     }
 
@@ -995,7 +995,7 @@ mod tests {
     const ALICE: &str = "alice@X.test";
     const BOB: &str = "bob@y.test";
     const JUDGE: &str = "judge@dsp.fyi";
-    const ESCROW: &str = "escrow@dsp.fyi";
+    const ESCROW: &str = "paymaster@dsp.fyi";
 
     /// An object written by `who` in its own place inside agreement `id`
     /// (`dir` is `""` or `"evidence/"`).
@@ -1244,7 +1244,7 @@ mod tests {
     fn the_paymaster_is_the_identity_the_proposal_names() {
         let p = proposal("one", 10);
         let id = id_of(&p);
-        let other = entry(&id, "other-escrow@dsp.fyi", "", "committed", 12, json!({ "v": 1, "id": id }));
+        let other = entry(&id, "other-paymaster@dsp.fyi", "", "committed", 12, json!({ "v": 1, "id": id }));
         assert_eq!(derive(&[p.clone(), acceptance(&id, 11), other])[0].state, "accepted");
         assert_eq!(derive(&[p, acceptance(&id, 11), committed(&id, 12)])[0].state, "committed");
     }
@@ -1323,7 +1323,7 @@ mod tests {
             "currencies": ["USD"], "ruling_window_secs": 21600, "conformance": "browserid-pay-paymaster-v2" });
         let provs = [
             obj("/providers/adjudicators/judge@dsp.fyi/", "listing", 3, judge.clone()),
-            obj("/providers/paymasters/escrow@dsp.fyi/", "listing", 4, escrow.clone()),
+            obj("/providers/paymasters/paymaster@dsp.fyi/", "listing", 4, escrow.clone()),
             // Only `/providers/<kind>/<identity>/` + `listing` is a listing.
             obj("/providers/adjudicators/", "old@dsp.fyi", 3, json!({ "identity": "old@dsp.fyi" })),
         ];

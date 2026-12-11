@@ -370,16 +370,16 @@ mod tests {
     /// settles as ruled. The ruling is given the id, since a ruling names
     /// the agreement it rules on. The payee's response is left to the test.
     fn contract(tag: &str, block: u64, payer: &str, payee: &str, pg: &str, ag: &str, ruling: Option<Value>) -> (String, Vec<Obj>) {
-        let proposal = json!({ "tag": tag, "parties": { "proposer": payer, "acceptor": payee }, "roles": { "payer": payer, "payee": payee }, "adjudicator": "judge@d", "paymaster": "escrow@d" });
+        let proposal = json!({ "tag": tag, "parties": { "proposer": payer, "acceptor": payee }, "roles": { "payer": payer, "payee": payee }, "adjudicator": "judge@d", "paymaster": "paymaster@d" });
         let id = crate::index::agreement_id(&proposal);
         let entry = |who: &str, dir: &str, name: &str, block: u64, schema: &str, v: Value| entry(&id, who, dir, name, block, schema, v);
         let ev = |who: &str, name: &str, block: u64, kind: &str| entry(who, "evidence/", name, block, "agreement.evidence.v1", json!({ "id": id, "kind": kind, "by": who }));
-        let settled = |block: u64, outcome: &str| entry("escrow@d", "", "settled", block, "agreement.settled.v1", json!({ "id": id, "outcome": outcome }));
+        let settled = |block: u64, outcome: &str| entry("paymaster@d", "", "settled", block, "agreement.settled.v1", json!({ "id": id, "outcome": outcome }));
         let mut v = vec![entry(payer, "", "proposal", block, "agreement.proposal.v1", proposal.clone())];
         v[0].grantor = Some(pg.into());
         v.push(entry(payee, "", "acceptance", block + 1, "agreement.acceptance.v1", json!({ "id": id })));
         v[1].grantor = Some(ag.into());
-        v.push(entry("escrow@d", "", "committed", block + 2, "agreement.committed.v1", json!({ "id": id })));
+        v.push(entry("paymaster@d", "", "committed", block + 2, "agreement.committed.v1", json!({ "id": id })));
         match ruling {
             Some(mut r) => {
                 r["id"] = json!(id);
@@ -509,7 +509,7 @@ mod tests {
         let card = card_of(&|o| o.id == "proposal" || o.id == "acceptance", vec![]);
         assert_eq!((input(&card)["counted"].clone(), input(&card)["why_not_counted"].clone()), (json!(false), json!("money was never committed")));
         // Committed, then abandoned.
-        let abandoned = entry("ID", "escrow@d", "", "settled", 30, "agreement.settled.v1", json!({ "outcome": "abandoned" }));
+        let abandoned = entry("ID", "paymaster@d", "", "settled", 30, "agreement.settled.v1", json!({ "outcome": "abandoned" }));
         let card = card_of(&|o| ["proposal", "acceptance", "committed"].contains(&o.id.as_str()), vec![abandoned]);
         assert_eq!((input(&card)["counted"].clone(), input(&card)["outcome"].clone()), (json!(true), json!("abandoned")));
         assert_eq!((card["counts"]["settled_ok"].as_f64(), card["counts"]["rulings_against"].as_f64()), (Some(0.0), Some(0.0)));
@@ -519,7 +519,7 @@ mod tests {
         assert_eq!(card["counts"]["rulings_against"], 1.0);
         // The payer acknowledged after disputing: the paymaster settled it as
         // acknowledged, and the ruling that also landed decides nothing.
-        let ack = entry("ID", "escrow@d", "", "settled", 30, "agreement.settled.v1", json!({ "outcome": "acknowledged" }));
+        let ack = entry("ID", "paymaster@d", "", "settled", 30, "agreement.settled.v1", json!({ "outcome": "acknowledged" }));
         let card = card_of(&|o| o.id != "settled", vec![ack]);
         assert_eq!((input(&card)["outcome"].clone(), input(&card)["share"].clone()), (json!("acknowledged"), Value::Null));
         assert_eq!((card["counts"]["settled_ok"].as_f64(), card["counts"]["rulings_against"].as_f64()), (Some(1.0), Some(0.0)));

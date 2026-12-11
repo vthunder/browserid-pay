@@ -91,7 +91,7 @@ Services: <https://pay.dsp.fyi> (paymaster), <https://judge.dsp.fyi>
 Everything below is the same code path as local mode with the stand-ins
 removed. **Status (2026-09-15 evening):** all three services are released with
 TLS; the judge is `danmills+judge@sandmill.org` and the paymaster is
-`danmills+escrow@sandmill.org`, both with listings admitted on chain and
+`danmills+paymaster@sandmill.org`, both with listings admitted on chain and
 served by the indexer. No agreement has been posted to the live chain yet —
 the steps below are what the code does, verified in local mode, not yet
 observed in production.

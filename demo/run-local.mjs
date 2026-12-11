@@ -32,7 +32,7 @@ const BIN = (name) => join(TARGET, "debug", name);
 const PORTS = { idp: 3900, pay: 3300, judge: 3400, index: 3500, manager: 3600 };
 const REPO = "sbo+raw://avail:turing:506/";
 // People (accounts at the paymaster) and their agents (the parties on the record).
-const ALICE = "alice@x.test", BOB = "bob@y.test", JUDGE = "judge@dsp.test", ESCROW = "escrow@dsp.test", FUND = "fund@dsp.test", MANAGER = "manager@dsp.test";
+const ALICE = "alice@x.test", BOB = "bob@y.test", JUDGE = "judge@dsp.test", ESCROW = "paymaster@dsp.test", FUND = "fund@dsp.test", MANAGER = "manager@dsp.test";
 const ALICE_AGENT = "alice+agent@x.test", BOB_AGENT = "bob+agent@y.test";
 const RESPONSE_WINDOW_SECS = 300;
 

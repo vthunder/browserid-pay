@@ -281,7 +281,7 @@ owner on `/sys/contribution`) was found to be refused.
 A `domain.v1` does two things: certify T1 names (`*@<repo-domain>`, issued by
 a browserid primary the repo runs) and self-certify a repository root of trust
 (Identity spec §Domain Objects, Genesis spec §Modes). dsp.fyi runs no primary —
-`escrow@dsp.fyi`, `judge@dsp.fyi`, `fund@dsp.fyi`, and every human and agent
+`paymaster@dsp.fyi`, `judge@dsp.fyi`, `fund@dsp.fyi`, and every human and agent
 here are T0 emails attributed via the pinned broker — so a domain object would
 certify nothing. If dsp.fyi ever publishes a `_browserid` record (hosted primary
 at browserid.me, one DNSSEC TXT), that is a **regenesis** to Mode B, not an
@@ -336,7 +336,7 @@ identity create there and nowhere else under `/agreements/`.
 { "v": 1, "mode": "commitment", "commitment": "sha256:…",
   "parties": { "proposer": "a+agent@x", "acceptor": "b+agent@y" },
   "roles": { "payer": "a+agent@x", "payee": "b+agent@y" },
-  "adjudicator": "judge@dsp.fyi", "paymaster": "escrow@dsp.fyi",
+  "adjudicator": "judge@dsp.fyi", "paymaster": "paymaster@dsp.fyi",
   "contribution": { "recipient": "fund@dsp.fyi", "fn": "max", "amount": "0.01", "percentage": 0.5 },
   "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
   "expires_at": 1900000000 }
@@ -361,7 +361,7 @@ valid paper nobody honours.
 `/providers/paymasters/<identity>/`, id `listing`:
 
 ```json
-{ "v": 1, "identity": "escrow@dsp.fyi", "origin": "https://pay.dsp.fyi",
+{ "v": 1, "identity": "paymaster@dsp.fyi", "origin": "https://pay.dsp.fyi",
   "fee": { "amount": "0.50", "currency": "USD" }, "currencies": ["USD"],
   "ruling_window_secs": 21600, "conformance": "browserid-pay-paymaster-v2" }
 ```

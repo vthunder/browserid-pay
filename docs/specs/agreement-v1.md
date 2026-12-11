@@ -162,7 +162,7 @@ or `{ "content": <string or JSON> }`. Reference:
   "parties": { "proposer": "a+agent@x", "acceptor": "b+agent@y" },
   "roles":   { "payer": "a+agent@x", "payee": "b+agent@y" },
   "adjudicator": "judge@dsp.fyi",        // a record identity
-  "paymaster": "escrow@dsp.fyi",         // a record identity
+  "paymaster": "paymaster@dsp.fyi",         // a record identity
   "contribution": { "recipient": "fund@dsp.fyi", "percentage": 1.0 },   // clear field (the record's policy may enforce a minimum)
   "fees": { "paymaster": "0.50", "adjudicator": "5.00" },               // clear copy of the terms' fees
   "expires_at": 1900000000 }             // offer expiry, UNIX seconds on the record's clock
@@ -260,7 +260,7 @@ A listing on the record, `Path: /providers/paymasters/<identity>/` or
 `/providers/<kind>/$user/**`):
 
 ```json
-{ "v": 1, "identity": "escrow@dsp.fyi", "origin": "https://pay.dsp.fyi",
+{ "v": 1, "identity": "paymaster@dsp.fyi", "origin": "https://pay.dsp.fyi",
   "fee": { "amount": "0.50", "currency": "USD" }, "currencies": ["USD"],
   "ruling_window_secs": 21600, "conformance": "browserid-pay-paymaster-v2" }
 

@@ -85,7 +85,7 @@ A row's `references` give the real path of each entry.
 ```json
 { "id": "agr_…", "state": "settled",
   "proposer": "a+agent@x", "acceptor": "b+agent@y", "payer": "a+agent@x", "payee": "b+agent@y",
-  "adjudicator": "judge@dsp.fyi", "paymaster": "escrow@dsp.fyi", "mode": "commitment",
+  "adjudicator": "judge@dsp.fyi", "paymaster": "paymaster@dsp.fyi", "mode": "commitment",
   "expires_at": 1900000000,
   "proposal_block": 10, "proposal_time": 1765000000,
   "acceptance_block": 11, "acceptance_time": 1765000060,

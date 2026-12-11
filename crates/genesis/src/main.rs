@@ -3,7 +3,7 @@
 //! Modelled on mingo's `mingo genesis` + `deploy/GENESIS.md`, reduced to what
 //! this database needs. The chain is **Mode A** (self-signed `sys`, no domain
 //! object): dsp.fyi runs no browserid primary, so every identity here
-//! (`escrow@dsp.fyi`, `judge@dsp.fyi`, agents, humans) is a T0 email attributed
+//! (`paymaster@dsp.fyi`, `judge@dsp.fyi`, agents, humans) is a T0 email attributed
 //! through the pinned fallback broker (`/sys/trust/brokers`). A `domain.v1`
 //! exists to certify T1 (`*@<repo-domain>`) names or to self-certify a
 //! repository root of trust, neither of which applies (Identity Spec §Domain
@@ -379,7 +379,7 @@ fn probe_proposal(proposer: &str, amount: &str, percentage: f64, probe: u64) -> 
         "v": 1, "mode": "commitment", "commitment": "sha256:probe", "probe": probe,
         "parties": { "proposer": proposer, "acceptor": proposer },
         "roles": { "payer": proposer, "payee": proposer },
-        "adjudicator": "judge@dsp.fyi", "paymaster": "escrow@dsp.fyi",
+        "adjudicator": "judge@dsp.fyi", "paymaster": "paymaster@dsp.fyi",
         "contribution": { "recipient": "fund@dsp.fyi", "fn": "max", "amount": amount, "percentage": percentage },
         "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
         "expires_at": probe
@@ -808,7 +808,7 @@ mod tests {
         assert!(proposal.get("id").is_none());
         assert_eq!(proposal["parties"]["proposer"], "sys");
         // The paymaster is named by identity, and nothing asks for a rating.
-        assert_eq!(proposal["paymaster"], "escrow@dsp.fyi");
+        assert_eq!(proposal["paymaster"], "paymaster@dsp.fyi");
         assert!(proposal.get("min_reputation").is_none());
         // The contribution carries the three fields the floor looks at.
         assert_eq!(proposal["contribution"], serde_json::json!({ "recipient": "fund@dsp.fyi", "fn": "max", "amount": "0.00", "percentage": 0.0 }));

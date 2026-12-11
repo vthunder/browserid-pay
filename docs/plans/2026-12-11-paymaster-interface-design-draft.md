@@ -141,7 +141,7 @@ description. The adjudicator and the parties hold both parts.
 
 ## Finding a paymaster
 
-An agreement names its paymaster by identity: `"paymaster": "escrow@dsp.fyi"`.
+An agreement names its paymaster by identity: `"paymaster": "paymaster@dsp.fyi"`.
 A reader honours a `committed` or `settled` entry only when that identity
 wrote it. No fetch is needed for that.
 
@@ -149,7 +149,7 @@ wrote it. No fetch is needed for that.
 that identity can write (`/providers/paymasters/<identity>/listing`):
 
 ```json
-{ "v": 1, "identity": "escrow@dsp.fyi", "origin": "https://pay.dsp.fyi",
+{ "v": 1, "identity": "paymaster@dsp.fyi", "origin": "https://pay.dsp.fyi",
   "fee": { "amount": "0.50", "currency": "USD" },
   "currencies": ["USD"],
   "conformance": "browserid-pay-paymaster-v2" }

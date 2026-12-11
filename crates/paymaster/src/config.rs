@@ -98,7 +98,7 @@ impl Config {
             currency: get("PAY_CURRENCY", "USD"),
             data_dir: get("PAY_DATA_DIR", "./pay-data"),
             chain_audience: get("PAY_CHAIN_AUDIENCE", chain::DEFAULT_REPO),
-            handle: get("PAY_HANDLE", "escrow"),
+            handle: get("PAY_HANDLE", "paymaster"),
             fee: get("PAY_FEE", "0.50"),
             daemon: get("DAEMON", "https://da.sandmill.org"),
             repo: env::var("REPO").unwrap_or_else(|_| get("PAY_CHAIN_AUDIENCE", chain::DEFAULT_REPO)),

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 const ORIGIN: &str = "https://judge.test";
 const JUDGE: &str = "judge@dsp.fyi";
-const PAYMASTER: &str = "escrow@dsp.test";
+const PAYMASTER: &str = "paymaster@dsp.test";
 const A: &str = "a@x.test";
 const B: &str = "b@y.test";
 /// Where a fresh fake record's clock starts.

@@ -13,7 +13,7 @@ import {
 } from "../index.mjs";
 
 export const REPO = "sbo+raw://avail:turing:506/";
-export const PAYMASTER = "escrow@dsp.fyi", JUDGE = "judge@dsp.fyi", MANAGER = "manager@dsp.fyi", FUND = "fund@dsp.fyi";
+export const PAYMASTER = "paymaster@dsp.fyi", JUDGE = "judge@dsp.fyi", MANAGER = "manager@dsp.fyi", FUND = "fund@dsp.fyi";
 
 const b64uJson = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const jwsLike = (claims) => `${b64uJson({ alg: "ML-DSA-44" })}.${b64uJson(claims)}.sig`;

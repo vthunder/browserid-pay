@@ -48,7 +48,7 @@
     "events": [
       { "kind": "proposal",   "by": "danmills+alice@sandmill.org", "block": 3886300 },
       { "kind": "acceptance", "by": "danmills+bob@sandmill.org",   "block": 3886312 },
-      { "kind": "lock",       "by": "danmills+escrow@sandmill.org","block": 3886320 },
+      { "kind": "lock",       "by": "danmills+paymaster@sandmill.org","block": 3886320 },
       { "kind": "handoff",    "by": "danmills+alice@sandmill.org", "block": 3886331, "commitment": "sha256:9c1e…", "manifest": { "count": 10 } },
       { "kind": "receipt",    "by": "danmills+bob@sandmill.org",   "block": 3886340, "ok": true },
       { "kind": "delivery",   "by": "danmills+bob@sandmill.org",   "block": 3886355, "commitment": "sha256:82a3…" },

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) const ORIGIN: &str = "https://pay.test";
 const ISSUER: &str = "idp.test";
 /// This paymaster's identity on the record.
-pub(crate) const ME: &str = "escrow@dsp.test";
+pub(crate) const ME: &str = "paymaster@dsp.test";
 /// The two agents, and the people they act for.
 const ALICE: &str = "alice+agent@x.test";
 const BOB: &str = "bob+agent@y.test";
@@ -589,7 +589,7 @@ async fn no_contract_unless_proposal_and_acceptance_are_confirmed_and_in_order()
 async fn wrong_paymaster_when_the_proposal_names_another() {
     let s = setup();
     let mut p = proposal("w1");
-    p["paymaster"] = json!("other-escrow@dsp.test");
+    p["paymaster"] = json!("other-paymaster@dsp.test");
     let id = s.agree_on(p);
     assert_eq!(refused(&s.cx(), request_for(&s.grant(), &id, money_part("w1", None))).await, "wrong_paymaster");
     // The origin is not the identity.

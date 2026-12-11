@@ -368,13 +368,13 @@ mod tests {
     async fn poll_once_builds_the_index_from_the_daemon_reads() {
         // A proposal sits at its proposer's own place, under the id its
         // payload hashes to, and the record attributes it to the proposer.
-        let payload = json!({ "parties": { "proposer": "a@x", "acceptor": "b@y" }, "roles": { "payer": "a@x", "payee": "b@y" }, "adjudicator": "judge@dsp.fyi", "paymaster": "escrow@dsp.fyi" });
+        let payload = json!({ "parties": { "proposer": "a@x", "acceptor": "b@y" }, "roles": { "payer": "a@x", "payee": "b@y" }, "adjudicator": "judge@dsp.fyi", "paymaster": "paymaster@dsp.fyi" });
         let id = index::agreement_id(&payload);
         let mut proposal = obj(&format!("/agreements/{id}/a@x/"), "proposal", 3, Some("agreement.proposal.v1"), payload);
         proposal.creator = "a@x".into();
         let chain = Fake(vec![
             obj("/sys/", "contribution", 1, Some("contribution.v1"), json!({ "recipient": "fund@dsp.fyi", "suggested_percentage": 1.0 })),
-            obj("/providers/paymasters/escrow@dsp.fyi/", "listing", 2, Some("provider.v1"), json!({ "v": 1, "identity": "escrow@dsp.fyi", "origin": "https://pay.dsp.fyi", "fee": { "amount": "0.50", "currency": "USD" }, "currencies": ["USD"], "ruling_window_secs": 21600, "conformance": "browserid-pay-paymaster-v2" })),
+            obj("/providers/paymasters/paymaster@dsp.fyi/", "listing", 2, Some("provider.v1"), json!({ "v": 1, "identity": "paymaster@dsp.fyi", "origin": "https://pay.dsp.fyi", "fee": { "amount": "0.50", "currency": "USD" }, "currencies": ["USD"], "ruling_window_secs": 21600, "conformance": "browserid-pay-paymaster-v2" })),
             proposal,
             obj("/u/b@y/attestations/a@x/", "agreement:completed", 4, Some("attestation.v1"), json!({ "subject": "a@x", "type": "agreement:completed", "value": { "contract": id } })),
         ]);
@@ -384,7 +384,7 @@ mod tests {
         assert_eq!(index.agreements_by_party("a@x").unwrap()[0].state, "proposed");
         assert_eq!(index.agreement(&id).unwrap().unwrap().references[0].path, format!("/agreements/{id}/a@x/"));
         assert_eq!(index.attestations_by_subject("a@x", None).unwrap().len(), 1);
-        assert_eq!(index.providers("paymasters").unwrap()[0]["name"], "escrow@dsp.fyi");
+        assert_eq!(index.providers("paymasters").unwrap()[0]["name"], "paymaster@dsp.fyi");
         assert_eq!(index.providers("paymasters").unwrap()[0]["listing"]["ruling_window_secs"], 21600);
         assert_eq!(index.meta("state_root").unwrap().unwrap()["block"], 42);
         assert_eq!(root.time, Some(1_765_000_000), "the record's time comes from the head");

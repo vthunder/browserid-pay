@@ -5,7 +5,7 @@ status: in-progress
 type: task
 priority: normal
 created_at: 2026-12-11T14:26:45Z
-updated_at: 2026-12-11T14:34:59Z
+updated_at: 2026-12-11T23:41:46Z
 ---
 
 Dan, 2026-12-11: custodian, money-holder and payment provider were being used for the same party. The term is **paymaster** (Dan leaned to it over cashier). What Dulybound's screens call it is not settled. The card network or processor behind it is the card processor. Nothing is on the live record yet, so the wire format changed without a compatibility path.
@@ -29,3 +29,7 @@ Dan, 2026-12-11: custodian, money-holder and payment provider were being used fo
 - [ ] The image is now ghcr.io/vthunder/browserid-pay/paymaster: a new package; check the host can pull it
 - [ ] Indexer route is now `GET /v1/providers/paymasters`
 - [ ] After deploy: confirm the service came up with its old database and identity (the carry-over ran)
+
+## 2026-12-12: the paymaster's address is paymaster@dsp.fyi
+
+Dan's decision from the design pass (the word escrow is not used on screens). PAY_HANDLE now defaults to paymaster and the docs, specs and tests use paymaster@. On the host this is a new identity: provision it, write its listing, and name it in new agreements; escrow@dsp.fyi stays the paymaster of agreements that already name it.
