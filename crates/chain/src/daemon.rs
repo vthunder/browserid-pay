@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 /// A confirmed-or-pending object as the daemon serves it: we keep the
-/// attributed author (`creator`), the payload (`value`), confirmation, and the
-/// DA block it landed in.
+/// attributed author (`creator`), the payload (`value`), confirmation, and
+/// where and when the record included it.
 #[derive(Debug, Clone)]
 pub struct ObjectView {
     pub path: String,
@@ -17,29 +17,32 @@ pub struct ObjectView {
     pub creator: String,
     pub value: Value,
     pub confirmed: bool,
-    /// The Avail block this object was included in, `None` while it is still
-    /// pending. This is the only time in the system no party controls: heights
-    /// are assigned by the chain, the daemon processes only FINALIZED blocks
-    /// (`sbo-daemon` `lc.rs: subscribe_blocks`), and the number is the Avail
-    /// block number — global across apps, since one block is read for several
-    /// app_ids at once (`sync.rs: fetch_block_data_multi`).
-    ///
-    /// Prefer this over any timestamp in a payload: a payload time is the
-    /// writer's claim about itself and nothing validates it
-    /// (`browserid-pay-e1ou`).
+    /// The object's place in the record's ORDER, `None` while it is still
+    /// pending. Use it to sort entries and for nothing else: it is a block
+    /// number today and need not be one tomorrow. Never do arithmetic on it.
     pub block: Option<u64>,
+    /// The TIME the record gave this object when it included it (UNIX
+    /// seconds), `None` while it is pending (it has not landed, so it has met
+    /// no deadline). This is the only time on an entry that its writer did not
+    /// choose, so it is what every deadline is compared with. A time inside a
+    /// payload is the writer's claim about itself and nothing validates it
+    /// (`browserid-pay-e1ou`, `browserid-pay-m0zt`).
+    pub time: Option<i64>,
 }
 
 #[async_trait]
 pub trait ChainReader: Send + Sync {
     async fn get_object(&self, path: &str, id: &str) -> Result<Option<ObjectView>>;
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectView>>;
-    /// The chain's current head: the newest finalized block the daemon has
-    /// processed. This is "now" for anything measured in block heights.
+    /// The record's current time (UNIX seconds): the inclusion time of the
+    /// newest entry-bearing position the daemon has processed. This is "now"
+    /// for every deadline. A deadline has passed once this is past it: no
+    /// entry still to come can be given an earlier time. Never use the
+    /// service's own clock for that.
     ///
     /// Deliberately fallible and deliberately NOT defaulted: a caller that
-    /// cannot read the head must fail closed rather than guess a deadline.
-    async fn head_block(&self) -> Result<u64>;
+    /// cannot read it must fail closed rather than guess.
+    async fn now(&self) -> Result<i64>;
 }
 
 #[async_trait]
@@ -70,6 +73,8 @@ impl DaemonReader {
             value: v.get("value").cloned().unwrap_or(Value::Null),
             confirmed: v["confirmed"].as_bool().unwrap_or(false),
             block: v["block"].as_u64(),
+            // A time is honoured only on a confirmed entry.
+            time: if v["confirmed"].as_bool().unwrap_or(false) { v["time"].as_i64() } else { None },
         })
     }
 }
@@ -104,17 +109,17 @@ impl ChainReader for DaemonReader {
         Ok(arr.iter().filter_map(Self::view).collect())
     }
 
-    async fn head_block(&self) -> Result<u64> {
+    async fn now(&self) -> Result<i64> {
         let v: Value = self
             .http
-            .get(format!("{}/v1/state-root", self.daemon))
+            .get(format!("{}/v1/head", self.daemon))
             .query(&[("repo", &self.repo)])
             .send()
             .await?
             .error_for_status()?
             .json()
             .await?;
-        v["block"].as_u64().context("state-root: no block")
+        v["time"].as_i64().context("head: the daemon reports no record time")
     }
 }
 
@@ -165,15 +170,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A confirmed object carries its block. This is the only time in the
-    /// system no party controls, so it is what deadlines are measured against
-    /// (`browserid-pay-e1ou`) — never a timestamp in the payload.
+    /// A confirmed object carries its place in the order and the time the
+    /// record gave it. That time is what deadlines are measured against
+    /// (`browserid-pay-m0zt`) — never a timestamp in the payload.
     #[test]
-    fn view_reads_the_block() {
+    fn view_reads_the_order_and_the_time() {
         let v = json!({ "path": "/agreements/a/", "id": "proposal", "creator": "a@x.test",
-                        "value": { "v": 1 }, "confirmed": true, "block": 3_885_219u64 });
+                        "value": { "v": 1 }, "confirmed": true, "block": 3_885_219u64, "time": 1_765_000_000i64 });
         let o = DaemonReader::view(&v).expect("view");
         assert_eq!(o.block, Some(3_885_219));
+        assert_eq!(o.time, Some(1_765_000_000));
         assert!(o.confirmed);
     }
 
@@ -182,9 +188,10 @@ mod tests {
     #[test]
     fn pending_objects_have_no_block() {
         let v = json!({ "path": "/agreements/a/", "id": "delivery", "creator": "b@y.test",
-                        "value": { "v": 1 }, "confirmed": false });
+                        "value": { "v": 1 }, "confirmed": false, "time": 1_765_000_000i64 });
         let o = DaemonReader::view(&v).expect("view");
         assert_eq!(o.block, None);
+        assert_eq!(o.time, None, "a pending entry has no time, whatever the daemon says");
         assert!(!o.confirmed);
     }
 

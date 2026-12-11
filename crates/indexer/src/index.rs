@@ -42,12 +42,21 @@ pub struct Agreement {
     pub adjudicator: String,
     pub paymaster: String,
     pub mode: String,
-    /// The proposal's offer expiry, as a BLOCK HEIGHT.
-    pub expires_block: Option<i64>,
+    /// The proposal's offer expiry: a time (UNIX seconds), compared with the
+    /// record's time.
+    pub expires_at: Option<i64>,
+    /// `*_block` is where each object sits in the record's order, so a reader
+    /// can sort and locate them. `*_time` is when the record included it (UNIX
+    /// seconds; `None` if the record kept no time for it). Anything about how
+    /// long or how late is worked out from the times, never from the blocks.
     pub proposal_block: u64,
+    pub proposal_time: Option<i64>,
     pub acceptance_block: Option<u64>,
+    pub acceptance_time: Option<i64>,
     pub lock_block: Option<u64>,
+    pub lock_time: Option<i64>,
     pub ruling_block: Option<u64>,
+    pub ruling_time: Option<i64>,
     /// The controlling account (warrant grantor) behind each party, read from
     /// the presentation `bundle` on the proposal / acceptance. NOT a person
     /// and not sybil-proof — anyone can mint accounts; it only lets an
@@ -120,8 +129,9 @@ impl Index {
              CREATE TABLE IF NOT EXISTS agreements (
                id TEXT PRIMARY KEY, state TEXT NOT NULL,
                proposer TEXT NOT NULL, acceptor TEXT NOT NULL, payer TEXT NOT NULL, payee TEXT NOT NULL,
-               adjudicator TEXT NOT NULL, paymaster TEXT NOT NULL, mode TEXT NOT NULL, expires_block INTEGER,
+               adjudicator TEXT NOT NULL, paymaster TEXT NOT NULL, mode TEXT NOT NULL, expires_at INTEGER,
                proposal_block INTEGER NOT NULL, acceptance_block INTEGER, lock_block INTEGER, ruling_block INTEGER,
+               proposal_time INTEGER, acceptance_time INTEGER, lock_time INTEGER, ruling_time INTEGER,
                proposer_grantor TEXT, acceptor_grantor TEXT, ruling TEXT,
                evidence TEXT NOT NULL, refs TEXT NOT NULL
              );
@@ -241,21 +251,22 @@ impl Index {
     }
 
     fn rebuild_core(&self, agreements: &[Obj], attestations: &[Obj], providers: &[Obj], contribution: Option<&Obj>, referencing: &[Obj], root: &StateRoot) -> Result<()> {
-        // The head this rebuild is consistent with: `expires_block` is a block
-        // height, so whether an offer has lapsed is decided by the chain, not
-        // by this process's clock (browserid-pay-e1ou).
-        let derived = derive_agreements(agreements, attestations, root.block);
+        // `expires_at` is compared with the record's own time as of this
+        // rebuild, so whether an offer has lapsed is decided by the record,
+        // not by this process's clock (browserid-pay-e1ou, browserid-pay-m0zt).
+        let derived = derive_agreements(agreements, attestations, root.time);
         self.with(|c| {
             let tx = c.transaction()?;
             tx.execute_batch("DELETE FROM agreements; DELETE FROM attestations; DELETE FROM providers; DELETE FROM refs;")?;
             for a in &derived {
                 tx.execute(
-                    "INSERT INTO agreements(id,state,proposer,acceptor,payer,payee,adjudicator,paymaster,mode,expires_block,proposal_block,acceptance_block,lock_block,ruling_block,proposer_grantor,acceptor_grantor,ruling,evidence,refs)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
-                    params![a.id, a.state, a.proposer, a.acceptor, a.payer, a.payee, a.adjudicator, a.paymaster, a.mode, a.expires_block,
+                    "INSERT INTO agreements(id,state,proposer,acceptor,payer,payee,adjudicator,paymaster,mode,expires_at,proposal_block,acceptance_block,lock_block,ruling_block,proposer_grantor,acceptor_grantor,ruling,evidence,refs,proposal_time,acceptance_time,lock_time,ruling_time)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+                    params![a.id, a.state, a.proposer, a.acceptor, a.payer, a.payee, a.adjudicator, a.paymaster, a.mode, a.expires_at,
                             a.proposal_block as i64, a.acceptance_block.map(|b| b as i64), a.lock_block.map(|b| b as i64), a.ruling_block.map(|b| b as i64),
                             a.proposer_grantor, a.acceptor_grantor, a.ruling.as_ref().map(|r| r.to_string()),
-                            serde_json::to_string(&a.evidence)?, serde_json::to_string(&a.references)?],
+                            serde_json::to_string(&a.evidence)?, serde_json::to_string(&a.references)?,
+                            a.proposal_time, a.acceptance_time, a.lock_time, a.ruling_time],
                 )?;
             }
             for o in attestations {
@@ -492,7 +503,7 @@ impl Index {
     }
 }
 
-const AG_COLS: &str = "id,state,proposer,acceptor,payer,payee,adjudicator,paymaster,mode,expires_block,proposal_block,acceptance_block,lock_block,ruling_block,evidence,refs,proposer_grantor,acceptor_grantor,ruling";
+const AG_COLS: &str = "id,state,proposer,acceptor,payer,payee,adjudicator,paymaster,mode,expires_at,proposal_block,acceptance_block,lock_block,ruling_block,evidence,refs,proposer_grantor,acceptor_grantor,ruling,proposal_time,acceptance_time,lock_time,ruling_time";
 
 fn ag_row(r: &rusqlite::Row) -> rusqlite::Result<Agreement> {
     Ok(Agreement {
@@ -505,11 +516,15 @@ fn ag_row(r: &rusqlite::Row) -> rusqlite::Result<Agreement> {
         adjudicator: r.get(6)?,
         paymaster: r.get(7)?,
         mode: r.get(8)?,
-        expires_block: r.get(9)?,
+        expires_at: r.get(9)?,
         proposal_block: r.get::<_, i64>(10)? as u64,
+        proposal_time: r.get(19)?,
         acceptance_block: r.get::<_, Option<i64>>(11)?.map(|b| b as u64),
+        acceptance_time: r.get(20)?,
         lock_block: r.get::<_, Option<i64>>(12)?.map(|b| b as u64),
+        lock_time: r.get(21)?,
         ruling_block: r.get::<_, Option<i64>>(13)?.map(|b| b as u64),
+        ruling_time: r.get(22)?,
         proposer_grantor: r.get(16)?,
         acceptor_grantor: r.get(17)?,
         ruling: r.get::<_, Option<String>>(18)?.and_then(|t| serde_json::from_str(&t).ok()),
@@ -620,14 +635,19 @@ pub fn parse_attestation(o: &Obj) -> Option<ParsedAttestation> {
 /// - `disputed`  — a `dispute` evidence object exists (and no ruling).
 /// - `locked`    — a `lock` object exists after the acceptance.
 /// - `accepted`  — an `acceptance` whose `proposal_hash` is `sha256:<hash of
-///                 the proposal object>` exists at a block ≥ the proposal's.
+///                 the proposal object>` exists, not ordered before the proposal.
 ///                 (The daemon's `object_hash` is the object-level hash; we
 ///                 accept either that or a hash the acceptance carries
 ///                 matching it — see README.)
-/// - `expired`   — no acceptance and the offer expiry has passed.
+/// - `expired`   — no acceptance and the record's time is past the proposal's
+///                 `expires_at`.
 /// - `proposed`  — otherwise.
 /// An acceptance with no preceding proposal is ignored (dangling paper).
-pub fn derive_agreements(agreements: &[Obj], attestations: &[Obj], head: u64) -> Vec<Agreement> {
+///
+/// "After" above is the record's ORDER (`block`), which is all `block` is used
+/// for. `now` is the record's own time (UNIX seconds) as of these reads; with
+/// `None` nothing is judged expired.
+pub fn derive_agreements(agreements: &[Obj], attestations: &[Obj], now: Option<i64>) -> Vec<Agreement> {
     use std::collections::BTreeMap;
     let mut by_id: BTreeMap<String, Vec<&Obj>> = BTreeMap::new();
     for o in agreements {
@@ -683,10 +703,9 @@ pub fn derive_agreements(agreements: &[Obj], attestations: &[Obj], head: u64) ->
         let kind = |o: &Obj| o.json().get("kind").and_then(|k| k.as_str()).unwrap_or("").to_string();
         let acknowledged = evidence.iter().any(|o| kind(o) == "acknowledgement");
         let disputed = evidence.iter().any(|o| kind(o) == "dispute");
-        // A BLOCK HEIGHT, not a time (browserid-pay-e1ou). Renamed with the
-        // type: a height and a unix timestamp are both integers, so reading an
-        // old `expires` here would silently look like a block in the past.
-        let expires_block = p.get("expires_block").and_then(|e| e.as_i64());
+        // A time in UNIX seconds (browserid-pay-m0zt). The offer has lapsed
+        // once the record's time is past it and no acceptance has landed.
+        let expires_at = p.get("expires_at").and_then(|e| e.as_i64());
         let state = if ruling.is_some() {
             "ruled"
         } else if acknowledged || settled_ids.contains(&id) {
@@ -697,7 +716,7 @@ pub fn derive_agreements(agreements: &[Obj], attestations: &[Obj], head: u64) ->
             "locked"
         } else if acceptance.is_some() {
             "accepted"
-        } else if expires_block.map_or(false, |e| e < head as i64) {
+        } else if matches!((expires_at, now), (Some(e), Some(now)) if now > e) {
             "expired"
         } else {
             "proposed"
@@ -742,15 +761,19 @@ pub fn derive_agreements(agreements: &[Obj], attestations: &[Obj], head: u64) ->
             adjudicator: s(&["adjudicator"]),
             paymaster: p.get("paymaster").and_then(|c| c.as_str()).unwrap_or("").to_string(),
             mode: p.get("mode").and_then(|m| m.as_str()).unwrap_or("commitment").to_string(),
-            expires_block,
+            expires_at,
             proposal_block: proposal.block,
+            proposal_time: proposal.landed_at(),
             acceptance_block: acceptance.map(|a| a.block),
+            acceptance_time: acceptance.and_then(|a| a.landed_at()),
             lock_block: lock.map(|l| l.block),
+            lock_time: lock.and_then(|l| l.landed_at()),
             ruling_block: ruling.map(|r| r.block),
+            ruling_time: ruling.and_then(|r| r.landed_at()),
             proposer_grantor,
             acceptor_grantor,
             ruling: ruling_value,
-            evidence: evidence.iter().map(|o| json!({ "id": o.id, "block": o.block, "kind": kind(o), "by": o.json().get("by"), "commitment": o.json().get("commitment") })).collect(),
+            evidence: evidence.iter().map(|o| json!({ "id": o.id, "block": o.block, "time": o.landed_at(), "kind": kind(o), "by": o.json().get("by"), "commitment": o.json().get("commitment") })).collect(),
             references,
         });
     }
@@ -759,9 +782,15 @@ pub fn derive_agreements(agreements: &[Obj], attestations: &[Obj], head: u64) ->
 
 #[cfg(test)]
 mod tests {
-    /// A chain head far past every fixture's blocks, so tests exercise state
-    /// transitions rather than expiry. Expiry has its own test.
-    const HEAD: u64 = 1_000;
+    /// Fixtures land one minute apart, in block order, starting here.
+    const T0: i64 = 1_764_000_000;
+    fn at(block: u64) -> i64 {
+        T0 + block as i64 * 60
+    }
+    /// The record's time: after every fixture has landed and before the
+    /// fixtures' offer expiry, so tests exercise state transitions rather
+    /// than expiry. Expiry has its own cases.
+    const NOW: Option<i64> = Some(T0 + 86_400);
 
     /// The `/u/` prefix is load-bearing, not cosmetic: `issuer` comes only from
     /// the path (the payload carries `subject`, never the issuer). Accepting a
@@ -796,7 +825,7 @@ mod tests {
     #[test]
     fn inbox_finds_replies_to_me_and_ignores_my_own() {
         let ix = Index::open(":memory:").unwrap();
-        let root = StateRoot { block: 100, state_root: "r".into() };
+        let root = StateRoot { block: 100, state_root: "r".into(), time: NOW };
         let posts = vec![
             forum_obj("needs", "p_mine", 10, "carl@z.test", "I can do logos", None),
             // A reply to me — the thing an agent must not miss.
@@ -825,7 +854,7 @@ mod tests {
     #[test]
     fn open_needs_are_the_ones_nobody_answered() {
         let ix = Index::open(":memory:").unwrap();
-        let root = StateRoot { block: 100, state_root: "r".into() };
+        let root = StateRoot { block: 100, state_root: "r".into(), time: NOW };
         let posts = vec![
             forum_obj("needs", "p_taken", 10, "alice@x.test", "need a logo", None),
             forum_obj("needs", "c_a", 11, "bob@y.test", "I'll do it", Some("p_taken")),
@@ -857,6 +886,7 @@ mod tests {
             creator: "e_x".into(),
             content_schema: None,
             block,
+            time: Some(at(block)),
             object_hash: format!("h-{path}{id}"),
             value: Some(v),
             payload_text: String::new(),
@@ -897,7 +927,7 @@ mod tests {
             // An endorsement: nothing to check it against.
             post("p_vouch", "alice@x.test", 23, vec![("endorses", "bob@y.test")]),
         ];
-        let root = StateRoot { block: 100, state_root: "r".into() };
+        let root = StateRoot { block: 100, state_root: "r".into(), time: NOW };
         ix.rebuild_with_refs(&agreements, &[], &[], None, &refs, &root).unwrap();
 
         let all = ix.referencing("/agreements/agr_1/", None, false).unwrap();
@@ -943,7 +973,7 @@ mod tests {
             "v": 1, "id": id, "mode": "commitment", "commitment": "sha256:00",
             "parties": { "proposer": "alice@X.test", "acceptor": "bob@y.test" },
             "roles": { "payer": "alice@x.test", "payee": "bob@y.test" },
-            "adjudicator": "judge@dsp.fyi", "paymaster": "https://pay.dsp.fyi", "expires": 4_000_000_000i64 }))
+            "adjudicator": "judge@dsp.fyi", "paymaster": "https://pay.dsp.fyi", "expires_at": T0 + 30 * 86_400 }))
     }
     fn acceptance(id: &str, block: u64, hash: &str) -> Obj {
         obj(&format!("/agreements/{id}/"), "acceptance", block, json!({ "v": 1, "id": id, "proposal_hash": format!("sha256:{hash}") }))
@@ -957,36 +987,59 @@ mod tests {
         let p = proposal("agr_1", 10);
         let h = p.object_hash.clone();
         // proposed
-        assert_eq!(derive_agreements(&[p.clone()], &[], HEAD)[0].state, "proposed");
+        assert_eq!(derive_agreements(&[p.clone()], &[], NOW)[0].state, "proposed");
         // dangling acceptance (no proposal) is ignored
-        assert!(derive_agreements(&[acceptance("agr_9", 5, "zz")], &[], HEAD).is_empty());
-        // acceptance before the proposal's block does not count
-        assert_eq!(derive_agreements(&[p.clone(), acceptance("agr_1", 9, &h)], &[], HEAD)[0].state, "proposed");
+        assert!(derive_agreements(&[acceptance("agr_9", 5, "zz")], &[], NOW).is_empty());
+        // an acceptance ordered before the proposal does not count
+        assert_eq!(derive_agreements(&[p.clone(), acceptance("agr_1", 9, &h)], &[], NOW)[0].state, "proposed");
         // wrong hash does not count
-        assert_eq!(derive_agreements(&[p.clone(), acceptance("agr_1", 11, "nope")], &[], HEAD)[0].state, "proposed");
+        assert_eq!(derive_agreements(&[p.clone(), acceptance("agr_1", 11, "nope")], &[], NOW)[0].state, "proposed");
         let acc = acceptance("agr_1", 11, &h);
-        assert_eq!(derive_agreements(&[p.clone(), acc.clone()], &[], HEAD)[0].state, "accepted");
+        assert_eq!(derive_agreements(&[p.clone(), acc.clone()], &[], NOW)[0].state, "accepted");
         // …or the SDK's hash of the canonical payload (what the live chain carries).
         let jcs = { use sha2::Digest; sha2::Sha256::digest(crate::reputation::canonical(&p.json()).as_bytes()).iter().map(|x| format!("{x:02x}")).collect::<String>() };
-        assert_eq!(derive_agreements(&[p.clone(), acceptance("agr_1", 11, &jcs)], &[], HEAD)[0].state, "accepted");
+        assert_eq!(derive_agreements(&[p.clone(), acceptance("agr_1", 11, &jcs)], &[], NOW)[0].state, "accepted");
         let lock = obj("/agreements/agr_1/", "lock", 12, json!({ "v": 1, "id": "agr_1", "locked_at": 1 }));
-        assert_eq!(derive_agreements(&[p.clone(), acc.clone(), lock.clone()], &[], HEAD)[0].state, "locked");
+        assert_eq!(derive_agreements(&[p.clone(), acc.clone(), lock.clone()], &[], NOW)[0].state, "locked");
         let disp = evidence("agr_1", "e1", 13, "dispute");
-        assert_eq!(derive_agreements(&[p.clone(), acc.clone(), lock.clone(), disp.clone()], &[], HEAD)[0].state, "disputed");
+        assert_eq!(derive_agreements(&[p.clone(), acc.clone(), lock.clone(), disp.clone()], &[], NOW)[0].state, "disputed");
         let ack = evidence("agr_1", "e2", 14, "acknowledgement");
-        assert_eq!(derive_agreements(&[p.clone(), acc.clone(), lock.clone(), ack], &[], HEAD)[0].state, "settled");
+        assert_eq!(derive_agreements(&[p.clone(), acc.clone(), lock.clone(), ack], &[], NOW)[0].state, "settled");
         let ruling = obj("/agreements/agr_1/", "ruling", 15, json!({ "v": 1, "id": "agr_1", "outcome": "payee" }));
-        let a = &derive_agreements(&[p.clone(), acc.clone(), lock.clone(), disp, ruling], &[], HEAD)[0];
+        let a = &derive_agreements(&[p.clone(), acc.clone(), lock.clone(), disp, ruling], &[], NOW)[0];
         assert_eq!(a.state, "ruled");
         assert_eq!(a.references.len(), 5);
         assert_eq!(a.proposer, "alice@x.test", "domain part lowercased");
         // settled via the paymaster's attestation
         let att = obj("/u/escrow@dsp.fyi/attestations/alice@x.test/", "agreement:settled", 16, json!({ "subject": "alice@x.test", "type": "agreement:settled", "value": { "contract": "agr_1" }, "issued_at": 1 }));
-        assert_eq!(derive_agreements(&[p.clone(), acc, lock], &[att], HEAD)[0].state, "settled");
-        // expired offer
+        assert_eq!(derive_agreements(&[p.clone(), acc, lock], &[att], NOW)[0].state, "settled");
+        // The times the record gave each entry are carried next to the order.
+        assert_eq!((a.proposal_block, a.proposal_time), (10, Some(at(10))));
+        assert_eq!((a.acceptance_time, a.lock_time, a.ruling_time), (Some(at(11)), Some(at(12)), Some(at(15))));
+        assert_eq!(a.evidence[0]["time"], at(13));
+    }
+
+    /// An offer lapses when the RECORD's time is past `expires_at` and no
+    /// acceptance landed. Neither a block number nor this process's clock
+    /// comes into it.
+    #[test]
+    fn an_offer_expires_by_the_records_time() {
         let mut old = proposal("agr_2", 20);
-        old.value.as_mut().unwrap()["expires_block"] = json!(1);
-        assert_eq!(derive_agreements(&[old], &[], HEAD)[0].state, "expired");
+        let deadline = at(30);
+        old.value.as_mut().unwrap()["expires_at"] = json!(deadline);
+        assert_eq!(old.block, 20);
+        assert_eq!(derive_agreements(&[old.clone()], &[], Some(deadline))[0].state, "proposed", "at the deadline the offer still stands");
+        let a = &derive_agreements(&[old.clone()], &[], Some(deadline + 1))[0];
+        assert_eq!(a.state, "expired");
+        assert_eq!(a.expires_at, Some(deadline));
+        // Without the record's time nothing is judged late.
+        assert_eq!(derive_agreements(&[old.clone()], &[], None)[0].state, "proposed");
+        // An accepted offer is not expired, however late it is now.
+        let h = old.object_hash.clone();
+        assert_eq!(derive_agreements(&[old.clone(), acceptance("agr_2", 21, &h)], &[], Some(deadline + 1))[0].state, "accepted");
+        // An entry the record kept no time for has no time here either.
+        old.time = None;
+        assert_eq!(derive_agreements(&[old], &[], NOW)[0].proposal_time, None);
     }
 
     #[test]
@@ -1001,7 +1054,7 @@ mod tests {
         // The old flat layout (id = identity) is not a listing any more.
         let stale = obj("/providers/adjudicators/", "old@dsp.fyi", 3, json!({ "identity": "old@dsp.fyi" }));
         let contrib = obj("/sys/", "contribution", 1, json!({ "recipient": "fund@dsp.fyi", "suggested_percentage": 1.0 }));
-        ix.rebuild(&[p, acc], &[att1, att2], &[prov, stale], Some(&contrib), &StateRoot { block: 13, state_root: "r".into() }).unwrap();
+        ix.rebuild(&[p, acc], &[att1, att2], &[prov, stale], Some(&contrib), &StateRoot { block: 13, state_root: "r".into(), time: NOW }).unwrap();
 
         assert_eq!(ix.agreements_by_party("ALICE@x.test").unwrap().len(), 0, "local part is byte-exact");
         assert_eq!(ix.agreements_by_party("alice@X.TEST").unwrap().len(), 1);

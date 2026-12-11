@@ -43,7 +43,7 @@ export function commitment(value) {
 // deal is about. Mirrors crates/chain/src/terms.rs.
 
 /** The members of the terms that make up the money part. */
-export const MONEY_KEYS = ["price", "fees", "contribution", "latest_deadline_block"];
+export const MONEY_KEYS = ["price", "fees", "contribution", "latest_deadline_at"];
 
 /** `{ money, rest }` for flat terms. */
 export function termsParts(terms) {

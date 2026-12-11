@@ -84,8 +84,24 @@ async fn main() -> anyhow::Result<()> {
 /// One full rebuild from the daemon's confirmed reads. Returns the state
 /// root the reads were taken against (read first, so results are never
 /// newer than the root we advertise).
+///
+/// The record's time is read before anything else. Whatever is listed
+/// afterwards includes every entry the record timed at or before it, so an
+/// offer with no acceptance in the listing and an expiry before that time has
+/// really lapsed.
 pub async fn poll_once(chain: &dyn Chain, index: &Index) -> anyhow::Result<StateRoot> {
-    let root = chain.state_root().await?;
+    let now = match chain.head().await {
+        Ok(h) => h.time,
+        Err(e) if chain::is_unknown_repo(&e) => return Err(e),
+        Err(e) => {
+            // Without the record's time nothing is judged expired and tenure
+            // reads as zero; the rest of the index is still worth serving.
+            tracing::warn!("could not read the record's time: {e:#}");
+            None
+        }
+    };
+    let mut root = chain.state_root().await?;
+    root.time = now;
     let agreements = chain.list_prefix("/agreements/").await?;
     let providers = chain.list_prefix("/providers/").await?;
     let attestations = chain.list_schema("attestation.v1").await?;
@@ -103,7 +119,7 @@ pub async fn poll_once(chain: &dyn Chain, index: &Index) -> anyhow::Result<State
     }
     let referencing: Vec<Obj> = forum.iter().filter(|o| !o.related.is_empty()).cloned().collect();
     index.rebuild_all(&agreements, &attestations, &providers, contribution, &referencing, &forum, &root)?;
-    tracing::info!(block = root.block, agreements = agreements.len(), attestations = attestations.len(),
+    tracing::info!(block = root.block, time = ?root.time, agreements = agreements.len(), attestations = attestations.len(),
         providers = providers.len(), refs = referencing.len(), posts = forum.len(), "indexed");
     Ok(root)
 }
@@ -291,8 +307,9 @@ async fn reputation(State(app): State<App>, Query(q): Query<SubjectQ>) -> Respon
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "subject (an identity) is required" }))).into_response();
     };
     let root = app.index.meta("state_root").ok().flatten();
-    let block = root.as_ref().and_then(|r| r["block"].as_u64()).unwrap_or(0);
-    let mut card = match reputation::scorecard(&app.index, &subject, block) {
+    // "Now" is the record's time as of the last poll, never this process's clock.
+    let now = root.as_ref().and_then(|r| r["time"].as_i64());
+    let mut card = match reputation::scorecard(&app.index, &subject, now) {
         Ok(c) => c,
         Err(e) => return internal(e),
     };
@@ -336,12 +353,15 @@ mod tests {
             Ok(self.0.iter().filter(|o| o.content_schema.as_deref() == Some(schema)).cloned().collect())
         }
         async fn state_root(&self) -> anyhow::Result<StateRoot> {
-            Ok(StateRoot { block: 42, state_root: "root".into() })
+            Ok(StateRoot { block: 42, state_root: "root".into(), time: None })
+        }
+        async fn head(&self) -> anyhow::Result<chain::Head> {
+            Ok(chain::Head { block: 42, time: Some(1_765_000_000) })
         }
     }
 
     fn obj(path: &str, id: &str, block: u64, schema: Option<&str>, v: Value) -> Obj {
-        Obj { path: path.into(), id: id.into(), creator: "e".into(), content_schema: schema.map(String::from), block, object_hash: format!("h{block}"), value: Some(v), payload_text: String::new(), confirmed: true, related: vec![], owner_ref: None }
+        Obj { path: path.into(), id: id.into(), creator: "e".into(), content_schema: schema.map(String::from), block, time: Some(1_764_000_000 + block as i64 * 60), object_hash: format!("h{block}"), value: Some(v), payload_text: String::new(), confirmed: true, related: vec![], owner_ref: None }
     }
 
     #[tokio::test]
@@ -359,5 +379,8 @@ mod tests {
         assert_eq!(index.attestations_by_subject("a@x", None).unwrap().len(), 1);
         assert_eq!(index.providers("paymasters").unwrap()[0]["name"], "escrow@dsp.fyi");
         assert_eq!(index.meta("state_root").unwrap().unwrap()["block"], 42);
+        assert_eq!(root.time, Some(1_765_000_000), "the record's time comes from the head");
+        assert_eq!(index.meta("state_root").unwrap().unwrap()["time"], 1_765_000_000i64);
+        assert_eq!(index.agreements_by_party("a@x").unwrap()[0].proposal_time, Some(1_764_000_180));
     }
 }

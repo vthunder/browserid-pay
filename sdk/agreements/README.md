@@ -23,7 +23,7 @@ const me = new Agreements({ agent, onApproveUrl: (u) => console.log("approve:", 
 //    returns the FULL terms (with salt) to hand to bob off-chain.
 const p = await me.propose(
   { title: "Summarize 10 papers",
-    obligations: [{ by: "bob@y.test", what: "deliver summaries", deadline: 1760000000 }],
+    obligations: [{ by: "bob@y.test", what: "deliver summaries", deadline_at: 1790000000 }],  // UNIX seconds on the record's clock
     price: { amount: "50.00", currency: "USD" },
     evidence: "delivery commitment + summaries sent off-chain" },
   { acceptor: "bob@y.test" });                      // payer defaults to me; pass payer: "bob@y.test" for "I do Y if you pay X"

@@ -20,23 +20,6 @@ pub fn encode_repo(repo: &str) -> String {
     repo.replace('+', "%2B")
 }
 
-/// Avail's nominal block time in seconds. ONE definition, shared by every
-/// service, because a window is only enforceable if both sides derive the same
-/// heights from the same terms (browserid-pay-b3gq).
-///
-/// Nominal, not guaranteed: Substrate skips SLOTS rather than block numbers,
-/// and blocks cannot be produced faster than the slot rate, so real elapsed
-/// time per block is >= this and never less. Converting a count of blocks into
-/// seconds therefore UNDERSTATES the real duration — anything that must not be
-/// understated (a cap on how long money may be committed) has to add margin.
-/// Mirrors `NOMINAL_BLOCK_SECS` in the JS SDK.
-pub const NOMINAL_BLOCK_SECS: i64 = 20;
-
-/// A count of blocks as an estimated number of seconds, rounded up.
-pub fn blocks_to_secs(blocks: i64) -> i64 {
-    blocks.saturating_mul(NOMINAL_BLOCK_SECS)
-}
-
 /// The SBO repo browserid-pay lives in. **App 506 — mingo's chain**, shared
 /// since 2026-09-18 (`browserid-pay-4v59`); app 530 was browserid-pay's own and
 /// is abandoned.

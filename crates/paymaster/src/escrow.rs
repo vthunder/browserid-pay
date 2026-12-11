@@ -76,14 +76,19 @@ pub struct Escrow {
     pub contribution_recipient: Option<String>,
     pub currency: String,
     pub locked_at: i64,
-    /// When the dispute was filed, if one was.
+    /// When the dispute was filed, if one was, by this service's own clock
+    /// (bookkeeping only).
     pub disputed_at: Option<i64>,
-    /// The latest deadline in the terms, as the payer reported it at lock.
-    /// The latest obligation deadline, as a BLOCK HEIGHT.
-    pub latest_deadline_block: Option<i64>,
-    /// The chain head when this escrow was locked, so a duration in blocks can
-    /// be taken without mixing units against the wall-clock `locked_at`.
-    pub locked_block: Option<i64>,
+    /// The record's time when the dispute was filed. The adjudicator's ruling
+    /// window runs from here, on the record's clock.
+    pub disputed_time: Option<i64>,
+    /// The latest obligation deadline in the terms: a time (UNIX seconds) on
+    /// the record's clock, from the money part both parties committed to.
+    pub latest_deadline_at: Option<i64>,
+    /// The record's time when this escrow was locked. Everything that measures
+    /// the agreement against its deadline starts here, not at `locked_at`,
+    /// which is this service's own clock and is kept for bookkeeping.
+    pub locked_time: Option<i64>,
     pub settled_at: Option<i64>,
     pub outcome: Option<String>,
     #[serde(skip)]
@@ -133,9 +138,13 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
     let _ = c.execute("ALTER TABLE escrows ADD COLUMN disputed_at INTEGER", []);
     // The agreement's own latest deadline: the abandonment backstop scales with
     // it (browserid-pay-ov7g).
-    // Renamed from `latest_deadline` (unix) when deadlines became block heights.
-    let _ = c.execute("ALTER TABLE escrows ADD COLUMN latest_deadline_block INTEGER", []);
-    let _ = c.execute("ALTER TABLE escrows ADD COLUMN locked_block INTEGER", []);
+    // Times on the record's clock (browserid-pay-m0zt). These are NEW columns,
+    // not renames of `latest_deadline_block` / `locked_block`: those held block
+    // heights, and a height read as a time is a moment in 1970, which would
+    // make every old escrow look long abandoned.
+    let _ = c.execute("ALTER TABLE escrows ADD COLUMN latest_deadline_at INTEGER", []);
+    let _ = c.execute("ALTER TABLE escrows ADD COLUMN locked_time INTEGER", []);
+    let _ = c.execute("ALTER TABLE escrows ADD COLUMN disputed_time INTEGER", []);
     Ok(())
 }
 
@@ -161,11 +170,12 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Escrow> {
         payee_account: r.get(17)?,
         reputation_seen: r.get(18)?,
         disputed_at: r.get(19)?,
-        latest_deadline_block: r.get(20)?,
-        locked_block: r.get(21)?,
+        latest_deadline_at: r.get(20)?,
+        locked_time: r.get(21)?,
+        disputed_time: r.get(22)?,
     })
 }
-const COLS: &str = "id, state, payer, payee, adjudicator, price_minor, paymaster_fee_minor, adjudicator_fee_minor, contribution_minor, contribution_recipient, currency, sealed_terms, proposal, locked_at, settled_at, outcome, payer_account, payee_account, reputation_seen, disputed_at, latest_deadline_block, locked_block";
+const COLS: &str = "id, state, payer, payee, adjudicator, price_minor, paymaster_fee_minor, adjudicator_fee_minor, contribution_minor, contribution_recipient, currency, sealed_terms, proposal, locked_at, settled_at, outcome, payer_account, payee_account, reputation_seen, disputed_at, latest_deadline_at, locked_time, disputed_time";
 
 pub fn get(c: &Connection, id: &str) -> anyhow::Result<Option<Escrow>> {
     Ok(c.query_row(&format!("SELECT {COLS} FROM escrows WHERE id=?1"), params![id], row).optional()?)
@@ -229,7 +239,7 @@ pub struct LockRequest {
     pub presentation: String,
     pub proposal: Value,
     /// The money part of the terms, opened (agreement-v1, "Terms"): `v`, `id`,
-    /// `salt`, `price`, `fees`, `contribution`, `latest_deadline_block`.
+    /// `salt`, `price`, `fees`, `contribution`, `latest_deadline_at`.
     /// Checked against the proposal's commitment together with `rest_hash`,
     /// so the amounts charged are the ones both parties signed. Ignored for a
     /// public proposal, whose terms are on the ledger.
@@ -475,22 +485,19 @@ pub async fn lock(
     let agreed_contribution = agreed.get("contribution").unwrap_or(&null);
     let contribution_recipient = agreed_contribution.get("recipient").and_then(|v| v.as_str()).map(String::from);
     let contribution = contribution_minor(agreed_contribution, price)?;
-    let latest_deadline_block = agreed.get("latest_deadline_block").and_then(|v| v.as_i64());
+    let latest_deadline_at = agreed.get("latest_deadline_at").and_then(|v| v.as_i64());
     let total = price + paymaster_fee + adjudicator_fee + contribution;
     if price <= 0 {
         return Err(err("bad_request", "price must be positive"));
     }
-    // The head this lock is measured against. Fail closed: a paymaster that
-    // cannot read the chain must not guess how long the money is committed for.
-    let head = reader.head_block().await
-        .map_err(|e| err("chain_unavailable", format!("chain head: {e}")))? as i64;
-    if let (Some(max), Some(deadline_block)) = (grant.max_duration_secs, latest_deadline_block) {
-        // Blocks can only run SLOWER than nominal, so the real duration can only
-        // exceed this estimate. Inflate it before comparing: the grant is the
-        // payer's protection, and erring the other way would admit an agreement
-        // that ties their money up longer than they agreed to.
-        let estimate = chain::blocks_to_secs((deadline_block - head).max(0));
-        if estimate + estimate / 4 > max {
+    // The record's time this lock is measured against. Fail closed: a paymaster
+    // that cannot read it must not guess how long the money is committed for.
+    let locked_time = reader.now().await
+        .map_err(|e| err("chain_unavailable", format!("record time: {e}")))?;
+    if let (Some(max), Some(deadline_at)) = (grant.max_duration_secs, latest_deadline_at) {
+        // The grant is the payer's protection: it bounds how long their money
+        // may be committed, from now on the record's clock to the last deadline.
+        if deadline_at - locked_time > max {
             return Err(err("duration_exceeded", "latest deadline is beyond max_duration"));
         }
     }
@@ -523,9 +530,9 @@ pub async fn lock(
                 return Ok(Err(EscrowError { error: "insufficient_funds", detail: None }));
             }
             tx.execute(
-                "INSERT INTO escrows(id, state, payer, payee, adjudicator, price_minor, paymaster_fee_minor, adjudicator_fee_minor, contribution_minor, contribution_recipient, currency, sealed_terms, proposal, warrant_key, locked_at, payer_account, payee_account, reputation_seen, latest_deadline_block, locked_block)
+                "INSERT INTO escrows(id, state, payer, payee, adjudicator, price_minor, paymaster_fee_minor, adjudicator_fee_minor, contribution_minor, contribution_recipient, currency, sealed_terms, proposal, warrant_key, locked_at, payer_account, payee_account, reputation_seen, latest_deadline_at, locked_time)
                  VALUES(?1,'locked',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
-                params![id, payer, payee, adjudicator, price, paymaster_fee, adjudicator_fee, contribution, contribution_recipient, deployment_currency, req.sealed_terms, p.to_string(), warrant_key, now, payer_account, payee_account, reputation_seen, latest_deadline_block, head],
+                params![id, payer, payee, adjudicator, price, paymaster_fee, adjudicator_fee, contribution, contribution_recipient, deployment_currency, req.sealed_terms, p.to_string(), warrant_key, now, payer_account, payee_account, reputation_seen, latest_deadline_at, locked_time],
             )?;
             Db::insert_receipt(
                 &tx,
@@ -630,12 +637,11 @@ pub fn backstop_due(e: &Escrow, clock_expired_at: i64) -> Option<i64> {
     if e.state != "locked" {
         return None;
     }
-    // The agreement's own length, taken in BLOCKS (both ends are heights) and
-    // then converted to seconds. A safety net measured in days does not need
-    // block precision — but the subtraction does, or it would mix a height
-    // against the wall-clock `locked_at` (browserid-pay-usj3).
-    let agreement_secs = match (e.latest_deadline_block, e.locked_block) {
-        (Some(d), Some(l)) => chain::blocks_to_secs((d - l).max(0)),
+    // The agreement's own length in seconds: both ends are times on the
+    // record's clock, the latest deadline and the moment it locked
+    // (browserid-pay-usj3).
+    let agreement_secs = match (e.latest_deadline_at, e.locked_time) {
+        (Some(d), Some(l)) => (d - l).max(0),
         _ => 0,
     };
     let window = (2 * agreement_secs).clamp(BACKSTOP_FLOOR_SECS, BACKSTOP_CEILING_SECS);
@@ -651,6 +657,14 @@ pub fn backstop_due(e: &Escrow, clock_expired_at: i64) -> Option<i64> {
 /// the parties could declare it unresponsive at the moment it first becomes able
 /// to rule.
 const RULING_WINDOW_SECS: i64 = 6 * 3600;
+
+/// When the adjudicator's ruling window ends for a disputed escrow, on the
+/// record's clock: the record's time when the dispute was filed, plus the
+/// window. (A row from before disputes recorded that time falls back to this
+/// service's own note of when it was filed.)
+fn ruling_window_ends(e: &Escrow) -> i64 {
+    e.disputed_time.or(e.disputed_at).unwrap_or(e.locked_at) + RULING_WINDOW_SECS
+}
 
 /// Replace an adjudicator that never ruled.
 ///
@@ -678,9 +692,13 @@ pub async fn replace_adjudicator(
     if e.state != "disputed" {
         return Err(err("bad_state", format!("{} — only a disputed escrow has an adjudicator to replace", e.state)));
     }
-    let since = e.disputed_at.unwrap_or(e.locked_at);
-    if db::now() <= since + RULING_WINDOW_SECS {
-        return Err(err("ruling_window_open", format!("{} has until {}", e.adjudicator, since + RULING_WINDOW_SECS)));
+    // The window runs on the record's clock and has passed once the record is
+    // past its end. Fail closed when the record's time cannot be read.
+    let record_now = reader.now().await
+        .map_err(|x| err("chain_unavailable", format!("record time: {x}")))?;
+    let until = ruling_window_ends(&e);
+    if record_now <= until {
+        return Err(err("ruling_window_open", format!("{} has until {until}", e.adjudicator)));
     }
 
     // Both parties' nominations, read off the ledger and attributed by it.
@@ -744,8 +762,14 @@ pub async fn sweep_abandoned(db: &Db, publisher: &dyn Publisher, id: &str) -> Re
 
 /// Either party opens a dispute: the escrow freezes and the sealed terms are
 /// handed back for delivery to the adjudicator.
-pub async fn dispute(verify: &Verify, db: &Db, id: &str, presentation: &str) -> Result<(Escrow, Option<String>), EscrowError> {
+///
+/// The record's time is noted as the dispute is filed, because the
+/// adjudicator's ruling window runs from it. Fail closed: no dispute is opened
+/// on a window whose start cannot be read.
+pub async fn dispute(verify: &Verify, db: &Db, reader: &dyn chain::ChainReader, id: &str, presentation: &str) -> Result<(Escrow, Option<String>), EscrowError> {
     let (_, actor, _, _) = caller_either(verify, id, presentation).await?;
+    let disputed_time = reader.now().await
+        .map_err(|e| err("chain_unavailable", format!("record time: {e}")))?;
     db.with(|c| {
         let Some(e) = get(c, id)? else { return Ok(Err(err("not_found", id))) };
         if actor != e.payer && actor != e.payee {
@@ -754,7 +778,7 @@ pub async fn dispute(verify: &Verify, db: &Db, id: &str, presentation: &str) -> 
         if e.state != "locked" {
             return Ok(Err(err("bad_state", e.state)));
         }
-        c.execute("UPDATE escrows SET state='disputed', disputed_at=?2 WHERE id=?1", params![id, db::now()])?;
+        c.execute("UPDATE escrows SET state='disputed', disputed_at=?2, disputed_time=?3 WHERE id=?1", params![id, db::now(), disputed_time])?;
         let e = get(c, id)?.expect("exists");
         let sealed = e.sealed_terms.clone();
         Ok(Ok((e, sealed)))
@@ -886,8 +910,9 @@ pub fn view(e: &Escrow) -> Value {
         "contribution": { "amount": crate::pay::fmt_minor(e.contribution_minor), "recipient": e.contribution_recipient },
         "currency": e.currency, "locked_at": e.locked_at, "settled_at": e.settled_at, "outcome": e.outcome,
         // Computed here rather than duplicated client-side: when the parties
-        // may declare this adjudicator unresponsive and nominate another.
-        "replace_adjudicator_from": e.disputed_at.map(|d| d + RULING_WINDOW_SECS),
+        // may declare this adjudicator unresponsive and nominate another. A
+        // time on the record's clock, like every deadline.
+        "replace_adjudicator_from": e.disputed_at.map(|_| ruling_window_ends(e)),
     })
 }
 
@@ -905,6 +930,10 @@ fn locked_ids(c: &Connection) -> rusqlite::Result<Vec<String>> {
 /// it in, so using the deadline always errs late. That is the right direction
 /// for the one mechanism here that moves money with nobody watching.
 ///
+/// `now` is the RECORD's current time (`ChainReader::now`), never this
+/// service's own clock: the deadline is a time on the record, and so is the
+/// moment the backstop after it falls due.
+///
 /// Returns the ids swept, for logging.
 pub async fn sweep_due(db: &Db, publisher: &dyn Publisher, now: i64) -> Vec<String> {
     let ids = match db.with(|c| Ok(locked_ids(c)?)) {
@@ -914,14 +943,10 @@ pub async fn sweep_due(db: &Db, publisher: &dyn Publisher, now: i64) -> Vec<Stri
     let mut swept = Vec::new();
     for id in ids {
         let Ok(Some(e)) = db.with(|c| Ok(get(c, &id)?)) else { continue };
-        // When the agreement's own deadline fell, in wall-clock terms: the lock
-        // time plus the agreement's length. An estimate, which is right for a
-        // backstop — the contractual deadline itself is a height and is judged
-        // as one elsewhere.
-        let expired_at = match (e.latest_deadline_block, e.locked_block) {
-            (Some(d), Some(l)) => e.locked_at + chain::blocks_to_secs((d - l).max(0)),
-            _ => e.locked_at,
-        };
+        // When the agreement's own clock ran out: its latest deadline, or with
+        // no deadline the record's time when it locked. (A row from before
+        // locks recorded that time has only this service's `locked_at`.)
+        let expired_at = e.latest_deadline_at.or(e.locked_time).unwrap_or(e.locked_at);
         let Some(due) = backstop_due(&e, expired_at) else { continue };
         if now <= due {
             continue;
@@ -1145,11 +1170,11 @@ pub(crate) mod tests {
     }
 
     /// The money part every test agreement uses unless it says otherwise.
-    fn money_part(id: &str, latest_deadline_block: Option<i64>) -> Value {
+    fn money_part(id: &str, latest_deadline_at: Option<i64>) -> Value {
         let mut m = json!({ "v": 1, "id": id, "salt": "money-salt", "price": { "amount": "50.00", "currency": "USD" },
             "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
             "contribution": { "recipient": "fund@dsp.test", "percentage": 1.0 } });
-        if let Some(b) = latest_deadline_block { m["latest_deadline_block"] = json!(b); }
+        if let Some(t) = latest_deadline_at { m["latest_deadline_at"] = json!(t); }
         m
     }
     const REST_HASH: &str = "sha256:rest";
@@ -1168,15 +1193,29 @@ pub(crate) mod tests {
     /// A chain the tests can put objects on, with the attribution that the
     /// lock now depends on. `creator` is the whole point: it is what proves who
     /// wrote each object, in place of an embedded credential.
-    #[derive(Default)]
-    struct FakeChain(std::sync::Mutex<Vec<chain::ObjectView>>);
+    ///
+    /// The second field is the record's current time, which `now()` reports
+    /// and every `put` is stamped with. Every fake starts at [`T0`], so two
+    /// fakes in one test agree on the time until a test moves one on.
+    struct FakeChain(std::sync::Mutex<Vec<chain::ObjectView>>, std::sync::Mutex<i64>);
+    /// Where every fake record's clock starts.
+    const T0: i64 = 1_800_000_000;
+    impl Default for FakeChain {
+        fn default() -> Self { Self(Default::default(), std::sync::Mutex::new(T0)) }
+    }
     impl FakeChain {
+        /// Let `secs` pass on the record.
+        fn advance(&self, secs: i64) -> &Self {
+            *self.1.lock().unwrap() += secs;
+            self
+        }
         fn put(&self, path: &str, id: &str, creator: &str, value: Value) {
+            let time = *self.1.lock().unwrap();
             let mut objs = self.0.lock().unwrap();
-            // Increasing heights: chain order in tests is real, not incidental.
+            // Increasing positions: chain order in tests is real, not incidental.
             let block = objs.iter().filter_map(|o: &chain::ObjectView| o.block).max().unwrap_or(99) + 1;
             objs.push(chain::ObjectView {
-                path: path.into(), id: id.into(), creator: creator.into(), value, confirmed: true, block: Some(block),
+                path: path.into(), id: id.into(), creator: creator.into(), value, confirmed: true, block: Some(block), time: Some(time),
             });
         }
         /// The usual pair: alice proposed it, bob accepted it.
@@ -1199,14 +1238,29 @@ pub(crate) mod tests {
     }
     #[async_trait::async_trait]
     impl chain::ChainReader for FakeChain {
-        async fn head_block(&self) -> anyhow::Result<u64> {
-            Ok(self.0.lock().unwrap().iter().filter_map(|o| o.block).max().unwrap_or(0) + 1)
+        async fn now(&self) -> anyhow::Result<i64> {
+            Ok(*self.1.lock().unwrap())
         }
         async fn get_object(&self, path: &str, id: &str) -> anyhow::Result<Option<chain::ObjectView>> {
             Ok(self.0.lock().unwrap().iter().find(|o| o.path == path && o.id == id).cloned())
         }
         async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<chain::ObjectView>> {
             Ok(self.0.lock().unwrap().iter().filter(|o| o.path.starts_with(prefix)).cloned().collect())
+        }
+    }
+
+    /// A record that serves its objects but cannot say what time it is.
+    struct NoClock(FakeChain);
+    #[async_trait::async_trait]
+    impl chain::ChainReader for NoClock {
+        async fn now(&self) -> anyhow::Result<i64> {
+            anyhow::bail!("no record time")
+        }
+        async fn get_object(&self, path: &str, id: &str) -> anyhow::Result<Option<chain::ObjectView>> {
+            self.0.get_object(path, id).await
+        }
+        async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<chain::ObjectView>> {
+            self.0.list_prefix(prefix).await
         }
     }
 
@@ -1362,7 +1416,7 @@ pub(crate) mod tests {
         // And a dispute under the same standing authority.
         lock_t(&s, &rep, standing_lock_req(&s, "agr_life2", "500.00", Some("P30D"))).await.unwrap();
         let d = presentation(&s.issuer, "bob@y.test", "bob+agent@y.test", COLLECTION_AUDIENCE, vec![standing_scope("500.00", Some("P30D"), None)], 9);
-        let (e2, sealed) = dispute(&s.verify, &s.db, "agr_life2", &d).await.unwrap();
+        let (e2, sealed) = dispute(&s.verify, &s.db, &FakeChain::default(), "agr_life2", &d).await.unwrap();
         assert_eq!(e2.state, "disputed");
         assert_eq!(sealed.as_deref(), Some("sealed"));
     }
@@ -1436,27 +1490,29 @@ pub(crate) mod tests {
         // Disputed, but the ruling window is still open: a judge that is merely
         // deliberating must not be swapped out.
         lock_t(&s, &rep, lock_req(&s, "agr_j2", "600.00", None)).await.unwrap();
-        dispute(&s.verify, &s.db, "agr_j2", &payer).await.unwrap();
+        dispute(&s.verify, &s.db, &FakeChain::default(), "agr_j2", &payer).await.unwrap();
         let c2 = chain_for("agr_j2", vec![nominate("agr_j2", "alice+agent@x.test", "judge2@dsp.test"), nominate("agr_j2", "bob+agent@y.test", "judge2@dsp.test")]);
         assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &c2, "agr_j2", &payer).await.err().unwrap().error, "ruling_window_open");
 
-        // Backdate the dispute past the window and try the interesting cases.
-        let age = |id: &str| {
-            s.db.with(|c| {
-                c.execute("UPDATE escrows SET disputed_at=?2 WHERE id=?1", params![id, db::now() - RULING_WINDOW_SECS - 60])?;
-                Ok(())
-            })
-            .unwrap_or_else(|e: anyhow::Error| panic!("{e}"))
-        };
-        age("agr_j2");
+        // The record reaching the end of the window exactly is not past it.
+        c2.advance(RULING_WINDOW_SECS);
+        assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &c2, "agr_j2", &payer).await.err().unwrap().error, "ruling_window_open");
+        // A record whose time cannot be read settles nothing: refused.
+        assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &NoClock(chain_for("agr_j2", vec![])), "agr_j2", &payer).await.err().unwrap().error, "chain_unavailable");
+
+        // Let the record run past the window and try the interesting cases.
+        c2.advance(60);
+        let past = RULING_WINDOW_SECS + 60;
 
         // ONE party nominating is not enough — otherwise either side could shop
         // for a friendlier judge on its own.
         let only_one = chain_for("agr_j2", vec![nominate("agr_j2", "alice+agent@x.test", "judge2@dsp.test")]);
+        only_one.advance(past);
         assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &only_one, "agr_j2", &payer).await.err().unwrap().error, "not_agreed");
 
         // Both, but naming DIFFERENT replacements, is also no agreement.
         let disagree = chain_for("agr_j2", vec![nominate("agr_j2", "alice+agent@x.test", "judge2@dsp.test"), nominate("agr_j2", "bob+agent@y.test", "judge3@dsp.test")]);
+        disagree.advance(past);
         assert_eq!(replace_adjudicator(&s.verify, &s.db, &Log, &disagree, "agr_j2", &payer).await.err().unwrap().error, "not_agreed");
 
         // Both agreeing, after the window: the swap takes effect.
@@ -1495,13 +1551,11 @@ pub(crate) mod tests {
         s.db.with(|c| Db::adjust(c, "alice@x.test", "USD", 100_000, "credit", None)).unwrap();
         let payer = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", COLLECTION_AUDIENCE, vec![standing_scope("600.00", None, None)], 1);
         lock_t(&s, &rep, lock_req(&s, "agr_rec", "600.00", None)).await.unwrap();
-        dispute(&s.verify, &s.db, "agr_rec", &payer).await.unwrap();
-        s.db.with(|c| {
-            c.execute("UPDATE escrows SET disputed_at=?2 WHERE id=?1", params!["agr_rec", db::now() - RULING_WINDOW_SECS - 60])?;
-            Ok(())
-        }).unwrap_or_else(|e: anyhow::Error| panic!("{e}"));
+        dispute(&s.verify, &s.db, &FakeChain::default(), "agr_rec", &payer).await.unwrap();
 
+        // The record runs past the ruling window.
         let c = FakeChain::agreement("agr_rec");
+        c.advance(RULING_WINDOW_SECS + 60);
         for (i, who) in ["alice+agent@x.test", "bob+agent@y.test"].iter().enumerate() {
             c.put("/agreements/agr_rec/evidence/", &format!("ev_{i}"), who,
                 json!({ "kind": "replace_adjudicator", "adjudicator": "judge2@dsp.test", "at": 1 }));
@@ -1516,27 +1570,26 @@ pub(crate) mod tests {
 
     #[test]
     fn the_backstop_scales_with_the_agreement_but_is_bounded_and_paused_by_a_dispute() {
-        // `span_blocks` is the agreement's length in BLOCKS (deadline height
-        // minus the height it locked at). Locked at block 0 keeps the arithmetic
-        // readable; `blocks(secs)` converts an intended duration.
-        let blocks = |secs: i64| secs / chain::NOMINAL_BLOCK_SECS;
-        let base = |state: &str, span_blocks: Option<i64>| Escrow {
+        // `span` is the agreement's length in seconds (its latest deadline minus
+        // the record's time when it locked). Locked at time 0 keeps the
+        // arithmetic readable.
+        let base = |state: &str, span: Option<i64>| Escrow {
             id: "x".into(), state: state.into(), payer: "p".into(), payee: "q".into(),
             payer_account: "pa".into(), payee_account: "qa".into(), reputation_seen: None,
             adjudicator: "j".into(), price_minor: 5_000, paymaster_fee_minor: 50,
             adjudicator_fee_minor: 500, contribution_minor: 50, contribution_recipient: None,
-            currency: "USD".into(), locked_at: 0, disputed_at: None,
-            latest_deadline_block: span_blocks, locked_block: span_blocks.map(|_| 0),
+            currency: "USD".into(), locked_at: 0, disputed_at: None, disputed_time: None,
+            latest_deadline_at: span, locked_time: span.map(|_| 0),
             settled_at: None, outcome: None, sealed_terms: None, proposal: Value::Null,
         };
         // A six-hour agreement wants 12h, but the floor holds it at 24h — a
         // short job must not get a short backstop.
-        assert_eq!(backstop_due(&base("locked", Some(blocks(6 * 3600))), 1_000), Some(1_000 + 86_400));
+        assert_eq!(backstop_due(&base("locked", Some(6 * 3600)), 1_000), Some(1_000 + 86_400));
         // A 60-day agreement wants 120 days; the ceiling caps it at 30.
-        assert_eq!(backstop_due(&base("locked", Some(blocks(60 * 86_400))), 0), Some(30 * 86_400));
+        assert_eq!(backstop_due(&base("locked", Some(60 * 86_400)), 0), Some(30 * 86_400));
         // In between, it really does scale: 10 days -> 20. (The ceiling binds for
         // anything longer than 15 days, since 2x then exceeds 30.)
-        assert_eq!(backstop_due(&base("locked", Some(blocks(10 * 86_400))), 0), Some(20 * 86_400));
+        assert_eq!(backstop_due(&base("locked", Some(10 * 86_400)), 0), Some(20 * 86_400));
         // No deadline recorded: the floor. This is the case that used to apply
         // to EVERY escrow, because the deadline never reached the paymaster
         // (browserid-pay-usj3) — a seven-day job was swept after one day.
@@ -1545,13 +1598,13 @@ pub(crate) mod tests {
         // THE SAFETY PROPERTY: a dispute suspends it entirely. Otherwise
         // attacking the adjudicator would be a way to run the clock out and
         // collect half of what you were going to lose.
-        assert_eq!(backstop_due(&base("disputed", Some(blocks(6 * 3600))), 1_000), None);
-        assert_eq!(backstop_due(&base("settled", Some(blocks(6 * 3600))), 1_000), None);
+        assert_eq!(backstop_due(&base("disputed", Some(6 * 3600)), 1_000), None);
+        assert_eq!(backstop_due(&base("settled", Some(6 * 3600)), 1_000), None);
     }
 
     /// The deadline must actually SURVIVE the lock. `backstop_due` was correct
     /// all along and its unit test passed, but nothing ever sent
-    /// `latest_deadline_block`, so every real escrow fell through to the floor
+    /// `latest_deadline_at`, so every real escrow fell through to the floor
     /// and became sweepable one day after locking — however long the agreement
     /// (browserid-pay-usj3). A unit test on the function could not catch that;
     /// this one goes through `lock`.
@@ -1571,26 +1624,68 @@ pub(crate) mod tests {
         let rep = crate::reputation::Reputation::new(true);
         s.db.with(|c| Db::adjust(c, "alice@x.test", "USD", 100_000, "credit", None)).unwrap();
 
-        // A ten-day agreement, expressed as a deadline ten days of blocks ahead
-        // of the head this chain reports.
-        let ten_days = 10 * 86_400 / chain::NOMINAL_BLOCK_SECS;
-        // Two objects go on the chain, so the head it reports is known ahead.
-        let head = chain::ChainReader::head_block(&FakeChain::agreement("agr_long")).await.unwrap() as i64;
+        // A ten-day agreement: its latest deadline is ten days after the
+        // record's time at the lock.
+        let ten_days = 10 * 86_400;
         let mut req = lock_req(&s, "agr_long", "600.00", None);
-        req.money = money_part("agr_long", Some(head + ten_days));
+        req.money = money_part("agr_long", Some(T0 + ten_days));
         req.proposal = proposal_for("agr_long", &req.money);
         let ch = FakeChain::agreement_with(req.proposal.clone());
         register_payee(&s, "bob@y.test", "bob+agent@y.test").await;
         let e = lock(&s.verify, &s.db, &Log, &rep, ORIGIN, "USD", &ch, req).await.unwrap();
 
-        assert_eq!(e.latest_deadline_block, Some(head + ten_days), "the deadline reached the paymaster");
-        assert_eq!(e.locked_block, Some(head), "and so did the height it locked at");
+        assert_eq!(e.latest_deadline_at, Some(T0 + ten_days), "the deadline reached the paymaster");
+        assert_eq!(e.locked_time, Some(T0), "and so did the record's time when it locked");
         // Ten days of agreement wants twice that, well clear of the 1-day floor.
         assert_eq!(backstop_due(&e, 0), Some(20 * 86_400));
 
         // Without it, the floor — which is what every escrow used to get.
         let bare = lock_t(&s, &rep, lock_req(&s, "agr_bare", "600.00", None)).await.unwrap();
         assert_eq!(backstop_due(&bare, 0), Some(86_400));
+    }
+
+    /// `max_duration` bounds how long the payer's money may be committed: from
+    /// the record's time at the lock to the latest deadline, compared directly.
+    /// And nothing is locked, or disputed, when the record cannot say what time
+    /// it is.
+    #[tokio::test]
+    async fn max_duration_is_measured_on_the_records_clock_and_fails_closed() {
+        let s = setup();
+        let rep = crate::reputation::Reputation::new(true);
+        register_payee(&s, "bob@y.test", "bob+agent@y.test").await;
+        let one_day = ScopeEntry::Parameterized(ScopeParams {
+            scope: CONTRACT_SCOPE.into(), mode: None,
+            cap: Some(Cap { amount: "60.00".into(), currency: "USD".into(), window: None }),
+            counterparties: None, max_duration: Some("P1D".into()), min_reputation: None,
+        });
+        let req = |id: &str, deadline: i64| {
+            let mut r = lock_req(&s, id, "60.00", None);
+            r.presentation = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience(id), vec![one_day.clone()], 1);
+            r.money = money_part(id, Some(deadline));
+            r.proposal = proposal_for(id, &r.money);
+            r
+        };
+        let try_lock = |r: LockRequest, late_by: i64| {
+            let (s, rep) = (&s, &rep);
+            async move {
+                let ch = FakeChain::agreement_with(r.proposal.clone());
+                ch.advance(late_by);
+                lock(&s.verify, &s.db, &Log, rep, ORIGIN, "USD", &ch, r).await
+            }
+        };
+        // One second over the day: refused.
+        assert_eq!(try_lock(req("agr_d1", T0 + 86_400 + 1), 0).await.err().unwrap().error, "duration_exceeded");
+        // The same deadline once the record has moved on a second: exactly a
+        // day remains, which the grant allows.
+        assert_eq!(try_lock(req("agr_d1", T0 + 86_400 + 1), 1).await.unwrap().state, "locked");
+
+        // The record cannot give its time: no lock, and no dispute either.
+        let r = req("agr_d2", T0 + 3600);
+        let blind = NoClock(FakeChain::agreement_with(r.proposal.clone()));
+        assert_eq!(lock(&s.verify, &s.db, &Log, &rep, ORIGIN, "USD", &blind, r).await.err().unwrap().error, "chain_unavailable");
+        let payer = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", &contract_audience("agr_d1"), vec![one_day.clone()], 1);
+        assert_eq!(dispute(&s.verify, &s.db, &blind, "agr_d1", &payer).await.err().unwrap().error, "chain_unavailable");
+        assert_eq!(get_state(&s, "agr_d1"), "locked");
     }
 
     #[tokio::test]
@@ -1600,21 +1695,26 @@ pub(crate) mod tests {
         s.db.with(|c| Db::adjust(c, "alice@x.test", "USD", 100_000, "credit", None)).unwrap();
         let payer = presentation(&s.issuer, "alice@x.test", "alice+agent@x.test", COLLECTION_AUDIENCE, vec![standing_scope("600.00", None, None)], 1);
 
-        // Three escrows: one fresh, one long past its backstop, one disputed and
-        // also long past it.
+        // Three escrows: one still running, one past its backstop, one disputed
+        // and also past it.
         for id in ["agr_fresh", "agr_old", "agr_disputed"] {
             lock_t(&s, &rep, lock_req(&s, id, "600.00", None)).await.unwrap();
         }
-        dispute(&s.verify, &s.db, "agr_disputed", &payer).await.unwrap();
-        let ancient = db::now() - BACKSTOP_CEILING_SECS - 86_400;
-        for id in ["agr_old", "agr_disputed"] {
-            s.db.with(|c| {
-                c.execute("UPDATE escrows SET locked_at=?2, locked_block=0, latest_deadline_block=0 WHERE id=?1", params![id, ancient])?;
-                Ok(())
-            }).unwrap_or_else(|e: anyhow::Error| panic!("{e}"));
-        }
+        dispute(&s.verify, &s.db, &FakeChain::default(), "agr_disputed", &payer).await.unwrap();
+        // All three locked when the record said T0. With no deadline of their
+        // own the backstop is the one-day floor, so on the record's clock it
+        // falls due at T0 + a day. Exactly then it has not yet passed.
+        let due = T0 + BACKSTOP_FLOOR_SECS;
+        assert!(sweep_due(&s.db, &Log, due).await.is_empty(), "due is not yet past");
+        // The fresh one has a deadline still ahead, so its clock has not run out.
+        s.db.with(|c| {
+            c.execute("UPDATE escrows SET latest_deadline_at=?1 WHERE id='agr_fresh'", params![due + 3600])?;
+            Ok(())
+        }).unwrap_or_else(|e: anyhow::Error| panic!("{e}"));
 
-        let swept = sweep_due(&s.db, &Log, db::now()).await;
+        // The service's own clock plays no part: only the record's time is passed in.
+        let now = due + 1;
+        let swept = sweep_due(&s.db, &Log, now).await;
         assert_eq!(swept, vec!["agr_old".to_string()], "only the abandoned one");
         assert_eq!(get_state(&s, "agr_fresh"), "locked", "a live escrow is untouched");
         assert_eq!(get_state(&s, "agr_old"), "settled");
@@ -1623,7 +1723,7 @@ pub(crate) mod tests {
         assert_eq!(get_state(&s, "agr_disputed"), "disputed", "a dispute is never swept");
 
         // Running it again is a no-op — sweeping is not repeatable.
-        assert!(sweep_due(&s.db, &Log, db::now()).await.is_empty());
+        assert!(sweep_due(&s.db, &Log, now).await.is_empty());
     }
 
     #[tokio::test]
@@ -1668,7 +1768,7 @@ pub(crate) mod tests {
         let before = bal(&s, "bob@y.test");
 
         // What they CAN do is put it to the adjudicator.
-        let (e, sealed) = dispute(&s.verify, &s.db, "agr_s1", &payee).await.unwrap();
+        let (e, sealed) = dispute(&s.verify, &s.db, &FakeChain::default(), "agr_s1", &payee).await.unwrap();
         assert_eq!(e.state, "disputed");
         assert_eq!(sealed.as_deref(), Some("sealed"), "and the adjudicator gets the terms");
         assert_eq!(bal(&s, "bob@y.test"), before, "nothing has moved yet");
@@ -1760,7 +1860,7 @@ pub(crate) mod tests {
         lock_t(&s, &crate::reputation::Reputation::new(true), lock_req(&s, "agr_4", "60.00", None)).await.unwrap();
         let aud = contract_audience("agr_4");
         let bob = presentation(&s.issuer, "bob@y.test", "bob+agent@y.test", &aud, vec![contract_scope("60.00", None)], 3);
-        let (e, sealed) = dispute(&s.verify, &s.db, "agr_4", &bob).await.unwrap();
+        let (e, sealed) = dispute(&s.verify, &s.db, &FakeChain::default(), "agr_4", &bob).await.unwrap();
         assert_eq!(e.state, "disputed");
         assert_eq!(sealed.as_deref(), Some("sealed"));
         // A stranger's ruling is refused; the named adjudicator's is honored once.
@@ -1809,7 +1909,7 @@ pub(crate) mod tests {
             lock_t(&s, &crate::reputation::Reputation::new(true), lock_req(&s, id, "60.00", None)).await.unwrap();
             let aud = contract_audience(id);
             let d = presentation(&s.issuer, "bob@y.test", "bob+agent@y.test", &aud, vec![contract_scope("60.00", None)], 3);
-            dispute(&s.verify, &s.db, id, &d).await.unwrap();
+            dispute(&s.verify, &s.db, &FakeChain::default(), id, &d).await.unwrap();
             let judge = presentation(&s.issuer, "dan@dsp.test", "judge+agent@dsp.test", ORIGIN, vec![ScopeEntry::Bare("ruling".into())], 5);
             let mut r = json!({ "outcome": outcome, "fee": fee, "reasoning": "x" });
             if let Some((a, b)) = split { r["split"] = json!({ "payee": a, "payer": b }); }

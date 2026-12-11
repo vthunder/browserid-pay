@@ -29,13 +29,11 @@ pub struct Config {
     pub dev: bool,
     pub trust_issuers: Vec<(String, String)>,
     /// How long the counterparty has to respond to a dispute before the judge
-    /// rules on the record as it stands (seconds). Default a day; 60s in dev.
-    /// The disputed party's response window, in BLOCKS (~20s each). Blocks,
-    /// not seconds, because this window decides whether a party forfeited
-    /// their chance to answer (browserid-pay-e1ou). The env var is renamed
-    /// with it: an operator's old `JUDGE_RESPONSE_WINDOW=3600` read as blocks
-    /// would be a 20-hour window, silently.
-    pub response_window_blocks: i64,
+    /// rules on the record as it stands, in seconds. Default an hour; 60s in
+    /// dev. It is counted on the record's clock, not this service's: the
+    /// window opens at the record's time when the case is filed and has passed
+    /// once the record's time is past its end (browserid-pay-e1ou, -m0zt).
+    pub response_window_secs: i64,
 }
 
 impl Config {
@@ -61,7 +59,7 @@ impl Config {
             anthropic_api_key: get("ANTHROPIC_API_KEY", ""),
             anthropic_model: get("JUDGE_MODEL", "claude-fable-5-1"),
             dev,
-            response_window_blocks: get("JUDGE_RESPONSE_WINDOW_BLOCKS", if dev { "3" } else { "180" }).parse().expect("JUDGE_RESPONSE_WINDOW_BLOCKS"),
+            response_window_secs: get("JUDGE_RESPONSE_WINDOW_SECS", if dev { "60" } else { "3600" }).parse().expect("JUDGE_RESPONSE_WINDOW_SECS"),
             trust_issuers: get("JUDGE_TRUST_ISSUER", "")
                 .split(',')
                 .filter_map(|s| s.trim().split_once('=').map(|(a, b)| (a.to_string(), b.to_string())))

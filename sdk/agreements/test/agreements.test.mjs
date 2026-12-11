@@ -20,7 +20,7 @@ function world(servers) {
 
 const TERMS = {
   title: "Summarize 10 papers",
-  obligations: [{ by: "bob@y.test", what: "deliver summaries", deadline: 1_900_000_000 }],
+  obligations: [{ by: "bob@y.test", what: "deliver summaries", deadline_at: 1_900_000_000 }],
   price: { amount: "50.00", currency: "USD" },
   evidence: "a delivery commitment plus the summaries sent off-chain",
 };
@@ -144,4 +144,23 @@ test("public mode carries terms in the clear", async () => {
     assert.equal(p.proposal.terms.price.amount, "50.00");
     await w.bob.sdk.accept(p.id); // no off-chain terms needed
   } finally { await servers.close(); }
+});
+
+test("the record's clock: now() comes from /v1/head and fails closed; a pending entry has no time", async () => {
+  const { DaemonChain } = await import("../index.mjs");
+  const reply = (body, status = 200) => async () => new Response(JSON.stringify(body), { status });
+  const urls = [];
+  const chain = new DaemonChain({ daemon: "http://d.test", repo: REPO, http: async (u) => { urls.push(u); return reply({ block: 7, time: 1_765_000_000 })(); } });
+  assert.equal(await chain.now(), 1_765_000_000);
+  assert.match(urls[0], /^http:\/\/d\.test\/v1\/head\?repo=/);
+  // No time, no answer: a caller must not be handed an invented "now".
+  await assert.rejects(new DaemonChain({ daemon: "http://d.test", http: reply({ block: 7 }) }).now(), /no time/);
+  await assert.rejects(new DaemonChain({ daemon: "http://d.test", http: reply({}, 503) }).now(), /503/);
+
+  const view = (o) => new DaemonChain({ daemon: "http://d.test", http: reply(o) }).get("/p/", "x");
+  const confirmed = await view({ path: "/p/", id: "x", value: {}, confirmed: true, block: 7, time: 1_765_000_000 });
+  assert.equal(confirmed.block, 7);
+  assert.equal(confirmed.time, 1_765_000_000);
+  const pending = await view({ path: "/p/", id: "x", value: {}, confirmed: false, time: 1_765_000_000 });
+  assert.equal(pending.time, null, "whatever the daemon says, an unconfirmed entry has no time");
 });

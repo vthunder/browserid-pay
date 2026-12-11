@@ -1,4 +1,4 @@
-export { Agreements, AgreementError, contractAudience, collectionAudience, agreementPath, totalOf, deriveObligations, contentCommitment, windowBlocks, windowSecs, NOMINAL_BLOCK_SECS, warrantCoversScopes, CHAIN_SCOPES } from "./src/agreements.mjs";
+export { Agreements, AgreementError, contractAudience, collectionAudience, agreementPath, totalOf, deriveObligations, contentCommitment, windowSecs, warrantCoversScopes, CHAIN_SCOPES } from "./src/agreements.mjs";
 export { DaemonChain, MemoryChain, DEFAULTS as CHAIN_DEFAULTS } from "./src/chain.mjs";
 export { buildEnvelope, parseEnvelope, chainKey } from "./src/envelope.mjs";
 export { canonicalize, commitment, termsParts, termsCommitment, combineParts, MONEY_KEYS } from "./src/jcs.mjs";

@@ -64,11 +64,11 @@ test("terms commitment: two parts, one value, pinned against the Rust services",
   const { termsParts, termsCommitment, combineParts } = await import("../src/jcs.mjs");
   // The same terms as crates/chain/src/terms.rs `the_commitment_matches_the_sdk`.
   const terms = { v: 1, id: "agr_t", salt: "r", money_salt: "m", title: "ten summaries",
-    obligations: [{ by: "b@y", what: "deliver", deadline_block: 9 }],
+    obligations: [{ by: "b@y", what: "deliver", deadline_at: 9 }],
     price: { amount: "50.00", currency: "USD" }, fees: { paymaster: "0.50", adjudicator: "5.00" },
-    contribution: { recipient: "fund@dsp.fyi", percentage: 1.5 }, latest_deadline_block: 9, evidence: "ten files" };
+    contribution: { recipient: "fund@dsp.fyi", percentage: 1.5 }, latest_deadline_at: 9, evidence: "ten files" };
   const { money, rest } = termsParts(terms);
-  assert.deepEqual(Object.keys(money).sort(), ["contribution", "fees", "id", "latest_deadline_block", "price", "salt", "v"]);
+  assert.deepEqual(Object.keys(money).sort(), ["contribution", "fees", "id", "latest_deadline_at", "price", "salt", "v"]);
   assert.equal(money.salt, "m");
   assert.equal(rest.salt, "r");
   assert.equal(rest.price, undefined);
@@ -77,5 +77,5 @@ test("terms commitment: two parts, one value, pinned against the Rust services",
   assert.equal(combineParts(commitment(money), commitment(rest)), c);
   assert.notEqual(termsCommitment({ ...terms, title: "eleven" }), c);
   assert.notEqual(termsCommitment({ ...terms, price: { amount: "60.00", currency: "USD" } }), c);
-  assert.equal(c, "sha256:fac62a8e53eb065fdd101ee8e2f239d826b73ce96875fbef3dbcdd526ed574ce");
+  assert.equal(c, "sha256:bec43108efac21b98a6058565c97222beeaffb803dc5342d5ed38cc96e615b5c");
 });

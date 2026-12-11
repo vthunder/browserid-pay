@@ -20,27 +20,27 @@ below. `<id>` is `agr_` + 16 base64url chars chosen by the proposer.
 ```json
 { "v": 1, "id": "agr_…", "salt": "<32 bytes base64url>", "money_salt": "<32 bytes base64url>",
   "title": "…", "description": "… (unverified prose)",
-  "obligations": [ { "by": "a@x", "what": "hand over the ten papers", "deadline_block": 3891000, "kind": "input" },
-                   { "by": "b@y", "what": "deliver the summaries", "deadline_block": 3921000, "kind": "deliverable", "depends_on": 0 } ],
+  "obligations": [ { "by": "a@x", "what": "hand over the ten papers", "deadline_at": 1790000000, "kind": "input" },
+                   { "by": "b@y", "what": "deliver the summaries", "deadline_at": 1790600000, "kind": "deliverable", "depends_on": 0 } ],
   "price": { "amount": "50.00", "currency": "USD" },
   "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
   "evidence": "what counts as delivered, in words",
   "contribution": { "recipient": "fund@dsp.fyi", "percentage": 1.0 },
-  "latest_deadline_block": 3921000 }
+  "latest_deadline_at": 1790600000 }
 ```
 
 Canonical JSON = RFC 8785 (JCS). `H(x) = "sha256:" + hex(sha256(JCS(x)))`.
 The commitment reads the terms as two parts, each with its own salt:
 
-- **money** = `{ v, id, salt: <money_salt>, price, fees, contribution, latest_deadline_block }` (absent members omitted)
+- **money** = `{ v, id, salt: <money_salt>, price, fees, contribution, latest_deadline_at }` (absent members omitted)
 - **rest** = the terms without `money_salt` and those four members
 
 `commitment = H({ "money": H(money), "rest": H(rest) })`
 
 One value is signed, so both parts are agreed or neither is. The paymaster
 is shown the money part and `H(rest)` and checks them against the
-commitment; it never sees the rest. `latest_deadline_block` is the largest
-`deadline_block` among the obligations (omitted when none has one); the
+commitment; it never sees the rest. `latest_deadline_at` is the largest
+`deadline_at` among the obligations (omitted when none has one); the
 acceptor checks that, and that `fees` and `contribution` equal the
 proposal's clear copies, before accepting.
 Sealed copy — **`sealed-mlkem768-v1`** (the adjudicator's `sealing_key` is a
@@ -76,7 +76,7 @@ and is verified by the counterparty and the paymaster, never by the chain.
   "adjudicator": "judge@dsp.fyi",
   "paymaster": "https://pay.dsp.fyi",
   "contribution": { "recipient": "fund@dsp.fyi", "percentage": 1.0 },   // clear field (chain may enforce a minimum)
-  "expires_block": 3891000,              // offer expiry, a BLOCK HEIGHT
+  "expires_at": 1789400000,              // offer expiry, UNIX seconds on the record's clock
   "bundle": "<proposer's presentation for the contract audience>" }
 ```
 
@@ -114,9 +114,9 @@ the adjudicator off chain; the chain records that they were opened).
 ### Dispute response phase
 
 Filing a dispute opens a case at the adjudicator in state `open` with a
-**response window** (`respond_by_block`, adjudicator-configured, in BLOCKS —
-not seconds; ~20s a block). A window that decides whether a party forfeited
-their right to answer must not rest on anyone's clock.
+**response window** (`respond_by`, adjudicator-configured, UNIX seconds on
+the record's clock). A window that decides whether a party forfeited their
+right to answer must not rest on any party's clock.
 The other party may answer once within it: `POST <adjudicator>/api/cases/<id>/respond
 { presentation (adjudicator audience), note?, reveals: [{ evidence_id, content }] }`
 — the adjudicator checks each reveal's `sha256(content)` (string as-is, JSON
@@ -127,24 +127,25 @@ window and whether a response exists; `GET /api/cases?party=<identity>`
 lists a party's cases. A commitment opened in a matching reveal is judged
 as delivered content; a mismatching reveal counts against the revealer; an
 unanswered window counts against the non-responder only where the terms
-obliged them. Chain order is the truth: every object carries the `block` it landed in, and
-that is the only time in the record no party chose. Evidence reaches the
-adjudicator sorted by it, with unconfirmed writes (no block — they have not
-landed) last. A `deadline` or any other time-looking field written into a
-payload is the writer's claim about itself and is validated by nothing; never
-decide lateness from one.
+obliged them. The record's order is the truth: every confirmed entry carries its place in
+that order (`block`, used only to sort, never for arithmetic) and the `time`
+the record included it. Evidence reaches the adjudicator sorted by order,
+with unconfirmed writes last.
 
-**Timing is measured in blocks, not clocks.** Every contractually meaningful
+**Timing is measured on the record's clock.** Every contractually meaningful
 time — obligation deadlines, offer expiry, the delivery response window, the
-adjudicator's response window — is a **block height**. A height is assigned by
-the chain, so no party can move it and both derive the same view of it; a
-timestamp in a payload is the writer's claim about itself and is validated by
-nothing. Nominal block time is ~20s, but that is a *nominal* used to convert a
-duration into a count of blocks: Substrate skips slots rather than block
-numbers, so real elapsed time per block is never less than nominal, and a
-window derived this way gives a party at least the intended duration. A write
-still in the mempool has no height: it has not landed, and proves nothing about
-when.
+adjudicator's response window — is a time in UNIX seconds, and a duration is
+a number of seconds. Two things are read against it, both given by the
+record: the inclusion time of each confirmed entry, and the record's current
+time. Not any party's clock, and not any time written in a payload, which is
+the writer's claim about itself and is validated by nothing.
+
+- An entry met a deadline when `entry.time <= deadline`; it is late when
+  `entry.time > deadline`.
+- A deadline has passed when the record's current time is past it.
+- An unconfirmed entry has no time: it has not landed and has met no
+  deadline.
+- A reader that cannot learn the record's current time decides nothing.
 
 **Typed obligations** (`docs/specs/evidence-patterns.md`): each obligation
 MAY carry `kind` — `"input"` (something a party must hand over first, met by
@@ -202,13 +203,10 @@ presentation) is debited and refunded, the payee's grantor (from
 The `contract:agreement` scope's `cap` bounds `price + fees + contribution`;
 `counterparties` (if present) must cover the other party; `max_duration`
 (if present) must cover the latest obligation deadline, which the paymaster
-reads from the money part (`latest_deadline_block`) and records alongside the
-height the lock landed at. Those two also size the abandonment backstop. That deadline is a
-BLOCK HEIGHT and the warrant expiry is wall-clock, so the conversion is
-**pessimistic**: estimate at ~20s a block and add margin. Blocks can only run
-slower than nominal, never faster, so the real deadline can only fall later
-than the estimate — rounding the other way produces a warrant that expires
-before the deadline it was meant to cover.
+reads from the money part (`latest_deadline_at`) and records alongside the
+record time of the lock. Those two also size the abandonment backstop. The
+deadline and the warrant expiry are both UNIX seconds, so they are compared
+directly.
 
 ## Attestations (Attestation spec layout)
 

@@ -1,4 +1,4 @@
-//! Reads from an SBO daemon (`/v1/list`, `/v1/object`, `/v1/state-root`).
+//! Reads from an SBO daemon (`/v1/list`, `/v1/object`, `/v1/state-root`, `/v1/head`).
 //! The indexer is an acceleration, never an authority: everything it serves
 //! is a reference back to these reads.
 
@@ -21,7 +21,14 @@ pub struct Obj {
     pub owner_ref: Option<String>,
     #[serde(default)]
     pub content_schema: Option<String>,
+    /// The object's place in the record's ORDER, and a cursor for `since_block`.
+    /// Never do arithmetic on it to get a duration.
     pub block: u64,
+    /// The TIME the record gave this object when it included it (UNIX
+    /// seconds). Absent on entries stored before the daemon kept times. Read
+    /// it through [`Obj::landed_at`].
+    #[serde(default)]
+    pub time: Option<i64>,
     pub object_hash: String,
     #[serde(default)]
     pub value: Option<Value>,
@@ -57,12 +64,35 @@ impl Obj {
         }
         serde_json::from_str(&self.payload_text).unwrap_or(Value::Null)
     }
+
+    /// When this object landed in the record (UNIX seconds). `None` if it is
+    /// not confirmed or the record kept no time for it: such an entry has met
+    /// no deadline, and statistics skip it rather than guess.
+    pub fn landed_at(&self) -> Option<i64> {
+        if self.confirmed { self.time } else { None }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StateRoot {
     pub block: u64,
     pub state_root: String,
+    /// The record's own current time (UNIX seconds) when these reads were
+    /// taken: `time` from the daemon's `/v1/head`, filled in by the poller.
+    /// This is "now" for every judgement about time (has an offer lapsed, how
+    /// long has a subject been around); the indexer's clock is never used for
+    /// that. `None` when the daemon reported none: then nothing is judged late.
+    #[serde(default)]
+    pub time: Option<i64>,
+}
+
+/// The daemon's `/v1/head`: where the record is and what time it is there.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Head {
+    #[serde(default)]
+    pub block: u64,
+    #[serde(default)]
+    pub time: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,6 +109,8 @@ pub trait Chain: Send + Sync {
     /// Confirmed objects with a content schema.
     async fn list_schema(&self, schema: &str) -> Result<Vec<Obj>>;
     async fn state_root(&self) -> Result<StateRoot>;
+    /// The record's head: its current time is the only "now" the indexer uses.
+    async fn head(&self) -> Result<Head>;
 }
 
 pub struct Daemon {
@@ -129,6 +161,9 @@ impl Chain for Daemon {
     }
     async fn state_root(&self) -> Result<StateRoot> {
         self.get("/v1/state-root", &[]).await
+    }
+    async fn head(&self) -> Result<Head> {
+        self.get("/v1/head", &[]).await
     }
 }
 

@@ -271,29 +271,30 @@ async fn api_dispute(State(app): State<App>, Json(body): Json<DisputeBody>) -> R
         }
     }
     // Evidence in CHAIN ORDER, which is what the adjudicator is told to read it
-    // in — and until now was never given (browserid-pay-e1ou). `block` is the
-    // only time in this record no party controls; anything time-like inside
+    // in (browserid-pay-e1ou). `block` gives the order and nothing else; `time`
+    // is when the record included the entry, the only time here no party
+    // controls and what a deadline is compared with. Anything time-like inside
     // `object` is the writer's own claim and nothing validates it. Unconfirmed
-    // writes have no block: they have not landed, so they have no place in the
-    // order and go last, flagged, rather than being silently interleaved.
+    // writes have neither: they have not landed, so they have no place in the
+    // order, have met no deadline, and go last, flagged, rather than being
+    // silently interleaved.
     let evidence: Vec<Value> = match app.reader.list_prefix(&format!("{path}evidence/")).await {
         Ok(v) => {
             let mut v: Vec<_> = v.into_iter().filter(|o| parties.contains(&o.creator)).collect();
             v.sort_by_key(|o| (o.block.is_none(), o.block, o.id.clone()));
             v.into_iter()
                 .map(|o| json!({ "id": o.id, "by": o.creator, "confirmed": o.confirmed,
-                                 "block": o.block, "object": o.value }))
+                                 "block": o.block, "time": o.time, "object": o.value }))
                 .collect()
         }
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("chain read: {e}")),
     };
-    // The response window is measured in BLOCKS, not seconds: it decides whether
-    // a party forfeited their chance to answer, so it must not rest on anyone's
-    // clock. Fail closed — a judge that cannot read the head must not invent a
-    // deadline.
-    let head = match app.reader.head_block().await {
-        Ok(h) => h,
-        Err(e) => return err(StatusCode::BAD_GATEWAY, format!("chain head: {e}")),
+    // The response window runs on the RECORD's clock, not ours: it decides
+    // whether a party forfeited their chance to answer. Fail closed — a judge
+    // that cannot read the record's time must not invent a deadline.
+    let record_now = match app.reader.now().await {
+        Ok(t) => t,
+        Err(e) => return err(StatusCode::BAD_GATEWAY, format!("record time: {e}")),
     };
     let paymaster = proposal.value["paymaster"].as_str().unwrap_or("").to_string();
     let case = Case {
@@ -311,14 +312,14 @@ async fn api_dispute(State(app): State<App>, Json(body): Json<DisputeBody>) -> R
         error: None,
         opened_at: cases::now(),
         updated_at: cases::now(),
-        respond_by_block: head as i64 + app.cfg.response_window_blocks,
+        respond_by: record_now + app.cfg.response_window_secs,
         response: None,
     };
-    let respond_by_block = case.respond_by_block;
+    let respond_by = case.respond_by;
     if let Err(e) = app.cases.insert(&case) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    (StatusCode::ACCEPTED, Json(json!({ "contract_id": id, "state": "open", "respond_by_block": respond_by_block }))).into_response()
+    (StatusCode::ACCEPTED, Json(json!({ "contract_id": id, "state": "open", "respond_by": respond_by }))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -415,16 +416,16 @@ fn spawn_ruling(app: &App, id: &str) {
 
 /// Rule on every open case whose response window has passed.
 pub async fn rule_due_cases(app: &App) {
-    // The sweep still WAKES on a wall clock — that is only when we look. What
-    // is actually due is decided by the chain head.
-    let head = match app.reader.head_block().await {
-        Ok(h) => h,
+    // The sweep WAKES on our own clock — that is only when we look. What is
+    // actually due is decided by the record's time.
+    let record_now = match app.reader.now().await {
+        Ok(t) => t,
         Err(e) => {
-            tracing::warn!("sweep: cannot read chain head, skipping: {e}");
+            tracing::warn!("sweep: cannot read the record's time, skipping: {e}");
             return;
         }
     };
-    let due = match app.cases.due(head) {
+    let due = match app.cases.due(record_now) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!("sweep: {e}");
@@ -450,7 +451,7 @@ async fn api_cases_list(State(app): State<App>, axum::extract::Query(q): axum::e
     match app.cases.for_party(party) {
         Ok(v) => Json(json!({ "cases": v.iter().map(|c| json!({
             "contract_id": c.contract_id, "state": c.state, "disputed_by": c.disputed_by,
-            "respond_by_block": c.respond_by_block, "responded": c.response.is_some(), "opened_at": c.opened_at,
+            "respond_by": c.respond_by, "responded": c.response.is_some(), "opened_at": c.opened_at,
         })).collect::<Vec<_>>() })).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -593,7 +594,7 @@ async fn api_case(State(app): State<App>, Path(id): Path<String>) -> Response {
         Ok(Some(c)) => Json(json!({
             "contract_id": c.contract_id, "state": c.state, "disputed_by": c.disputed_by, "dispute_note": c.dispute_note,
             "paymaster": c.paymaster, "parties": c.parties, "ruling": c.ruling,
-            "respond_by_block": c.respond_by_block, "response": c.response.as_ref().map(|r| json!({
+            "respond_by": c.respond_by, "response": c.response.as_ref().map(|r| json!({
                 "by": r["by"], "note": r["note"], "at": r["at"],
                 "reveals": r["reveals"].as_array().map(|a| a.iter().map(|x| json!({ "evidence_id": x["evidence_id"], "matched": x["matched"] })).collect::<Vec<_>>()),
             })),
@@ -644,6 +645,19 @@ pub(crate) mod tests {
     pub struct FakeChain {
         pub objects: Mutex<HashMap<(String, String), chain::ObjectView>>,
         pub submitted: Mutex<Vec<Vec<u8>>>,
+        /// The record's current time. Tests move it with `advance`.
+        pub time: Mutex<i64>,
+    }
+    /// Where a fresh fake record's clock starts.
+    pub const T0: i64 = 1_800_000_000;
+    impl FakeChain {
+        pub fn new() -> Self {
+            Self { objects: Mutex::new(HashMap::new()), submitted: Mutex::new(vec![]), time: Mutex::new(T0) }
+        }
+        /// Let `secs` pass on the record.
+        pub fn advance(&self, secs: i64) {
+            *self.time.lock().unwrap() += secs;
+        }
     }
     #[async_trait]
     impl ChainReader for FakeChain {
@@ -653,9 +667,8 @@ pub(crate) mod tests {
         async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<chain::ObjectView>> {
             Ok(self.objects.lock().unwrap().values().filter(|o| o.path.starts_with(prefix)).cloned().collect())
         }
-        /// One past the newest object: "now" is just after the last write.
-        async fn head_block(&self) -> anyhow::Result<u64> {
-            Ok(self.objects.lock().unwrap().values().filter_map(|o| o.block).max().unwrap_or(0) + 1)
+        async fn now(&self) -> anyhow::Result<i64> {
+            Ok(*self.time.lock().unwrap())
         }
     }
     #[async_trait]
@@ -700,7 +713,7 @@ pub(crate) mod tests {
             paymasters: vec!["https://pay.test".into()], accepted_fallbacks: vec![ISSUER.into()],
             price_amount: "5.00".into(), price_currency: "USD".into(), anthropic_api_key: String::new(),
             anthropic_model: "m".into(), dev: true, trust_issuers: vec![(ISSUER.into(), issuer_kp.public_key().to_typed())],
-            response_window_blocks: 180,
+            response_window_secs: 3600,
         };
         let seal = seal::SealKey::from_secret([3u8; 64]);
         let identity = Arc::new(Identity::new(dir.join("cred.json")));
@@ -721,15 +734,15 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn dispute_is_accepted_only_from_a_party_with_matching_terms() {
         let issuer_kp = KeyPair::generate();
-        let chain = Arc::new(FakeChain { objects: Mutex::new(HashMap::new()), submitted: Mutex::new(vec![]) });
+        let chain = Arc::new(FakeChain::new());
         let t = terms();
         let proposal = json!({ "v": 1, "id": "agr_test", "mode": "commitment", "commitment": commitment(&t),
             "parties": { "proposer": "a@x.test", "acceptor": "b@y.test" }, "roles": { "payer": "a@x.test", "payee": "b@y.test" },
             "adjudicator": "judge@dsp.fyi", "paymaster": "https://pay.test", "expires": 0 });
         chain.objects.lock().unwrap().insert(("/agreements/agr_test/".into(), "proposal".into()),
-            chain::ObjectView { path: "/agreements/agr_test/".into(), id: "proposal".into(), creator: "a@x.test".into(), value: proposal, confirmed: true, block: Some(100) });
+            chain::ObjectView { path: "/agreements/agr_test/".into(), id: "proposal".into(), creator: "a@x.test".into(), value: proposal, confirmed: true, block: Some(100), time: Some(T0) });
         chain.objects.lock().unwrap().insert(("/agreements/agr_test/".into(), "acceptance".into()),
-            chain::ObjectView { path: "/agreements/agr_test/".into(), id: "acceptance".into(), creator: "b@y.test".into(), value: json!({ "v": 1 }), confirmed: true, block: Some(101) });
+            chain::ObjectView { path: "/agreements/agr_test/".into(), id: "acceptance".into(), creator: "b@y.test".into(), value: json!({ "v": 1 }), confirmed: true, block: Some(101), time: Some(T0) });
         let (app, seal) = app(&issuer_kp, chain.clone(), json!({ "outcome": "payer", "fee": "escrow", "reasoning": "nothing delivered" })).await;
         let sealed = seal::seal_to(&seal.public_b64(), &serde_json::to_vec(&t).unwrap()).unwrap();
 
@@ -748,10 +761,10 @@ pub(crate) mod tests {
         let c = app.cases.get("agr_test").unwrap().unwrap();
         assert_eq!(c.state, "open");
         assert!(c.ruling.is_none(), "no ruling before the response window");
-        // The window is a height ahead of the chain head, not a wall-clock time.
-        let head = app.reader.head_block().await.unwrap() as i64;
-        assert!(c.respond_by_block > head, "window must be ahead of the head");
-        assert_eq!(c.respond_by_block, head + app.cfg.response_window_blocks);
+        // The window ends on the record's clock: its time now plus the window.
+        let record_now = app.reader.now().await.unwrap();
+        assert!(c.respond_by > record_now, "window must end after the record's time now");
+        assert_eq!(c.respond_by, record_now + app.cfg.response_window_secs);
         // Filing twice conflicts.
         let r = api_dispute(State(app.clone()), Json(DisputeBody { presentation: login_presentation(&issuer_kp, "b@y.test"), contract_id: "agr_test".into(), sealed_terms: sealed, note: None })).await;
         assert_eq!(r.status(), StatusCode::CONFLICT);
@@ -820,12 +833,16 @@ mod response_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_expired_window_is_ruled_by_the_sweep() {
-        let (_issuer_kp, _chain, app, _seal) = open_case(json!({ "outcome": "payer", "fee": "escrow", "reasoning": "no response" })).await;
+        let (_issuer_kp, chain, app, _seal) = open_case(json!({ "outcome": "payer", "fee": "escrow", "reasoning": "no response" })).await;
         // Nothing due yet.
         rule_due_cases(&app).await;
         assert!(app.cases.get("agr_test").unwrap().unwrap().ruling.is_none());
-        // Put the window behind the chain head, sweep, ruled.
-        app.cases.with_conn(|c| c.execute("UPDATE cases SET respond_by_block=?1 WHERE contract_id='agr_test'", rusqlite::params![0i64]).map(|_| ()));
+        // The record reaches the end of the window exactly: still not passed.
+        chain.advance(app.cfg.response_window_secs);
+        rule_due_cases(&app).await;
+        assert!(app.cases.get("agr_test").unwrap().unwrap().ruling.is_none(), "a window has passed only once the record is PAST it");
+        // One second on, sweep, ruled.
+        chain.advance(1);
         rule_due_cases(&app).await;
         let c = app.cases.get("agr_test").unwrap().unwrap();
         assert_eq!(c.ruling.as_ref().unwrap()["outcome"], "payer");
@@ -835,13 +852,13 @@ mod response_tests {
         assert_eq!(r.status(), StatusCode::OK);
     }
 
-    /// Evidence reaches the adjudicator in CHAIN order, carrying the block it
-    /// landed in — the prompt has always told the model to read it that way and
-    /// until now it was handed an unsorted list with no chain time at all
-    /// (browserid-pay-e1ou). A pending write has no block: it has not landed, so
-    /// it sorts last rather than being interleaved on a number it does not have.
+    /// Evidence reaches the adjudicator in CHAIN order, each entry carrying its
+    /// place in that order (`block`) and the time the record gave it (`time`),
+    /// which is what the prompt tells the model to judge lateness by
+    /// (browserid-pay-e1ou, -m0zt). A pending write has neither: it has not
+    /// landed, so it sorts last and has met no deadline.
     #[tokio::test]
-    async fn evidence_reaches_the_judge_in_chain_order_with_blocks() {
+    async fn evidence_reaches_the_judge_in_chain_order_with_times() {
         let (issuer_kp, chain, app, seal) = tests_support::open_case(json!({ "outcome": "payer", "fee": "escrow", "reasoning": "x" })).await;
         // Deliberately not in id order, so passing cannot be an accident of sorting by id.
         chain.put("/agreements/agr_test/evidence/", "ev_c", "b@y.test", json!({ "kind": "delivery", "at": 1 }));
@@ -851,7 +868,7 @@ mod response_tests {
         chain.objects.lock().unwrap().insert(
             ("/agreements/agr_test/evidence/".into(), "ev_pending".into()),
             chain::ObjectView { path: "/agreements/agr_test/evidence/".into(), id: "ev_pending".into(),
-                creator: "b@y.test".into(), value: json!({ "kind": "delivery" }), confirmed: false, block: None });
+                creator: "b@y.test".into(), value: json!({ "kind": "delivery" }), confirmed: false, block: None, time: None });
 
         // Re-open so the case picks up the new evidence.
         app.cases.with_conn(|c| c.execute("DELETE FROM cases", []).map(|_| ()));
@@ -870,6 +887,11 @@ mod response_tests {
         let blocks: Vec<Option<u64>> = ev.iter().map(|e| e["block"].as_u64()).collect();
         assert!(blocks[..3].windows(2).all(|w| w[0] < w[1]), "confirmed blocks ascend: {blocks:?}");
         assert_eq!(blocks[3], None, "a pending write carries no block");
+        // The record's time rides beside the order, not the writer's own `at`.
+        let times: Vec<Option<i64>> = ev.iter().map(|e| e["time"].as_i64()).collect();
+        assert!(times[..3].iter().all(|t| t.is_some_and(|t| t > tests::T0)), "confirmed entries carry the record's time: {times:?}");
+        assert!(times[..3].windows(2).all(|w| w[0] < w[1]), "and it follows the order: {times:?}");
+        assert_eq!(times[3], None, "a pending write has no time: it has met no deadline");
     }
 }
 
@@ -879,16 +901,19 @@ mod tests_support {
     use super::*;
     pub use super::tests::{login_presentation, FakeChain};
     use browserid_core::KeyPair;
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     impl FakeChain {
         /// Each `put` lands in a later block than the one before it, so tests
-        /// exercise real chain ordering rather than HashMap iteration order.
+        /// exercise real chain ordering rather than HashMap iteration order,
+        /// and 20 seconds later on the record's clock, which is the time the
+        /// record gives it.
         pub fn put(&self, path: &str, id: &str, creator: &str, value: Value) {
+            self.advance(20);
+            let time = *self.time.lock().unwrap();
             let mut objs = self.objects.lock().unwrap();
             let block = objs.values().filter_map(|o| o.block).max().unwrap_or(99) + 1;
-            objs.insert((path.into(), id.into()), chain::ObjectView { path: path.into(), id: id.into(), creator: creator.into(), value, confirmed: true, block: Some(block) });
+            objs.insert((path.into(), id.into()), chain::ObjectView { path: path.into(), id: id.into(), creator: creator.into(), value, confirmed: true, block: Some(block), time: Some(time) });
         }
     }
 
@@ -896,7 +921,7 @@ mod tests_support {
     /// opened through `api_dispute`, with the given canned ruling.
     pub async fn open_case(ruling: Value) -> (KeyPair, Arc<FakeChain>, App, seal::SealKey) {
         let issuer_kp = KeyPair::generate();
-        let chain = Arc::new(FakeChain { objects: Mutex::new(HashMap::new()), submitted: Mutex::new(vec![]) });
+        let chain = Arc::new(FakeChain::new());
         let t = super::tests::terms();
         let proposal = json!({ "v": 1, "id": "agr_test", "mode": "commitment", "commitment": commitment(&t),
             "parties": { "proposer": "a@x.test", "acceptor": "b@y.test" }, "roles": { "payer": "a@x.test", "payee": "b@y.test" },

@@ -18,7 +18,7 @@ received content hashes to the commitment, `ok: false` + `reason` when it
 does not or nothing usable arrived (contested).
 
 Reading: a handoff with an `ok` receipt is a delivered input, dated by the
-receipt. A handoff with **no receipt** inside the obligation's window is the
+time the record included the receipt. A handoff with **no receipt** inside the obligation's window is the
 **receiver's** problem to raise (dispute, or a contested receipt) — silence
 after a committed handoff reads as received. **No handoff** by the deadline
 is the **provider's** breach, and everything that `depends_on` it is blocked,
@@ -41,10 +41,13 @@ note. An unopened commitment at ruling time is an undelivered obligation.
 
 ## 3. Milestone deadlines (typed obligations)
 
-Each obligation: `by`, `what`, `deadline`, `kind` (`input` | `deliverable` |
-`payment`), `depends_on` (index of the obligation it needs). Effective
-deadline = own deadline + the dependency's lateness (its met time minus its
-deadline, if positive). States: `met`, `pending`, `late`, `blocked` (its
+Each obligation: `by`, `what`, `deadline_at` (UNIX seconds), `kind` (`input`
+| `deliverable` | `payment`), `depends_on` (index of the obligation it
+needs). Times are the record's: an entry met a deadline when the time the
+record included it is not after the deadline, a deadline has passed when the
+record's current time is past it, and an unconfirmed entry has met nothing.
+Effective deadline = own deadline + the dependency's lateness (its met time
+minus its deadline, in seconds, if positive). States: `met`, `pending`, `late`, `blocked` (its
 dependency is unmet), `handed_off` (input committed, no receipt yet),
 `contested`.
 
@@ -54,7 +57,7 @@ obligation that is blocked by the other side. `payment` is met by the escrow
 lock, so an unfunded contract is the payer's lateness.
 
 SDK: `obligations(id)` derives all of this from the terms, the evidence and
-the clock.
+the record's clock.
 
 ## 4. Public deliverables
 
@@ -64,7 +67,9 @@ secrecy is not wanted (or the deliverable is meant to be public anyway).
 
 ## Adjudication reading (paragraph for the judge's prompt)
 
-> Read the evidence in chain order and by kind, never by what a note claims.
+> Read the evidence in the record's order and by kind, never by what a note
+> claims; date each entry by the time the record included it, never by a time
+> written in it.
 > An obligation of kind `input` is met by a `receipt` with `ok: true` for a
 > `handoff` of that obligation; a handoff with no receipt within the window
 > counts as received unless the receiver contested it; no handoff at all is

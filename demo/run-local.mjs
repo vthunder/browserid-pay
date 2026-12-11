@@ -117,7 +117,7 @@ async function main() {
   run("judge", BIN("judge"), {
     JUDGE_DEV: "1", JUDGE_PORT: String(PORTS.judge), JUDGE_ORIGIN: judgeOrigin, JUDGE_DATA_DIR: judgeDir, JUDGE_TRUST_ISSUER: trust,
     JUDGE_ACCEPTED_FALLBACKS: idp.domain, SBO_DAEMON: daemonOrigin, JUDGE_CHAIN_AUDIENCE: REPO, JUDGE_PAYMASTERS: payOrigin,
-    JUDGE_SUBMIT_URL: `${daemonOrigin}/v1/submit`, BROKER: idp.origin, JUDGE_RESPONSE_WINDOW_BLOCKS: "15",
+    JUDGE_SUBMIT_URL: `${daemonOrigin}/v1/submit`, BROKER: idp.origin, JUDGE_RESPONSE_WINDOW_SECS: "300",
     JUDGE_FAKE_RULING: JSON.stringify({ outcome: "split", split: { payee: "30.00", payer: "20.00" }, fee: "escrow", reasoning: "Half the summaries were delivered; the rest were not. Price split accordingly." }),
   });
   await waitFor("judge", () => fetch(`${judgeOrigin}/healthz`).then((r) => r.ok));
@@ -162,8 +162,8 @@ async function main() {
     title: "Summarize 10 papers",
     description: "Bob's agent summarizes ten papers alice's agent names; delivery is a commitment over the summaries sent off-chain.",
     obligations: [
-      // Deadlines are BLOCK HEIGHTS. Left unset so the SDK bounds them off the
-      // chain head — hardcoding one here would need a head read to be meaningful.
+      // Deadlines are times on the record's clock. Left unset so the SDK
+      // bounds them from the record's current time.
       { by: ALICE_AGENT, what: "hand over the ten papers", kind: "input" },
       { by: BOB_AGENT, what: "deliver ten summaries", kind: "deliverable", depends_on: 0 },
     ],
@@ -233,8 +233,8 @@ async function main() {
   assert.equal(disp.frozen.escrow.state, "disputed");
   assert.ok(disp.frozen.sealed_terms, "paymaster hands back the sealed terms");
   assert.equal(disp.filed.state, "open");
-  assert.ok(disp.filed.respond_by_block > 0, "the judge opened a response window");
-  log(`disputed ${p2.id}: escrow frozen, case filed with the judge, bob may respond until block ${disp.filed.respond_by_block}`);
+  assert.ok(disp.filed.respond_by > 0, "the judge opened a response window");
+  log(`disputed ${p2.id}: escrow frozen, case filed with the judge, bob may respond until ${disp.filed.respond_by} on the record's clock`);
 
   // Bob sees the dispute against him and responds by opening his delivery.
   const stB = await bob.sdk.status(p2.id);

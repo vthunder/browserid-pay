@@ -1,5 +1,8 @@
-// Chain access through an sbo-daemon: reads (`/v1/object`, `/v1/list`) and
-// writes (`POST /v1/submit`), always with `repo=`. The daemon holds the repo's
+// Record access through an sbo-daemon: reads (`/v1/object`, `/v1/list`), the
+// record's clock (`/v1/head`) and writes (`POST /v1/submit`), always with
+// `repo=`. Every object comes back with `block` (its place in the record's
+// order: sort by it, never do arithmetic on it) and `time` (UNIX seconds, the
+// time the record included it; null until it is confirmed). The daemon holds the repo's
 // TurboDA credentials and refreshes issuer DNSSEC evidence ahead of any write
 // that needs it, so agents carry no chain keys of their own.
 import { parseEnvelope } from "./envelope.mjs";
@@ -39,20 +42,21 @@ export class DaemonChain {
   }
 
   /**
-   * The chain's current head: the newest FINALIZED block the daemon has
-   * processed. This is "now" for everything measured in block heights.
+   * The record's current time, in UNIX seconds. This is "now" for every
+   * deadline: a deadline has passed once this is past it. Never the local
+   * clock.
    *
    * Deliberately throws rather than returning a fallback: a caller that cannot
-   * read the head must fail closed, not invent a deadline
+   * read the record's time must fail closed, not invent one
    * (browserid-pay-e1ou).
    */
-  async head() {
-    const r = await this.http(`${this.daemon}/v1/state-root?${this.#q({})}`);
-    if (!r.ok) throw new Error(`daemon /v1/state-root ${r.status}`);
+  async now() {
+    const r = await this.http(`${this.daemon}/v1/head?${this.#q({})}`);
+    if (!r.ok) throw new Error(`daemon /v1/head ${r.status}`);
     const j = await r.json();
-    const b = j?.block;
-    if (!Number.isFinite(b)) throw new Error("daemon /v1/state-root: no block");
-    return b;
+    const t = j?.time;
+    if (!Number.isFinite(t)) throw new Error("daemon /v1/head: no time");
+    return t;
   }
 
   /** Submit signed wire bytes through the daemon. Returns the submission id. */
@@ -83,27 +87,34 @@ export function normalizeView(v) {
   const path = v.path ?? v.object?.path ?? null;
   const id = v.id ?? v.object?.id ?? null;
   const author = v.attributed_email ?? v.owner_ref ?? v.owner ?? v.creator ?? v.object?.owner ?? null;
-  return { path, id, payload, author, block: v.block ?? v.confirmed_block ?? null, raw: v };
+  // A time is honoured only on a confirmed entry: a pending one has not been
+  // included, so it has no time and has met no deadline.
+  const time = v.confirmed === true && Number.isFinite(v.time) ? v.time : null;
+  return { path, id, payload, author, block: v.block ?? v.confirmed_block ?? null, time, raw: v };
 }
 
-/** In-memory chain for tests: ordered, first-write-wins per (path,id). */
+/**
+ * In-memory record for tests: ordered, first-write-wins per (path,id). It
+ * keeps its own clock (seconds): each write is given the current time and
+ * moves the clock on one second, and `advance(seconds)` moves it further.
+ */
 export class MemoryChain {
-  extraBlocks = 0;
-  constructor() { this.objects = []; this.submissions = 0; }
+  constructor({ start = 1 } = {}) { this.objects = []; this.submissions = 0; this.clock = start; }
   #key(path, id) { return `${path}${id}`; }
   async get(path, id) {
     const k = this.#key(path, id);
     return this.objects.find((o) => this.#key(o.path, o.id) === k) || null;
   }
   async list(prefix) { return this.objects.filter((o) => o.path.startsWith(prefix)); }
-  /** One past the newest object, plus any blocks a test has advanced through. */
-  async head() { return this.objects.reduce((m, o) => Math.max(m, o.block ?? 0), 0) + 1 + this.extraBlocks; }
+  /** The record's current time: never behind the newest object's time. */
+  async now() { return this.clock; }
   /**
-   * Let `n` blocks pass without a write. Tests used to sleep to let a window
-   * lapse; with heights, sleeping does nothing — the chain has to move. This
-   * also makes those tests instant and deterministic instead of racing a timer.
+   * Let `seconds` pass on the record's clock without a write. Sleeping does
+   * nothing here: deadlines are read against this clock, not the machine's,
+   * which keeps the tests instant and deterministic.
    */
-  advance(n = 1) { this.extraBlocks += n; return this; }
+  advance(seconds = 1) { this.clock += seconds; return this; }
+  #stamp() { return { block: this.objects.length + 1, time: this.clock++ }; }
   async submit(wire) {
     const { headers, payload } = parseEnvelope(wire);
     const k = this.#key(headers.Path, headers.ID);
@@ -112,13 +123,13 @@ export class MemoryChain {
     let parsed = payload.toString("utf8");
     try { parsed = JSON.parse(parsed); } catch {}
     const author = headers.Owner || (headers["Auth-Cert"] ? authorFromPresentation(headers["Auth-Cert"]) : headers["Public-Key"]);
-    this.objects.push({ path: headers.Path, id: headers.ID, payload: parsed, author, block: this.objects.length + 1, headers, raw: null });
+    this.objects.push({ path: headers.Path, id: headers.ID, payload: parsed, author, ...this.#stamp(), headers, raw: null });
     return `sub-${this.submissions}`;
   }
   /** Put an object directly (fixtures). */
   put(path, id, payload, author = "sys", { schema = null, related = [] } = {}) {
     this.objects.push({
-      path, id, payload, author, block: this.objects.length + 1,
+      path, id, payload, author, ...this.#stamp(),
       headers: schema ? { "Content-Schema": schema } : {},
       raw: schema || related.length ? { content_schema: schema, related, confirmed: true } : null,
     });

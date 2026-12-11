@@ -87,11 +87,21 @@ async fn main() -> anyhow::Result<()> {
     {
         let db = app.db.clone();
         let publisher = publisher.clone();
+        let reader = reader.clone();
         tokio::spawn(async move {
+            // Our own timer only decides when to look. What is due is decided
+            // by the record's time; if that cannot be read, nothing is swept.
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
             loop {
                 tick.tick().await;
-                let swept = escrow::sweep_due(&db, publisher.as_ref(), db::now()).await;
+                let record_now = match reader.now().await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        tracing::warn!("abandonment sweep: cannot read the record's time, skipping: {e}");
+                        continue;
+                    }
+                };
+                let swept = escrow::sweep_due(&db, publisher.as_ref(), record_now).await;
                 if !swept.is_empty() {
                     tracing::warn!(count = swept.len(), ?swept, "abandonment sweep split escrows");
                 }
@@ -555,7 +565,7 @@ async fn escrow_replace_adjudicator(State(app): State<App>, axum::extract::Path(
 }
 
 async fn escrow_dispute(State(app): State<App>, axum::extract::Path(id): axum::extract::Path<String>, Json(b): Json<PresentationBody>) -> Response {
-    match escrow::dispute(&app.verify, &app.db, &id, &b.presentation).await {
+    match escrow::dispute(&app.verify, &app.db, app.reader.as_ref(), &id, &b.presentation).await {
         Ok((e, sealed)) => Json(json!({ "escrow": escrow::view(&e), "sealed_terms": sealed })).into_response(),
         Err(e) => (escrow_status(&e), Json(e)).into_response(),
     }

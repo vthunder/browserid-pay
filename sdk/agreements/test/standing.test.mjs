@@ -17,7 +17,7 @@ function world(servers) {
 
 const TERMS = {
   title: "Haiku: a lighthouse in winter",
-  obligations: [{ by: "bob@y.test", what: "one original haiku", kind: "deliverable", deadline: 1_900_000_000 }],
+  obligations: [{ by: "bob@y.test", what: "one original haiku", kind: "deliverable", deadline_at: 1_900_000_000 }],
   price: { amount: "2.00", currency: "USD" },
   evidence: "a delivery commitment plus the text sent off-chain",
 };

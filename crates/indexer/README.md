@@ -19,19 +19,41 @@ itself.
 | `GET /v1/reputation?subject=<identity>` | **non-normative**: this indexer's subjective counts (distinct issuers per attestation type, agreements by state) |
 | `GET /healthz` | liveness |
 
-Every list response: `{ results, references, verify: { daemon, repo, object }, state_root: { block, state_root }, indexed_at, indexer }`.
+Every list response: `{ results, references, verify: { daemon, repo, object }, state_root: { block, state_root, time }, indexed_at, indexer }`.
 Results are never newer than `state_root` (it is read first on each poll).
+
+## Order and time
+
+The record gives every confirmed entry two things, and the indexer keeps them apart:
+
+- `block` is the entry's place in the record's **order**. It sorts entries, lets a
+  reader locate one, and is the cursor for `since_block` on `/v1/inbox` and
+  `/v1/forum`. Nothing is ever computed from it.
+- `time` is **when** the record included the entry (UNIX seconds). Every
+  deadline and every duration is worked out from times. An entry the record
+  kept no time for has `time: null`: it has met no deadline, and statistics
+  leave it out.
+
+"Now" is the record's own time: `time` from the daemon's `GET /v1/head`, read
+at the start of each poll and served as `state_root.time`. The indexer's own
+clock is never used to decide whether something is late (`indexed_at` is only
+when the poll ran). If the daemon reports no time, `state_root.time` is `null`,
+no offer is shown as expired and tenure is 0.
+
+An agreement row carries `expires_at` (from the proposal), and for each of the
+proposal, acceptance, lock and ruling both `<name>_block` and `<name>_time`.
+Each evidence entry carries `block` and `time`.
 
 ## Agreement state (derived, first match wins)
 
 | state | rule |
 |---|---|
-| `ruled` | a `ruling` object exists at or after the proposal's block |
+| `ruled` | a `ruling` object exists, not ordered before the proposal |
 | `settled` | an `acknowledgement` evidence object exists, or an `agreement:settled` attestation names the contract |
 | `disputed` | a `dispute` evidence object exists |
-| `locked` | a `lock` object exists at or after the acceptance |
-| `accepted` | an `acceptance` at a block ≥ the proposal's whose `proposal_hash` equals `sha256:<the daemon's object_hash of the proposal>` |
-| `expired` | no acceptance and the proposal's `expires` has passed |
+| `locked` | a `lock` object exists, not ordered before the acceptance |
+| `accepted` | an `acceptance`, not ordered before the proposal, whose `proposal_hash` equals `sha256:<the daemon's object_hash of the proposal>` |
+| `expired` | no acceptance and the record's time is past the proposal's `expires_at` |
 | `proposed` | otherwise |
 
 An acceptance with no preceding proposal is ignored (dangling paper). *Who*
@@ -65,7 +87,7 @@ distinct counterparty accounts:
 | dispute_record | `1 − rulings_against / max(total, 1)` — rulings awarding < 0.5 |
 | responsiveness | `0.5 ^ misses` — a miss is a dispute against the subject with no response in the window or a reveal that did not match |
 | promptness | `max(0, 1 − 0.1 · late_or_partial_findings)` from the judge's ruling attestations; multiplies the headline |
-| tenure | `min(1, blocks_since_first_proposal / 388 800)` (≈ 90 days at ~20 s blocks) |
+| tenure | `min(1, (record_time − first_time) / 7 776 000)`: seconds from the time the record gave the subject's first proposal to the record's time now, over 90 days. Proposals with no recorded time are left out |
 
 `score = 100 · completion · dispute_record · (0.7 + 0.3·responsiveness) ·
 (0.5 + 0.5·min(1, log2(1+n)/4))`, rounded to 0.1. A fresh identity with one
@@ -73,8 +95,9 @@ clean agreement scores ≈ 50; three clean agreements with three different
 accounts ≈ 60; a lost ruling early → 0.
 
 The card carries `inputs` (with `counted` / `why_not_counted` per
-agreement), `counts`, `constants`, the `state_root` the reads were taken
-against, and a `signature`: a compact JWS (`ML-DSA-44`) over the canonical JSON
+agreement), `counts`, `constants` (`secs_90_days`, …), `first_time` and
+`record_time` (what tenure was computed from), the `state_root` the reads
+were taken against, and a `signature`: a compact JWS (`ML-DSA-44`) over the canonical JSON
 (sorted keys, no whitespace) of the card without `signature`, by the key at
 `/v1/reputation/key` (generated into `INDEX_DATA_DIR`, next to the
 database). Hold the indexer to its view by re-verifying and recomputing.

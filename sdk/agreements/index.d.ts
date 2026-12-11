@@ -2,16 +2,21 @@ export type ScopeEntry = string | { scope: string; mode?: "auto" | "prompt"; cap
 
 export interface Terms {
   title?: string; description?: string;
-  obligations: { by: string; what: string; deadline?: number }[];
+  /** `deadline_at`: UNIX seconds on the record's clock. Defaulted from the record's now when absent. */
+  obligations: { by: string; what: string; deadline_at?: number }[];
   price: { amount: string; currency: string };
   fees?: { paymaster?: string; adjudicator?: string };
   evidence?: string;
 }
-export interface FullTerms extends Terms { v: 1; id: string; salt: string; money_salt: string; latest_deadline_block?: number; fees: { paymaster: string; adjudicator: string }; contribution: { recipient: string | null; percentage: number } }
+export interface FullTerms extends Terms { v: 1; id: string; salt: string; money_salt: string; latest_deadline_at?: number; fees: { paymaster: string; adjudicator: string }; contribution: { recipient: string | null; percentage: number } }
 
+/** `block` is the object's place in the record's order (sort by it, nothing else). `time` is when the record included it (UNIX seconds); null until confirmed. */
+export interface ChainObject { path: string; id: string; payload: any; author: string | null; block: number | null; time: number | null }
 export interface Chain {
-  get(path: string, id: string): Promise<{ path: string; id: string; payload: any; author: string | null; block: number | null } | null>;
-  list(prefix: string): Promise<{ path: string; id: string; payload: any; author: string | null; block: number | null }[]>;
+  get(path: string, id: string): Promise<ChainObject | null>;
+  list(prefix: string): Promise<ChainObject[]>;
+  /** The record's current time (UNIX seconds). Throws when it cannot be read. */
+  now(): Promise<number>;
   submit(wire: Buffer): Promise<string>;
 }
 
@@ -34,7 +39,7 @@ export class Agreements {
   constructor(o: AgreementsOptions);
   readonly email: string;
   discover(): Promise<{ paymasters: any[]; adjudicators: any[]; contribution: { recipient: string; percentage: number } | null }>;
-  propose(terms: Terms, o: { acceptor: string; payer?: string; adjudicator?: any; paymaster?: any; contribution?: any; expires?: number; mode?: "commitment" | "public" }): Promise<{ id: string; terms: FullTerms; salt: string; commitment: string; proposal: any; sealed_terms: string | null; submission: string }>;
+  propose(terms: Terms, o: { acceptor: string; payer?: string; adjudicator?: any; paymaster?: any; contribution?: any; expires_at?: number; mode?: "commitment" | "public" }): Promise<{ id: string; terms: FullTerms; salt: string; commitment: string; proposal: any; sealed_terms: string | null; submission: string }>;
   accept(id: string, terms?: FullTerms): Promise<{ id: string; acceptance: any; submission: string }>;
   fund(id: string): Promise<any>;
   deliver(id: string, o?: { content?: any; commitment?: string; note?: string; public?: boolean }): Promise<any>;
@@ -47,8 +52,8 @@ export class Agreements {
 export function contractAudience(id: string, repo?: string): string;
 export function agreementPath(id: string): string;
 export function totalOf(terms: FullTerms | Terms): number;
-export class DaemonChain implements Chain { constructor(o?: { daemon?: string; repo?: string; turbo?: { endpoint?: string; appId?: number; key?: string }; http?: typeof fetch }); get: Chain["get"]; list: Chain["list"]; submit: Chain["submit"]; repo: string }
-export class MemoryChain implements Chain { get: Chain["get"]; list: Chain["list"]; submit: Chain["submit"]; put(path: string, id: string, payload: any, author?: string): void; objects: any[] }
+export class DaemonChain implements Chain { constructor(o?: { daemon?: string; repo?: string; turbo?: { endpoint?: string; appId?: number; key?: string }; http?: typeof fetch }); get: Chain["get"]; list: Chain["list"]; now: Chain["now"]; submit: Chain["submit"]; repo: string }
+export class MemoryChain implements Chain { constructor(o?: { start?: number }); get: Chain["get"]; list: Chain["list"]; now: Chain["now"]; submit: Chain["submit"]; put(path: string, id: string, payload: any, author?: string): void; /** Move the record's clock forward. */ advance(seconds?: number): this; objects: any[] }
 export const CHAIN_DEFAULTS: { daemon: string; repo: string; turbo: { endpoint: string; appId: number } };
 export function buildEnvelope(m: any): { wire: Buffer; headers: Record<string, string> };
 export function parseEnvelope(wire: Buffer | Uint8Array): { headers: Record<string, string>; payload: Buffer };
@@ -68,10 +73,13 @@ export function generateSealingKey(): { publicKey: string; secretKey: string };
 
 // ---- evidence patterns (docs/specs/evidence-patterns.md) ----
 export type ObligationKind = "input" | "deliverable" | "payment";
-export interface Obligation { by: string; what: string; deadline?: number; kind?: ObligationKind; depends_on?: number }
+export interface Obligation { by: string; what: string; deadline_at?: number; kind?: ObligationKind; depends_on?: number }
+/** All `*_at` values are UNIX seconds on the record's clock. */
 export interface ObligationState extends Obligation {
-  index: number; kind: ObligationKind; effective_deadline: number | null;
-  state: "met" | "pending" | "late" | "blocked" | "handed_off" | "contested"; met_at: number | null; dispute_right: string | null;
+  index: number; kind: ObligationKind; effective_deadline_at: number | null;
+  state: "met" | "pending" | "late" | "blocked" | "handed_off" | "delivered" | "unanswered" | "contested"; met_at: number | null; response_due_at?: number | null; dispute_right: string | null;
 }
 export function contentCommitment(content: unknown): string;
-export function deriveObligations(obligations: Obligation[], ctx: { evidence?: any[]; lock?: boolean; now?: number; parties?: any; roles?: any }): ObligationState[];
+export function deriveObligations(obligations: Obligation[], ctx: { evidence?: any[]; lock?: boolean; now: number; parties?: any; roles?: any; responseWindow?: string }): ObligationState[];
+/** ISO-8601 duration (days/hours/minutes/seconds) → seconds, or null. */
+export function windowSecs(iso: string): number | null;

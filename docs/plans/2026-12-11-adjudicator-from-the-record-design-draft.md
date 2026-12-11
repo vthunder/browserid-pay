@@ -47,8 +47,8 @@ presentation. Four authenticated calls; all four go away.
    - a `dispute` entry by one of the two parties is final;
    - the paymaster's `committed` entry is final (no money, no case);
    - the terms it was sent hash to the proposal's commitment.
-4. It writes `opened { v, id, respond_by_block }` under its own place in
-   the agreement. `respond_by_block` is that entry's own block plus the
+4. It writes `opened { v, id, respond_by }` under its own place in
+   the agreement. `respond_by` is that entry's own record time plus the
    response window in its listing.
 
 A public proposal needs no step 2: the terms are on the record.
@@ -74,7 +74,7 @@ The answer to a material call is `{ matched: [<entry ids>] }`, or
 ## Flow 3: ruling
 
 The adjudicator rules when the `response` entry is final and the material
-it names has arrived, or when the head passes `respond_by_block`. As
+it names has arrived, or when the record's time passes `respond_by`. As
 today: a commitment nobody opened counts as not delivered; record order is
 the only clock.
 
@@ -85,7 +85,7 @@ payload plus what it looked at:
 { "v": 1, "id": "agr_…", "outcome": "split",
   "split": { "payee": "30.00", "payer": "20.00" }, "fee": "escrow",
   "reasoning": "…",
-  "considered": { "through_block": 3921450, "opened": ["sha256:…"] } }
+  "considered": { "through": 1765500000, "opened": ["sha256:…"] } }
 ```
 
 It then tells the paymaster to look (paymaster draft, Flow 3). The
@@ -100,7 +100,7 @@ today stay.
 
 | ID | Payload | When |
 |---|---|---|
-| `opened` | `{ v, id, respond_by_block }` | it has the terms and a dispute |
+| `opened` | `{ v, id, respond_by }` | it has the terms and a dispute |
 | `ruling` | as above | after the answer, or the window |
 
 `opened` replaces `GET /api/cases/<id>`: the other party learns from the
@@ -110,7 +110,7 @@ record that a case is open and how long it has.
 
 The same two-way check as a paymaster. Its listing on the record
 (`/providers/adjudicators/<identity>/listing`) gives origin, price,
-sealing key and `response_window_blocks`. `GET
+sealing key and `response_window_secs`. `GET
 <origin>/.well-known/adjudicator` returns the same document, and the two
 must agree. The agreement names it by identity, as today.
 
@@ -136,8 +136,8 @@ must agree. The agreement names it by identity, as today.
   adjudicator has no manager, so it opens that account by signing in to
   the paymaster as itself and getting the same setup link. The same holds
   for a contribution recipient.
-- **Deadlines as times, not block heights** (`browserid-pay-m0zt`). The
-  `_block` fields here are today's; they follow that change.
+- **Deadlines are times on the record's clock** (`browserid-pay-m0zt`,
+  built 2026-12-11).
 - **Large material.** The call takes the sealed bytes or a pointer to
   them (URL, hash, key sealed to the adjudicator), as decided for relay
   messages.

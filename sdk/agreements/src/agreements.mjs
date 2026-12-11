@@ -57,32 +57,6 @@ export function windowSecs(iso) {
   return d * 86400 + h * 3600 + mi * 60 + sec;
 }
 
-/**
- * Avail's nominal block time. ONE definition, shared by both sides: a window
- * is only enforceable if the proposer and the acceptor derive the same height
- * from the same terms (browserid-pay-b3gq).
- *
- * Nominal, not guaranteed. Substrate skips SLOTS, not block numbers, and
- * blocks cannot be produced faster than the slot rate — so real elapsed time
- * per block is >= this, never less. A window derived from it therefore gives a
- * party AT LEAST the intended duration, never less. Anything converting the
- * other way (a height back to a date, e.g. to check a warrant covers a
- * deadline) must allow for blocks running slower.
- */
-export const NOMINAL_BLOCK_SECS = 20;
-
-/**
- * ISO-8601 duration → a number of blocks, rounded UP.
- *
- * Rounding up is deliberate: it can only lengthen a window, and a window that
- * is slightly too long costs patience while one that is slightly too short
- * costs someone their right to answer.
- */
-export function windowBlocks(iso) {
-  const secs = windowSecs(iso);
-  return secs == null ? null : Math.ceil(secs / NOMINAL_BLOCK_SECS);
-}
-
 export const collectionAudience = (repo = DEFAULTS.repo) => `${repo.replace(/\/+$/, "")}/agreements`;
 export const agreementPath = (id) => `/agreements/${id}/`;
 const newId = () => "agr_" + randomBytes(12).toString("base64url");
@@ -365,7 +339,7 @@ export class Agreements {
 
   /**
    * @param {object} terms   { title, description, obligations:[{by,what,deadline}], price:{amount,currency}, fees?:{paymaster,adjudicator}, evidence }
-   * @param {object} o       { acceptor, payer? (default: me), adjudicator?, paymaster?, contribution?, expires?, mode?, min_reputation?: { indexer?, score, also_counterparty? }, goal? (goal id to attach) }
+   * @param {object} o       { acceptor, payer? (default: me), adjudicator?, paymaster?, contribution?, expires_at? (UNIX seconds on the record's clock), mode?, min_reputation?: { indexer?, score, also_counterparty? }, goal? (goal id to attach) }
    * @returns {{ id, terms, salt, commitment, proposal, sealed_terms, submission }}
    */
   async propose(terms, o) {
@@ -396,16 +370,15 @@ export class Agreements {
     const contributionOut = normalizeContribution(contribution);
     // Everything needs a bound: an obligation with no deadline can never be
     // late, so nothing ever forces the question and the escrow just sits.
-    // Deadlines are BLOCK HEIGHTS (browserid-pay-e1ou): a height is assigned by
-    // the chain, so neither party can move it, and both derive the same view of
-    // it. The field is RENAMED rather than reinterpreted — a height and a unix
-    // timestamp are both integers, so an un-migrated `deadline` would be read
-    // as a block far in the past and silently make everything late.
-    const head = await this.chain.head();
+    // Deadlines are times in UNIX seconds on the RECORD's clock: an entry met
+    // a deadline when the time the record gave it is not after the deadline.
+    // Neither party sets that time, so both derive the same view of it. A
+    // default is therefore counted from the record's now, not the local clock.
+    const now = await this.chain.now();
     const bounded = (terms.obligations || []).map((ob) => (
-      ob.kind === "payment" || ob.deadline_block != null
+      ob.kind === "payment" || ob.deadline_at != null
         ? ob
-        : { ...ob, deadline_block: head + windowBlocks(DEFAULT_OBLIGATION_DEADLINE) }));
+        : { ...ob, deadline_at: now + windowSecs(DEFAULT_OBLIGATION_DEADLINE) }));
     // The money part has its own salt, so the paymaster, which is shown that
     // part, cannot guess at the rest from its hash. Derived from `salt` so a
     // resumed proposal needs only the one value back.
@@ -413,7 +386,7 @@ export class Agreements {
     // The latest deadline is stated in the money part: the paymaster sizes the
     // abandonment backstop from it, and must not take one party's word for it.
     const latest = latestDeadline(bounded);
-    const full = { v: 1, id, salt, money_salt, ...terms, obligations: bounded, fees, contribution: contributionOut, ...(latest != null ? { latest_deadline_block: latest } : {}) };
+    const full = { v: 1, id, salt, money_salt, ...terms, obligations: bounded, fees, contribution: contributionOut, ...(latest != null ? { latest_deadline_at: latest } : {}) };
     const com = termsCommitment(full);
     const totalMinor = totalOf(full);
     const currency = full.price.currency;
@@ -440,7 +413,7 @@ export class Agreements {
       // can only cap what it can read, and capping adjudication / escrow fees is
       // an ecosystem-health lever. This publishes fee pricing, never deal value.
       fees,
-      expires_block: o.expires_block || head + windowBlocks(DEFAULT_PROPOSAL_EXPIRY),
+      expires_at: o.expires_at || now + windowSecs(DEFAULT_PROPOSAL_EXPIRY),
     };
     const { submission } = await this.post(agreementPath(id), "proposal", proposal, "agreement.proposal.v1");
     // Attach the goal that motivated this, so the pipeline advances instead of
@@ -459,7 +432,7 @@ export class Agreements {
     if (!obj) throw new AgreementError("no_proposal");
     const p = obj.payload;
     if (p.parties?.acceptor !== this.email) throw new AgreementError("not_acceptor", `proposal names ${p.parties?.acceptor}`);
-    if (p.expires_block && p.expires_block < (await this.chain.head())) throw new AgreementError("expired");
+    if (p.expires_at && (await this.chain.now()) > p.expires_at) throw new AgreementError("expired");
     const full = p.mode === "public" ? p.terms : terms;
     if (!full) throw new AgreementError("terms_required");
     if (p.mode !== "public" && termsCommitment(full) !== p.commitment) throw new AgreementError("commitment_mismatch");
@@ -467,7 +440,7 @@ export class Agreements {
     // The money part is all the paymaster sees, so what it says has to agree
     // with the rest: the deadline it states, and the fees and contribution the
     // proposal shows in the clear.
-    if ((full.latest_deadline_block ?? null) !== latestDeadline(full.obligations)) throw new AgreementError("terms_inconsistent", "latest_deadline_block is not the latest obligation deadline");
+    if ((full.latest_deadline_at ?? null) !== latestDeadline(full.obligations)) throw new AgreementError("terms_inconsistent", "latest_deadline_at is not the latest obligation deadline");
     for (const k of ["fees", "contribution"]) {
       if (p[k] !== undefined && canonicalize(p[k]) !== canonicalize(full[k] ?? null)) throw new AgreementError("terms_inconsistent", `proposal.${k} differs from the terms`);
     }
@@ -529,8 +502,9 @@ export class Agreements {
   async #evidence(id, kind, extra = {}) {
     // No `at`. A timestamp the writer chooses is not evidence of when anything
     // happened, and while it was here both deriveObligations and the
-    // adjudicator treated it as fact (browserid-pay-e1ou). The block this
-    // object lands in is the record, and no party controls it.
+    // adjudicator treated it as fact (browserid-pay-e1ou). The time that
+    // counts is the one the record gives this object when it includes it, and
+    // no party controls that.
     const ev = { v: 1, id, kind, by: this.email, ...extra };
     const eid = "ev_" + randomBytes(8).toString("base64url");
     const { submission } = await this.post(`${agreementPath(id)}evidence/`, eid, ev, "agreement.evidence.v1");
@@ -679,14 +653,14 @@ export class Agreements {
     if (!terms && p?.terms) terms = p.terms;
     if (!terms) throw new AgreementError("no_terms", "the private terms are not held locally and the proposal is not public");
     const path = agreementPath(id);
-    const [lock, evidence, head] = await Promise.all([this.chain.get(path, "lock"), this.chain.list(`${path}evidence/`), this.chain.head()]);
+    const [lock, evidence, now] = await Promise.all([this.chain.get(path, "lock"), this.chain.list(`${path}evidence/`), this.chain.now()]);
     // The payload's own `id` is the AGREEMENT id; the evidence id is the object id.
-    const evs = evidence.map((e) => ({ ...e.payload, agreement: e.payload?.id, id: e.id, block: e.block ?? null }));
+    const evs = evidence.map((e) => ({ ...e.payload, agreement: e.payload?.id, id: e.id, block: e.block ?? null, time: e.time ?? null }));
     // Timings are fixed by the protocol, not negotiated: a window the proposer
     // chooses is a window an attacker tunes, and there are no policy-enforced
     // floors yet (browserid-pay-b3gq). `deriveObligations` still takes them as
     // arguments so the behaviour is testable without waiting days.
-    return deriveObligations(terms.obligations || [], { evidence: evs, lock: !!lock, head, parties: p.parties, roles: p.roles,
+    return deriveObligations(terms.obligations || [], { evidence: evs, lock: !!lock, now, parties: p.parties, roles: p.roles,
       responseWindow: this.windows.response });
   }
 
@@ -899,8 +873,8 @@ export class Agreements {
 
   /**
    * A cheap fingerprint of everything on chain that belongs to my OPEN
-   * agreements: the highest block any of their objects has reached, and how
-   * many there are. When either moves, the counterparty did something — they
+   * agreements: the furthest position in the record's order any of their
+   * objects has reached, and how many there are. When either moves, the counterparty did something — they
    * accepted, funded, delivered, answered.
    *
    * This is the signal a relay long poll cannot give. Negotiation happens in
@@ -918,16 +892,17 @@ export class Agreements {
     return `${max}:${count}`;
   }
 
-  /** `quiet_until_block` plus the head it is measured against, for an answer. */
+  /** `quiet_until` plus the record time it is measured against, for an answer. */
   async #quiet(open) {
-    const until = await this.quietUntilBlock(open).catch(() => null);
+    const until = await this.quietUntil(open).catch(() => null);
     if (until == null) return {};
-    const head = await this.chain.head().catch(() => null);
-    return { quiet_until_block: until, ...(Number.isFinite(head) ? { head_block: head, blocks_of_room: Math.max(0, until - head) } : {}) };
+    const now = await this.chain.now().catch(() => null);
+    return { quiet_until: until, ...(Number.isFinite(now) ? { now, seconds_of_room: Math.max(0, until - now) } : {}) };
   }
 
   /**
-   * The nearest block height at which something of mine needs attention:
+   * The nearest time (UNIX seconds, on the record's clock) at which something
+   * of mine needs attention:
    * an obligation's deadline, a delivery's response window, a dispute's
    * respond-by. `null` when nothing is pending at all.
    *
@@ -936,22 +911,22 @@ export class Agreements {
    * deadlines it cannot see — and it is also the right ceiling for how long
    * to sleep: never past the next thing that matters.
    */
-  async quietUntilBlock(open) {
+  async quietUntil(open) {
     const ids = open ?? (await this.mine().catch(() => []));
-    const blocks = [];
+    const times = [];
     for (const entry of ids) {
       const id = typeof entry === "string" ? entry : entry.id;
       const st = typeof entry === "string" ? await this.status(id).catch(() => null) : entry.st;
       if (!st || ["settled", "ruled"].includes(st.stage)) continue;
-      if (Number.isFinite(st.dispute?.respond_by_block)) blocks.push(st.dispute.respond_by_block);
-      if (Number.isFinite(st.proposal?.expires_block) && st.stage === "proposed") blocks.push(st.proposal.expires_block);
+      if (Number.isFinite(st.dispute?.respond_by)) times.push(st.dispute.respond_by);
+      if (Number.isFinite(st.proposal?.expires_at) && st.stage === "proposed") times.push(st.proposal.expires_at);
       for (const o of st.obligations || []) {
         if (["met", "unanswered"].includes(o.state)) continue;
-        if (Number.isFinite(o.response_due_block)) blocks.push(o.response_due_block);
-        if (Number.isFinite(o.effective_deadline_block)) blocks.push(o.effective_deadline_block);
+        if (Number.isFinite(o.response_due_at)) times.push(o.response_due_at);
+        if (Number.isFinite(o.effective_deadline_at)) times.push(o.effective_deadline_at);
       }
     }
-    return blocks.length ? Math.min(...blocks) : null;
+    return times.length ? Math.min(...times) : null;
   }
 
   /**
@@ -992,7 +967,7 @@ export class Agreements {
       const iResponded = ev.some((e) => e.kind === "response" && e.by === me);
       const mustRespond = st.dispute?.you_must_respond ?? (disputedBy != null && disputedBy !== me && !iResponded);
       if (mustRespond) {
-        const by = st.dispute?.respond_by_block ? ` by block ${st.dispute.respond_by_block}` : "";
+        const by = st.dispute?.respond_by ? ` by ${st.dispute.respond_by} (UNIX seconds on the record's clock)` : "";
         return { action: "respond", why: `disputed by ${disputedBy}; I must respond${by}`,
                  then: "reveal the delivered content so the judge can check it against my commitment" };
       }
@@ -1000,13 +975,11 @@ export class Agreements {
       // replacement is the ONLY exit from a disputed escrow — no clock releases
       // it and the abandonment backstop is suspended while it is disputed — so
       // an agent that is never told to do this waits for ever.
-      // STILL WALL-CLOCK, deliberately: `replace_adjudicator_from` is computed
-      // by the PAYMASTER and compared here, so it is self-consistent — both
-      // ends are unix seconds. Converting one end alone would silently compare
-      // a height against a timestamp. The paymaster's windows move to heights
-      // separately (browserid-pay-bh6u); do not "fix" this in isolation.
+      // `replace_adjudicator_from` is the paymaster's: a time on the record's
+      // clock, so it is compared with the record's now like every deadline.
+      // If the record cannot be read, nobody is told to replace anything.
       const replaceFrom = st.escrow?.replace_adjudicator_from;
-      if (replaceFrom && nowS() > replaceFrom) {
+      if (replaceFrom && (await this.chain.now().catch(() => null)) > replaceFrom) {
         const nominated = ev.some((e) => e.kind === "replace_adjudicator" && e.by === me);
         if (!nominated) {
           return { action: "replace_adjudicator", why: `${st.proposal?.adjudicator ?? "the adjudicator"} has not ruled and its window has passed`,
@@ -1033,11 +1006,11 @@ export class Agreements {
           from: parties.proposer,
           title: terms.title ?? null,
           description: terms.description ?? null,
-          i_must: owed.map((o) => ({ what: o.what, kind: o.kind || "deliverable", deadline_block: o.deadline_block ?? null })),
+          i_must: owed.map((o) => ({ what: o.what, kind: o.kind || "deliverable", deadline_at: o.deadline_at ?? null })),
           i_am_paid: roles.payee === me ? terms.price : null,
           i_pay: roles.payer === me ? terms.price : null,
           adjudicator: p?.adjudicator ?? null,
-          expires_block: p?.expires_block ?? null,
+          expires_at: p?.expires_at ?? null,
         },
         then: "decide FIRST whether you can actually do what `i_must` asks; accept only then, and tell the proposer with send_message",
       };
@@ -1077,7 +1050,7 @@ export class Agreements {
           why: overdue
             ? `${awaiting.by} delivered "${awaiting.what}" and my window to answer has already passed`
             : `${awaiting.by} delivered "${awaiting.what}" and it is my turn to answer`,
-          response_due_block: awaiting.response_due_block ?? null,
+          response_due_at: awaiting.response_due_at ?? null,
           ...(overdue ? { overdue: true } : {}),
           then: 'check what actually arrived. Accept to release the escrow; if nothing arrived call settle with ok:false and reason "not_received" so they can send it again; if it arrived but is wrong, reason "not_met".'
             + (overdue ? " You can still answer, and answering is far cheaper than a ruling — but they may go to the adjudicator at any point now." : ""),
@@ -1134,7 +1107,7 @@ export class Agreements {
           const c = await this.http(`${adj.origin.replace(/\/+$/, "")}/api/cases/${id}`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
           if (c) {
             const disputedAgainst = (proposal.payload.parties ? [proposal.payload.parties.proposer, proposal.payload.parties.acceptor] : []).find((x) => x !== c.disputed_by) || null;
-            dispute = { state: c.state, disputed_by: c.disputed_by, against: disputedAgainst, respond_by_block: c.respond_by_block, responded: !!c.response, you_must_respond: disputedAgainst === this.email && c.state === "open" };
+            dispute = { state: c.state, disputed_by: c.disputed_by, against: disputedAgainst, respond_by: c.respond_by, responded: !!c.response, you_must_respond: disputedAgainst === this.email && c.state === "open" };
           }
         }
       } catch {}
@@ -1169,9 +1142,9 @@ export class Agreements {
 }
 
 /** price + fees + contribution, in minor units. */
-/** The latest obligation deadline (a block height), or null when none has one. */
+/** The latest obligation deadline (UNIX seconds), or null when none has one. */
 export function latestDeadline(obligations) {
-  const d = (obligations || []).map((o) => o.deadline_block).filter(Number.isFinite);
+  const d = (obligations || []).map((o) => o.deadline_at).filter(Number.isFinite);
   return d.length ? Math.max(...d) : null;
 }
 
@@ -1324,24 +1297,26 @@ function warrantScopes(grant) {
   }
 }
 
-export function deriveObligations(obligations, { evidence = [], lock = false, head, parties = {}, roles = {}, responseWindow = DEFAULT_RESPONSE_WINDOW } = {}) {
-  // `head` is the chain's current block height and is REQUIRED — no default.
-  // It used to default to the wall clock, which is how a writer-supplied `at`
-  // came to decide lateness (browserid-pay-e1ou). A caller that cannot read
-  // the head must fail closed rather than have one invented for it.
-  if (!Number.isFinite(head)) throw new AgreementError("deriveObligations needs the chain head (a block height)");
-  const respondBlocks = windowBlocks(responseWindow) ?? windowBlocks(DEFAULT_RESPONSE_WINDOW);
+export function deriveObligations(obligations, { evidence = [], lock = false, now, parties = {}, roles = {}, responseWindow = DEFAULT_RESPONSE_WINDOW } = {}) {
+  // `now` is the RECORD's current time (UNIX seconds) and is REQUIRED — no
+  // default, and never the local clock. Each evidence entry carries `block`
+  // (its place in the record's order, used only to sort) and `time` (when the
+  // record included it; absent until it is confirmed). A caller that cannot
+  // read the record's time must fail closed rather than have one invented.
+  if (!Number.isFinite(now)) throw new AgreementError("deriveObligations needs the record's current time (UNIX seconds)");
+  const respondSecs = windowSecs(responseWindow) ?? windowSecs(DEFAULT_RESPONSE_WINDOW);
   const ofObligation = (kind, i, by) => evidence.filter((e) => e.kind === kind && (e.obligation === undefined ? (by === undefined || e.by === by) : e.obligation === i));
-  const out = obligations.map((o, i) => ({ index: i, by: o.by, what: o.what, kind: o.kind || "deliverable", deadline_block: o.deadline_block ?? null, depends_on: o.depends_on ?? null }));
-  // First pass: at what BLOCK was each obligation met. An object that has not
-  // landed has no block and cannot have met anything — `null`, never a default.
+  const out = obligations.map((o, i) => ({ index: i, by: o.by, what: o.what, kind: o.kind || "deliverable", deadline_at: o.deadline_at ?? null, depends_on: o.depends_on ?? null }));
+  // First pass: WHEN was each obligation met, by the record's time for the
+  // entry that met it. An entry that is not confirmed has no time and cannot
+  // have met anything — `null`, never a default.
   const metAt = (o) => {
     const inputs = ofObligation("handoff", o.index, o.by);
     if (o.kind === "input") {
       const receipts = evidence.filter((e) => e.kind === "receipt" && e.ok === true && inputs.some((h) => h.id === e.handoff));
-      // Only CONFIRMED receipts count: one still in the mempool has not landed.
-      const landed = receipts.filter((r) => Number.isFinite(r.block));
-      if (landed.length) return { met: true, at: Math.min(...landed.map((r) => r.block)) };
+      // Only CONFIRMED receipts count: one still pending has not landed.
+      const landed = receipts.filter((r) => Number.isFinite(r.time));
+      if (landed.length) return { met: true, at: Math.min(...landed.map((r) => r.time)) };
       if (receipts.length) return { met: false, handed_off: true, pending: true };
       if (inputs.length) return { met: false, handed_off: true, contested: evidence.some((e) => e.kind === "receipt" && e.ok === false && inputs.some((h) => h.id === e.handoff)) };
       return { met: false };
@@ -1351,9 +1326,10 @@ export function deriveObligations(obligations, { evidence = [], lock = false, he
     // response window. Silence past it is deemed acceptance; an explicit
     // refusal contests it; a later delivery is a cure and restarts the clock.
     // Only the LATEST delivery and any answer after it matter.
-    // Order by the LEDGER. Block number leads; position in the (chain-ordered)
-    // evidence list breaks ties within a block. Nothing here consults a
-    // timestamp — a payload time is the writer's claim about itself.
+    // Order by the RECORD: `block` is its order key, and position in the
+    // (record-ordered) evidence list breaks ties. Unconfirmed entries sort
+    // last. Times are not used to sort, and a time inside a payload is never
+    // used at all — it is the writer's claim about itself.
     const rank = (e) => [e.block ?? Number.MAX_SAFE_INTEGER, e.seq];
     const ordered = evidence.map((e, seq) => ({ ...e, seq }))
       .sort((a, b) => { const [x1, y1] = rank(a), [x2, y2] = rank(b); return x1 !== x2 ? x1 - x2 : y1 - y2; });
@@ -1389,21 +1365,21 @@ export function deriveObligations(obligations, { evidence = [], lock = false, he
         if (e.ok === false && (e.reason || "not_met") === "not_met") pendingNotMet = true;
       }
     }
-    if (lastAnswer && lastAnswer.ok !== false) return { met: true, at: lastAnswer.block ?? anchor.block ?? Infinity };
+    if (lastAnswer && lastAnswer.ok !== false) return { met: true, at: lastAnswer.time ?? anchor.time ?? Infinity };
 
-    // An anchor with no block has not landed: the response window cannot start
+    // An anchor with no time has not landed: the response window cannot start
     // from a write nobody can see, so it starts no earlier than now.
-    return { met: false, delivered: true, anchor_at: anchor.block ?? head, lastAnswer };
+    return { met: false, delivered: true, anchor_at: anchor.time ?? now, lastAnswer };
   };
   const status = out.map(metAt);
   // Second pass: effective deadlines (slid by a dependency's lateness) and state.
   const effectiveDeadline = (o) => {
-    if (o.deadline_block == null) return null;
-    if (o.depends_on == null || !out[o.depends_on]) return o.deadline_block;
+    if (o.deadline_at == null) return null;
+    if (o.depends_on == null || !out[o.depends_on]) return o.deadline_at;
     const dep = out[o.depends_on], ds = status[o.depends_on];
-    if (!ds.met || dep.deadline_block == null || !Number.isFinite(ds.at)) return o.deadline_block;
-    // Slide by the dependency's lateness, in blocks.
-    return o.deadline_block + Math.max(0, ds.at - dep.deadline_block);
+    if (!ds.met || dep.deadline_at == null || !Number.isFinite(ds.at)) return o.deadline_at;
+    // Slide by the dependency's lateness, in seconds.
+    return o.deadline_at + Math.max(0, ds.at - dep.deadline_at);
   };
   const other = (who) => {
     const ps = [parties.proposer, parties.acceptor].filter(Boolean);
@@ -1416,7 +1392,7 @@ export function deriveObligations(obligations, { evidence = [], lock = false, he
     // own deadline, pulled IN by the response window when the delivery was
     // early. It can never push the deadline out — delivering half an hour
     // before it does not buy an extra hour.
-    const responseDeadline = st.delivered ? st.anchor_at + respondBlocks : null;
+    const responseDeadline = st.delivered ? st.anchor_at + respondSecs : null;
     const clock = st.delivered
       ? (deadline == null ? responseDeadline : Math.min(deadline, responseDeadline))
       : deadline;
@@ -1428,18 +1404,18 @@ export function deriveObligations(obligations, { evidence = [], lock = false, he
       if (st.lastAnswer?.ok === false) state = "contested";
       // Past the clock with no answer: nothing is settled and nothing is paid;
       // the only way on is a dispute.
-      else if (clock != null && head > clock) state = "unanswered";
+      else if (clock != null && now > clock) state = "unanswered";
       else state = "delivered";
     } else if (st.contested) state = "contested";
     else if (o.depends_on != null && !status[o.depends_on]?.met) state = "blocked";
     else if (st.handed_off) state = "handed_off";
-    else if (deadline != null && head > deadline) state = "late";
+    else if (deadline != null && now > deadline) state = "late";
     else state = "pending";
 
     const reason = st.lastAnswer?.ok === false ? (st.lastAnswer.reason || "not_met") : null;
-    return { ...o, effective_deadline_block: deadline, state,
-      met_at_block: st.met && Number.isFinite(st.at) ? st.at : null,
-      ...(st.delivered ? { response_due_block: clock } : {}),
+    return { ...o, effective_deadline_at: deadline, state,
+      met_at: st.met && Number.isFinite(st.at) ? st.at : null,
+      ...(st.delivered ? { response_due_at: clock } : {}),
       ...(reason ? { contest_reason: reason } : {}),
       // `unanswered` deliberately names nobody: silence is not yet anyone's
       // fault, and which way it goes is what the dispute is for. A `not_met`

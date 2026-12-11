@@ -19,9 +19,9 @@ use browserid_core::KeyPair;
 use serde_json::{json, Value};
 
 pub const FORMULA: &str = "browserid-pay-reputation-v1";
-/// Tenure is measured in blocks since the subject's first proposal. Avail
-/// turing produces a block roughly every 20 s, so 90 days ≈ 388 800 blocks.
-pub const BLOCKS_90_DAYS: f64 = 388_800.0;
+/// Tenure is the time since the subject's first proposal landed in the
+/// record, as a share of 90 days (in seconds).
+pub const SECS_90_DAYS: f64 = 7_776_000.0;
 /// A ruling that awarded this side at least this share counts as "mostly for".
 const MOSTLY_FOR: f64 = 0.8;
 /// … and below this share counts as a ruling against.
@@ -227,7 +227,12 @@ fn classify(a: &Agreement, subject: &str, ruled_att: Option<&Attestation>) -> Op
 
 /// Build the (unsigned) card for `subject` — an agent identity, or a
 /// controlling account (then its agents' agreements are pooled).
-pub fn scorecard(index: &Index, subject: &str, current_block: u64) -> Result<Value> {
+///
+/// `now` is the record's own time (UNIX seconds), not this process's clock.
+/// Tenure runs from the time the record gave the subject's earliest proposal
+/// to `now`; a proposal with no recorded time is left out of that rather than
+/// guessed, and with no `now` tenure is 0.
+pub fn scorecard(index: &Index, subject: &str, now: Option<i64>) -> Result<Value> {
     let subject = norm(subject);
     let agreements = index.agreements_by_party(&subject)?;
     let ruled_atts: Vec<Attestation> = {
@@ -247,11 +252,13 @@ pub fn scorecard(index: &Index, subject: &str, current_block: u64) -> Result<Val
         ruled_atts.iter().find(|t| t.value.get("contract").and_then(|c| c.as_str()) == Some(a.id.as_str()) && t.subject == *side)
     };
     let mut inputs: Vec<Input> = Vec::new();
-    let mut first_block: Option<u64> = None;
+    let mut first_time: Option<i64> = None;
     for a in &agreements {
         let my_side = if a.payer == subject || a.proposer_grantor.as_deref() == Some(subject.as_str()) && a.proposer == a.payer || a.acceptor_grantor.as_deref() == Some(subject.as_str()) && a.acceptor == a.payer { a.payer.clone() } else { a.payee.clone() };
         let Some(i) = classify(a, &subject, ruled_for(a, &my_side)) else { continue };
-        first_block = Some(first_block.map_or(a.proposal_block, |b| b.min(a.proposal_block)));
+        if let Some(t) = a.proposal_time {
+            first_time = Some(first_time.map_or(t, |f| f.min(t)));
+        }
         inputs.push(i);
     }
     let counted: Vec<&Input> = inputs.iter().filter(|i| i.counted).collect();
@@ -270,7 +277,10 @@ pub fn scorecard(index: &Index, subject: &str, current_block: u64) -> Result<Val
     let late = counted.iter().filter(|i| i.late).count() as f64;
     let late_findings = counted.iter().filter(|i| i.late || i.partial).count() as f64;
     let promptness = (1.0 - 0.1 * late_findings).max(0.0);
-    let tenure = first_block.map_or(0.0, |fb| ((current_block.saturating_sub(fb)) as f64 / BLOCKS_90_DAYS).min(1.0));
+    let tenure = match (first_time, now) {
+        (Some(first), Some(now)) => ((now - first).max(0) as f64 / SECS_90_DAYS).min(1.0),
+        _ => 0.0,
+    };
     let n_accounts = {
         let mut s: std::collections::BTreeSet<&str> = Default::default();
         for i in &counted {
@@ -294,7 +304,9 @@ pub fn scorecard(index: &Index, subject: &str, current_block: u64) -> Result<Val
         "inputs": { "agreements": inputs, "attestations": att_refs },
         "formula": FORMULA,
         "view": "one indexer's subjective view; recompute from the references. Accounts are not people and nothing here is sybil-proof.",
-        "constants": { "blocks_90_days": BLOCKS_90_DAYS, "mostly_for": MOSTLY_FOR, "against_below": AGAINST_BELOW },
+        "first_time": first_time,
+        "record_time": now,
+        "constants": { "secs_90_days": SECS_90_DAYS, "mostly_for": MOSTLY_FOR, "against_below": AGAINST_BELOW },
     }))
 }
 
@@ -305,8 +317,14 @@ mod tests {
     use crate::index::grantor_of_bundle;
     use serde_json::json;
 
+    /// Fixtures land one minute apart, in block order, starting here.
+    const T0: i64 = 1_764_000_000;
+    const DAY: i64 = 86_400;
+    /// The record's time in most tests: long after every fixture landed.
+    const NOW: Option<i64> = Some(T0 + 100 * DAY);
+
     fn obj(path: &str, id: &str, block: u64, schema: &str, v: Value) -> Obj {
-        Obj { path: path.into(), id: id.into(), creator: "e".into(), content_schema: Some(schema.into()), block, object_hash: format!("h-{path}{id}"), value: Some(v), payload_text: String::new(), confirmed: true, related: vec![], owner_ref: None }
+        Obj { path: path.into(), id: id.into(), creator: "e".into(), content_schema: Some(schema.into()), block, time: Some(T0 + block as i64 * 60), object_hash: format!("h-{path}{id}"), value: Some(v), payload_text: String::new(), confirmed: true, related: vec![], owner_ref: None }
     }
     /// A fake presentation bundle whose warrant payload carries `grantor`.
     fn bundle(grantor: &str) -> String {
@@ -331,7 +349,7 @@ mod tests {
 
     fn build(objs: Vec<Obj>, atts: Vec<Obj>) -> Index {
         let ix = Index::open(":memory:").unwrap();
-        ix.rebuild(&objs, &atts, &[], None, &StateRoot { block: 1_000_000, state_root: "r".into() }).unwrap();
+        ix.rebuild(&objs, &atts, &[], None, &StateRoot { block: 1_000_000, state_root: "r".into(), time: NOW }).unwrap();
         ix
     }
 
@@ -351,7 +369,7 @@ mod tests {
         // one more with bob's own account on both sides: must not count.
         objs.extend(contract("agr_self", 100, "bobs-other-agent@y", "bob+agent@y", "acct-b@y", "acct-b@y", None));
         let ix = build(objs, vec![]);
-        let card = scorecard(&ix, "bob+agent@y", 1_000_000).unwrap();
+        let card = scorecard(&ix, "bob+agent@y", NOW).unwrap();
         assert_eq!(card["counts"]["counted"], 3);
         assert_eq!(card["n_counterparty_accounts"], 3);
         let self_input = card["inputs"]["agreements"].as_array().unwrap().iter().find(|i| i["id"] == "agr_self").unwrap();
@@ -370,7 +388,7 @@ mod tests {
         let objs = contract("agr_r", 10, "a1@x", "bob+agent@y", "acct-a@x", "acct-b@y", Some(ruling));
         let att = obj("/u/judge@d/attestations/bob+agent@y/", "agreement:ruled", 20, "attestation.v1", json!({ "subject": "bob+agent@y", "type": "agreement:ruled", "value": { "contract": "agr_r", "role": "payee", "share": "0.2000", "late": true, "partial": true, "responded": false, "reveals_matched": false }, "issued_at": 1 }));
         let ix = build(objs, vec![att]);
-        let card = scorecard(&ix, "bob+agent@y", 1_000_000).unwrap();
+        let card = scorecard(&ix, "bob+agent@y", NOW).unwrap();
         let i = &card["inputs"]["agreements"][0];
         assert_eq!(i["counted"], true);
         assert_eq!(i["share"], 0.2);
@@ -381,7 +399,7 @@ mod tests {
         assert_eq!(card["components"]["responsiveness"], 0.5);
         assert_eq!(card["score"], 0.0);
         // The payer side of the same ruling: share 0.8, mostly for.
-        let card_a = scorecard(&ix, "a1@x", 1_000_000).unwrap();
+        let card_a = scorecard(&ix, "a1@x", NOW).unwrap();
         assert_eq!(card_a["counts"]["ruled_mostly_for"], 1.0);
         assert!(card_a["score"].as_f64().unwrap() > 20.0);
     }
@@ -391,11 +409,42 @@ mod tests {
         let mut objs = contract("agr_1", 10, "a1@x", "bob-a@y", "acct-a@x", "acct-b@y", None);
         objs.extend(contract("agr_2", 30, "c1@z", "bob-b@y", "acct-c@z", "acct-b@y", None));
         let ix = build(objs, vec![]);
-        let card = scorecard(&ix, "acct-b@y", 1_000_000).unwrap();
+        let card = scorecard(&ix, "acct-b@y", NOW).unwrap();
         assert_eq!(card["counts"]["counted"], 2, "both agents' agreements pooled");
         assert_eq!(card["n_counterparty_accounts"], 2);
-        let per_agent = scorecard(&ix, "bob-a@y", 1_000_000).unwrap();
+        let per_agent = scorecard(&ix, "bob-a@y", NOW).unwrap();
         assert_eq!(per_agent["counts"]["counted"], 1);
+    }
+
+    /// Tenure is seconds between the time the record gave the first proposal
+    /// and the record's time now, over 90 days. Block numbers play no part:
+    /// the fixtures' blocks are far apart and the answer does not move.
+    #[test]
+    fn tenure_is_measured_in_record_time() {
+        let mut objs = contract("agr_1", 10, "a1@x", "bob@y", "acct-a@x", "acct-b@y", None);
+        objs.extend(contract("agr_2", 900_000, "c1@z", "bob@y", "acct-c@z", "acct-b@y", None));
+        // agr_1's proposal landed at T0; agr_2's a day later.
+        for o in objs.iter_mut().filter(|o| o.id == "proposal") {
+            o.time = Some(if o.path.contains("agr_1") { T0 } else { T0 + DAY });
+        }
+        let ix = build(objs.clone(), vec![]);
+        let card = scorecard(&ix, "bob@y", Some(T0 + 45 * DAY)).unwrap();
+        assert_eq!(card["components"]["tenure"], 0.5);
+        assert_eq!(card["first_time"], T0);
+        assert_eq!(card["record_time"], T0 + 45 * DAY);
+        assert_eq!(scorecard(&ix, "bob@y", Some(T0 + 400 * DAY)).unwrap()["components"]["tenure"], 1.0, "capped at 90 days");
+        assert_eq!(scorecard(&ix, "bob@y", None).unwrap()["components"]["tenure"], 0.0, "no record time, no tenure");
+
+        // A proposal the record kept no time for is skipped, not guessed:
+        // tenure then runs from the next one that has a time.
+        for o in objs.iter_mut().filter(|o| o.id == "proposal" && o.path.contains("agr_1")) {
+            o.time = None;
+        }
+        let ix = build(objs, vec![]);
+        let card = scorecard(&ix, "bob@y", Some(T0 + 46 * DAY)).unwrap();
+        assert_eq!(card["first_time"], T0 + DAY);
+        assert_eq!(card["components"]["tenure"], 0.5);
+        assert_eq!(card["counts"]["counted"], 2, "it still counts as an agreement");
     }
 
     #[test]

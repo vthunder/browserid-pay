@@ -128,7 +128,7 @@ Built 2026-12-11 on today's lock call (`browserid-pay-x9dr`); the exact
 rule is in `agreement-v1`, "Terms". The terms stay one object and are read
 as two parts for the commitment, each with its own salt:
 
-- **money**: `{ v, id, salt, price, fees, contribution, latest_deadline_block }`
+- **money**: `{ v, id, salt, price, fees, contribution, latest_deadline_at }`
 - **rest**: everything else
 
 `commitment = sha256(JCS({ money: sha256(JCS(money)), rest: sha256(JCS(rest)) }))`
