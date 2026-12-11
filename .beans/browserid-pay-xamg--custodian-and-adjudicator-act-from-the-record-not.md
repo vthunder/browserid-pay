@@ -5,7 +5,7 @@ status: in-progress
 type: feature
 priority: normal
 created_at: 2026-12-10T14:10:02Z
-updated_at: 2026-12-11T22:14:29Z
+updated_at: 2026-12-11T22:14:38Z
 ---
 
 Direction agreed with Dan 2026-12-10 (custodian: his pick of option 2 in the Dulybound walk-through; adjudicator: he called its public API a weird design, the same treatment was proposed and not objected to, confirm before building). Context: browserid-ng docs/plans/2026-11-13-managed-agents-design-draft.md, section 'Resources that read the record'; bean browserid-ng-kw2g.
@@ -30,17 +30,17 @@ Direction agreed with Dan 2026-12-10 (custodian: his pick of option 2 in the Dul
 - [x] How the custodian learns which account pays and is paid: the owner at the top of the chain stored with the entry (payer from the commit request, payee from the acceptance); register goes away. The price reaches the custodian sealed through the relay, and its committed entry carries a salted hash of the amount for the seller to check (agreed 2026-12-10)
 - [x] Carrying large material: the relay message is a pointer (URL, hash, key sealed to the recipient) to ciphertext stored anywhere; the hash is already on the record. Known gap, accepted for now: nothing proves the content was at the URL when delivery was reported; an availability attestation can come later (agreed 2026-12-10)
 - [x] x402 pay:transfer stays an ordinary custodian audience, out of the first Dulybound version (agreed 2026-12-10)
-- [ ] Write the design; depends on browserid-pay-ntd0 for paths
+- [x] Write the design; depends on browserid-pay-ntd0 for paths
 
 ## Rail (2026-12-10)
 
 Dan prefers a payment provider's marketplace product (Stripe Connect, separate charges and transfers) over our own escrow or crypto for the first real rail. It is still charge-and-hold by the platform, with fees and chargeback exposure, but funding is simple. The custodian becomes the service that checks limits and instructs the provider; the record flow above is unchanged. Unanswered, for Stripe: whether dispute-length holds are acceptable, restricted-business status, and how a bank chargeback interacts with a ruling.
 
-- [ ] One-page flow to put in front of Stripe
-- [ ] Limits: per-deal maximum in cap; window and counters keyed on the registration; seller limits as their own parameter
-- [ ] One-off approval over the limit: `exceptions: [{ agreement, amount, in_budget }]` inside the contract:agreement entry; agreement is the proposal hash; in_budget is required and says whether the amount is added to the window counter (Dan, 2026-12-10: the schema expresses both even if the dashboard offers one). Spec it and enforce it in the custodian
+- [x] (dropped, Dan 2026-12-11: not tracked) One-page flow to put in front of Stripe
+- [x] (superseded 2026-12-11: per-agent limits are the manager's own state; the grant carries only the ceiling) Limits: per-deal maximum in cap; window and counters keyed on the registration; seller limits as their own parameter
+- [x] (superseded 2026-12-11: a one-off approval is the manager's state, no exceptions parameter) One-off approval over the limit: `exceptions: [{ agreement, amount, in_budget }]` inside the contract:agreement entry; agreement is the proposal hash; in_budget is required and says whether the amount is added to the window counter (Dan, 2026-12-10: the schema expresses both even if the dashboard offers one). Spec it and enforce it in the custodian
 
-- [ ] Cut-off entry: when a limit is lowered, an agent paused or an exception withdrawn, the manager writes 'for this registration, ignore agent records issued before T'; the custodian honours it only from the registration's manager and reads the log in order (2026-12-10; see the managed-agents draft in browserid-ng)
+- [x] (superseded 2026-12-11: no cut-off entry; the manager's limits take effect at once) Cut-off entry: when a limit is lowered, an agent paused or an exception withdrawn, the manager writes 'for this registration, ignore agent records issued before T'; the custodian honours it only from the registration's manager and reads the log in order (2026-12-10; see the managed-agents draft in browserid-ng)
 
 ## Revised 2026-12-11
 
@@ -50,8 +50,8 @@ Dan: the party that moves a person's money needs a clear line of consent from th
 
 Dan may put the payment provider's account in its own small company, kept apart from Dulybound, and wants Dulybound built for several unrelated money-holders. Shape: the person grants Dulybound (not the agent) a plain warrant at the money-holder to commit money for their deals, optionally with an overall ceiling the money-holder enforces. The agent asks Dulybound; Dulybound checks its own limits and presents that warrant to the money-holder. The money-holder settles from the record (acknowledgement, ruling) and writes committed/paid/refunded. Per-agent limits stay Dulybound's account state.
 
-- [ ] Define the money-holder interface (commit call with the manager's warrant; settle from record entries; the proposal names the money-holder)
-- [ ] Ask Stripe whether the platform account must be a registered business
+- [x] Define the money-holder interface (commit call with the manager's warrant; settle from record entries; the proposal names the money-holder)
+- [x] (dropped, Dan 2026-12-11: not tracked) Ask Stripe whether the platform account must be a registered business
 
 ## Decided 2026-12-11 (Dan)
 
