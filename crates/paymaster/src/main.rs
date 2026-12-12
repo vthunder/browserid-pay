@@ -802,7 +802,7 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(
             json_body(r).await,
-            json!({ "v": 1, "identity": ME, "origin": ORIGIN, "fee": { "amount": "0.50", "currency": "USD" },
+            json!({ "v": 1, "identity": ME, "name": "Paymaster", "origin": ORIGIN, "fee": { "amount": "0.50", "currency": "USD" },
                     "currencies": ["USD"], "ruling_window_secs": 21_600, "conformance": "browserid-pay-paymaster-v2" })
         );
     }
