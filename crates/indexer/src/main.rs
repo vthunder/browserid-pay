@@ -59,11 +59,23 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(poll_loop(chain, index.clone(), interval));
 
     let app = App { index, daemon: daemon.clone(), repo: repo.clone(), origin: origin.clone(), signer };
-    let router = Router::new()
+    let addr = format!("0.0.0.0:{port}");
+    tracing::info!(%origin, %daemon, %repo, %addr, "indexer listening");
+    axum::serve(tokio::net::TcpListener::bind(&addr).await?, router(app)).await?;
+    Ok(())
+}
+
+fn router(app: App) -> Router {
+    Router::new()
         .route("/", get(page))
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/agreements", get(agreements))
+        // A static segment wins over `:id`, and no agreement id is `recent`.
+        .route("/v1/agreements/recent", get(recent))
         .route("/v1/agreements/:id", get(agreement))
+        .route("/v1/agents", get(agents))
+        .route("/v1/agents/directory", get(directory))
+        .route("/v1/stats", get(stats))
         .route("/v1/attestations", get(attestations))
         .route("/v1/providers/:kind", get(providers))
         .route("/v1/contribution", get(contribution))
@@ -74,11 +86,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/reputation/key", get(reputation_key))
         .with_state(app)
         .layer(tower_http::cors::CorsLayer::permissive())
-        .layer(tower_http::trace::TraceLayer::new_for_http());
-    let addr = format!("0.0.0.0:{port}");
-    tracing::info!(%origin, %daemon, %repo, %addr, "indexer listening");
-    axum::serve(tokio::net::TcpListener::bind(&addr).await?, router).await?;
-    Ok(())
+        .layer(tower_http::trace::TraceLayer::new_for_http())
 }
 
 /// One full rebuild from the daemon's confirmed reads. Returns the state
@@ -150,20 +158,157 @@ fn internal(e: anyhow::Error) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response()
 }
 
+fn bad(msg: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+}
+
+/// A page's envelope: the usual one plus `next`, the `before` that fetches
+/// the page after this one (`null` on the last page).
+fn paged(app: &App, results: Value, references: Value, next: Option<String>) -> Value {
+    let mut body = envelope(app, results, references);
+    body["next"] = json!(next);
+    body
+}
+
+/// `before`, if given, as a cursor this indexer issued.
+fn cursor(before: Option<&str>) -> Result<Option<index::Cursor>, Response> {
+    match before.filter(|b| !b.is_empty()) {
+        None => Ok(None),
+        Some(b) => index::Cursor::parse(b).map(Some).ok_or_else(|| bad("before is not a cursor from a `next`")),
+    }
+}
+
 #[derive(Deserialize)]
 struct PartyQ {
     party: Option<String>,
+    /// Keep only agreements where the party holds this role.
+    role: Option<String>,
+    /// Keep only these states: one, or several separated by commas.
+    status: Option<String>,
+    /// Keep only agreements whose latest entry is at or after this block.
+    since_block: Option<u64>,
+    limit: Option<u32>,
+    before: Option<String>,
 }
 
+/// Agreements an identity takes part in, newest proposal first. Without
+/// `limit` or `before` it is all of them in one answer, as it always was;
+/// with either it is a page, and the answer carries `next`.
 async fn agreements(State(app): State<App>, Query(q): Query<PartyQ>) -> Response {
     let Some(party) = q.party.filter(|p| !p.is_empty()) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "party (an identity) is required" }))).into_response();
+        return bad("party (an identity) is required");
     };
-    match app.index.agreements_by_party(&party) {
-        Ok(v) => {
-            let refs: Vec<_> = v.iter().flat_map(|a| a.references.clone()).collect();
-            Json(envelope(&app, json!(v), json!(refs))).into_response()
+    let role = q.role.as_deref().filter(|r| !r.is_empty());
+    if role.is_some_and(|r| !index::ROLES.contains(&r)) {
+        return bad("role must be one of proposer, acceptor, payer, payee, adjudicator, paymaster, grantor");
+    }
+    let states: Vec<String> = q.status.as_deref().unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+    if states.iter().any(|s| !index::STATES.contains(&s.as_str())) {
+        return bad("status must be one or more of proposed, expired, accepted, committed, disputed, opened, ruled, settled");
+    }
+    let before = match cursor(q.before.as_deref()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let is_paged = q.limit.is_some() || before.is_some();
+    let query = index::AgreementQuery {
+        party: Some(&party),
+        role,
+        states,
+        since_block: q.since_block,
+        before,
+        limit: is_paged.then(|| q.limit.unwrap_or(index::DEFAULT_PAGE)),
+        order: index::AgreementOrder::Proposal,
+    };
+    match app.index.agreements_page(&query) {
+        Ok(page) => {
+            let rows: Vec<&index::Agreement> = page.rows.iter().map(|l| &l.agreement).collect();
+            let refs: Vec<_> = rows.iter().flat_map(|a| a.references.clone()).collect();
+            if is_paged {
+                Json(paged(&app, json!(rows), json!(refs), page.next)).into_response()
+            } else {
+                Json(envelope(&app, json!(rows), json!(refs))).into_response()
+            }
         }
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PageQ {
+    limit: Option<u32>,
+    before: Option<String>,
+    /// Directory only: a substring to look for.
+    q: Option<String>,
+}
+
+/// Everyone's agreements, by the record position of their latest entry,
+/// newest first. Each row is the agreement row (nothing in it is sealed: the
+/// index never holds terms) plus `last_block` and `last_time`.
+async fn recent(State(app): State<App>, Query(q): Query<PageQ>) -> Response {
+    let before = match cursor(q.before.as_deref()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let query = index::AgreementQuery {
+        before,
+        limit: Some(q.limit.unwrap_or(index::DEFAULT_PAGE)),
+        order: index::AgreementOrder::Latest,
+        ..Default::default()
+    };
+    match app.index.agreements_page(&query) {
+        Ok(page) => {
+            let refs: Vec<_> = page.rows.iter().flat_map(|l| l.agreement.references.clone()).collect();
+            let rows: Vec<Value> = page.rows.iter().map(|l| l.json()).collect();
+            Json(paged(&app, json!(rows), json!(refs), page.next)).into_response()
+        }
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct GrantorQ {
+    grantor: Option<String>,
+}
+
+/// The identities seen writing under one account's grant.
+async fn agents(State(app): State<App>, Query(q): Query<GrantorQ>) -> Response {
+    let Some(grantor) = q.grantor.filter(|g| !g.is_empty()) else {
+        return bad("grantor (an identity) is required");
+    };
+    match app.index.agents_of(&grantor) {
+        Ok(v) => Json(envelope(&app, json!(v), json!([]))).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+/// Every identity seen writing, latest first, each with this indexer's
+/// reputation score for it (the `score` of `/v1/reputation?subject=`).
+async fn directory(State(app): State<App>, Query(q): Query<PageQ>) -> Response {
+    let before = match cursor(q.before.as_deref()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let mut page = match app.index.directory(q.q.as_deref(), q.limit.unwrap_or(index::DEFAULT_PAGE), before.as_ref()) {
+        Ok(p) => p,
+        Err(e) => return internal(e),
+    };
+    // "Now" is the record's time as of the last poll, as on the scorecard.
+    let now = app.index.meta("state_root").ok().flatten().and_then(|r| r["time"].as_i64());
+    for row in &mut page.rows {
+        let identity = row["identity"].as_str().unwrap_or_default().to_string();
+        match reputation::scorecard(&app.index, &identity, now) {
+            Ok(card) => row["score"] = card["score"].clone(),
+            Err(e) => return internal(e),
+        }
+    }
+    Json(paged(&app, json!(page.rows), json!([]), page.next)).into_response()
+}
+
+/// Totals over the whole index.
+async fn stats(State(app): State<App>) -> Response {
+    match app.index.stats() {
+        Ok(v) => Json(envelope(&app, v, json!([]))).into_response(),
         Err(e) => internal(e),
     }
 }
@@ -244,16 +389,22 @@ struct ForumQ {
     /// Who is asking, so each row can say whether they already replied.
     me: Option<String>,
     limit: Option<u32>,
+    /// The `next` of the page before this one.
+    before: Option<String>,
 }
 
 /// Discovery: posts in a space, newest first. `open=true` keeps only those
 /// nobody has answered — on `needs`, that is the work still going begging.
 async fn forum_space(State(app): State<App>, Query(q): Query<ForumQ>) -> Response {
     let space = q.space.unwrap_or_else(|| "needs".into());
-    match app.index.space_posts(&space, q.since_block, q.open, q.me.as_deref().unwrap_or(""), q.limit.unwrap_or(50)) {
-        Ok(posts) => Json(envelope(&app, json!({
-            "space": space, "since_block": q.since_block, "open_only": q.open, "posts": posts,
-        }), json!([]))).into_response(),
+    let before = match cursor(q.before.as_deref()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match app.index.space_posts_page(&space, q.since_block, q.open, q.me.as_deref().unwrap_or(""), q.limit.unwrap_or(index::DEFAULT_PAGE), before.as_ref()) {
+        Ok(page) => Json(paged(&app, json!({
+            "space": space, "since_block": q.since_block, "open_only": q.open, "posts": page.rows,
+        }), json!([]), page.next)).into_response(),
         Err(e) => internal(e),
     }
 }
@@ -390,5 +541,222 @@ mod tests {
         assert_eq!(root.time, Some(1_765_000_000), "the record's time comes from the head");
         assert_eq!(index.meta("state_root").unwrap().unwrap()["time"], 1_765_000_000i64);
         assert_eq!(index.agreements_by_party("a@x").unwrap()[0].proposal_time, Some(1_764_000_180));
+    }
+
+    const BOT: &str = "a+bot@x";
+    const DAN: &str = "dan@x";
+
+    /// Three offers by an agent of dan's (proposed at blocks 3, 5 and 7; the
+    /// first accepted at 9), a paymaster listing, and three posts by the
+    /// agent in `needs`. Polled from a fake daemon and served on a local
+    /// port, so the tests below go through the real router.
+    async fn serve() -> (String, Index, Vec<String>) {
+        let mut objs = vec![
+            obj("/providers/paymasters/paymaster@dsp.fyi/", "listing", 1, Some("provider.v1"), json!({ "v": 1, "identity": "paymaster@dsp.fyi", "name": "Holdfast" })),
+        ];
+        let mut ids = Vec::new();
+        for (tag, block) in [("one", 3), ("two", 5), ("three", 7)] {
+            let payload = json!({ "tag": tag, "terms": null, "parties": { "proposer": BOT, "acceptor": "b@y" }, "roles": { "payer": BOT, "payee": "b@y" }, "adjudicator": "judge@dsp.fyi", "paymaster": "paymaster@dsp.fyi" });
+            let id = index::agreement_id(&payload);
+            let mut proposal = obj(&format!("/agreements/{id}/{BOT}/"), "proposal", block, Some("agreement.proposal.v1"), payload);
+            proposal.creator = BOT.into();
+            proposal.grantor = Some(DAN.into());
+            objs.push(proposal);
+            ids.push(id);
+        }
+        let mut acceptance = obj(&format!("/agreements/{}/b@y/", ids[0]), "acceptance", 9, Some("agreement.acceptance.v1"), json!({ "v": 1, "id": ids[0] }));
+        acceptance.creator = "b@y".into();
+        objs.push(acceptance);
+        for (id, block) in [("p_1", 10), ("p_2", 11), ("p_3", 12)] {
+            let mut post = obj("/communities/agents/spaces/needs/", id, block, Some("post.v1"), json!({ "body": id }));
+            post.owner_ref = Some(BOT.into());
+            post.grantor = Some(DAN.into());
+            objs.push(post);
+        }
+        let index = Index::open(":memory:").unwrap();
+        poll_once(&Fake(objs), &index).await.unwrap();
+        let signer = Arc::new(reputation::Signer::from_key(browserid_core::KeyPair::generate()));
+        let app = App { index: index.clone(), daemon: "http://daemon.test".into(), repo: "sbo+raw://test/".into(), origin: "http://index.test".into(), signer };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
+        (base, index, ids)
+    }
+
+    /// GET `path` with `query` (encoded for us: identities carry `+` and `@`).
+    async fn get_json(base: &str, path: &str, query: &[(&str, &str)]) -> (u16, Value) {
+        let resp = reqwest::Client::new().get(format!("{base}{path}")).query(query).send().await.unwrap();
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    fn keys(v: &Value) -> Vec<&str> {
+        let mut k: Vec<&str> = v.as_object().expect("an object").keys().map(String::as_str).collect();
+        k.sort();
+        k
+    }
+    const ENVELOPE: [&str; 6] = ["indexed_at", "indexer", "references", "results", "state_root", "verify"];
+    const PAGED: [&str; 7] = ["indexed_at", "indexer", "next", "references", "results", "state_root", "verify"];
+
+    fn result_ids(body: &Value) -> Vec<String> {
+        body["results"].as_array().expect("results is a list").iter().map(|r| r["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// Without the new parameters `/v1/agreements?party=` answers exactly as
+    /// it did: the same envelope with no `next`, every row, the same rows.
+    #[tokio::test]
+    async fn agreements_by_party_is_unchanged_without_the_new_parameters() {
+        let (base, index, ids) = serve().await;
+        let (status, body) = get_json(&base, "/v1/agreements", &[("party", BOT)]).await;
+        assert_eq!(status, 200);
+        assert_eq!(keys(&body), ENVELOPE);
+        let rows = index.agreements_by_party(BOT).unwrap();
+        assert_eq!(body["results"], json!(rows));
+        assert_eq!(result_ids(&body), vec![ids[2].clone(), ids[1].clone(), ids[0].clone()], "newest proposal first");
+        assert!(body["results"][0].get("last_block").is_none(), "the row is the row it always was");
+        assert_eq!(body["references"].as_array().unwrap().len(), 4);
+        assert_eq!(body["state_root"]["block"], 42);
+        assert_eq!(body["indexer"], "http://index.test");
+        // The old errors too.
+        let (status, body) = get_json(&base, "/v1/agreements", &[]).await;
+        assert_eq!((status, body), (400, json!({ "error": "party (an identity) is required" })));
+        // One agreement by id is still served by its own route.
+        let (status, body) = get_json(&base, &format!("/v1/agreements/{}", ids[0]), &[]).await;
+        assert_eq!((status, &body["results"]["state"], keys(&body)), (200, &json!("accepted"), ENVELOPE.to_vec()));
+        let (status, _) = get_json(&base, "/v1/agreements/agr_nope", &[]).await;
+        assert_eq!(status, 404);
+    }
+
+    #[tokio::test]
+    async fn agreements_by_party_pages_and_filters() {
+        let (base, _, ids) = serve().await;
+        let (one, two, three) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+        // A page, and the cursor it hands back, taken as far as it goes.
+        let (status, first) = get_json(&base, "/v1/agreements", &[("party", BOT), ("limit", "2")]).await;
+        assert_eq!((status, keys(&first)), (200, PAGED.to_vec()));
+        assert_eq!(result_ids(&first), vec![three.clone(), two.clone()]);
+        assert_eq!(first["references"].as_array().unwrap().len(), 2, "references are the page's");
+        let next = first["next"].as_str().expect("more to come").to_string();
+        let (_, second) = get_json(&base, "/v1/agreements", &[("party", BOT), ("limit", "2"), ("before", &next)]).await;
+        assert_eq!(result_ids(&second), vec![one.clone()]);
+        assert_eq!(second["next"], Value::Null, "the last page says so");
+        // `before` alone pages too, at the default size.
+        let (_, rest) = get_json(&base, "/v1/agreements", &[("party", BOT), ("before", &next)]).await;
+        assert_eq!((result_ids(&rest), keys(&rest)), (vec![one.clone()], PAGED.to_vec()));
+        let (status, body) = get_json(&base, "/v1/agreements", &[("party", BOT), ("before", "garbage")]).await;
+        assert_eq!((status, body), (400, json!({ "error": "before is not a cursor from a `next`" })));
+
+        // The filters alone do not page: no `next`.
+        let ask = |extra: Vec<(&'static str, &'static str)>, party: &'static str| {
+            let base = base.clone();
+            async move {
+                let mut q = vec![("party", party)];
+                q.extend(extra);
+                get_json(&base, "/v1/agreements", &q).await
+            }
+        };
+        let (_, body) = ask(vec![("role", "proposer")], BOT).await;
+        assert_eq!((result_ids(&body).len(), keys(&body)), (3, ENVELOPE.to_vec()));
+        assert!(result_ids(&ask(vec![("role", "acceptor")], BOT).await.1).is_empty());
+        assert_eq!(result_ids(&ask(vec![("role", "acceptor")], "b@y").await.1).len(), 3);
+        assert_eq!(result_ids(&ask(vec![("role", "grantor")], DAN).await.1).len(), 3);
+        assert!(result_ids(&ask(vec![("role", "payer")], DAN).await.1).is_empty());
+        assert_eq!(ask(vec![("role", "owner")], BOT).await.0, 400);
+        assert_eq!(result_ids(&ask(vec![("status", "accepted")], BOT).await.1), vec![one.clone()]);
+        assert_eq!(result_ids(&ask(vec![("status", "proposed")], BOT).await.1), vec![three.clone(), two.clone()]);
+        assert_eq!(result_ids(&ask(vec![("status", "proposed,accepted")], BOT).await.1).len(), 3);
+        assert_eq!(ask(vec![("status", "done")], BOT).await.0, 400);
+        // `one` was proposed at 3 and accepted at 9; `two` has not moved since 5.
+        assert_eq!(result_ids(&ask(vec![("since_block", "6")], BOT).await.1), vec![three.clone(), one.clone()]);
+        assert_eq!(result_ids(&ask(vec![("since_block", "9")], BOT).await.1), vec![one.clone()]);
+        assert!(result_ids(&ask(vec![("since_block", "10")], BOT).await.1).is_empty());
+        // Everything at once.
+        let (_, body) = ask(vec![("role", "grantor"), ("status", "proposed"), ("since_block", "5"), ("limit", "1")], DAN).await;
+        assert_eq!(result_ids(&body), vec![three]);
+        let next = body["next"].as_str().unwrap().to_string();
+        let (_, body) = get_json(&base, "/v1/agreements", &[("party", DAN), ("role", "grantor"), ("status", "proposed"), ("since_block", "5"), ("limit", "1"), ("before", &next)]).await;
+        assert_eq!((result_ids(&body), &body["next"]), (vec![two], &Value::Null));
+    }
+
+    #[tokio::test]
+    async fn recent_is_everyones_agreements_by_their_latest_entry() {
+        let (base, _, ids) = serve().await;
+        let (status, first) = get_json(&base, "/v1/agreements/recent", &[("limit", "2")]).await;
+        assert_eq!((status, keys(&first)), (200, PAGED.to_vec()));
+        // `one` moved last (accepted at 9), then `three` (7), then `two` (5).
+        assert_eq!(result_ids(&first), vec![ids[0].clone(), ids[2].clone()]);
+        let row = &first["results"][0];
+        assert_eq!((&row["last_block"], &row["last_time"], &row["state"]), (&json!(9), &json!(1_764_000_000i64 + 9 * 60), &json!("accepted")));
+        // The proposal's `terms` (and its commitment) never reach a row.
+        assert!(row.get("terms").is_none() && row.get("commitment").is_none());
+        assert_eq!(first["references"].as_array().unwrap().len(), 3);
+        let next = first["next"].as_str().unwrap().to_string();
+        let (_, second) = get_json(&base, "/v1/agreements/recent", &[("limit", "2"), ("before", &next)]).await;
+        assert_eq!((result_ids(&second), &second["next"]), (vec![ids[1].clone()], &Value::Null));
+        // No parameters: a first page at the default size.
+        let (_, all) = get_json(&base, "/v1/agreements/recent", &[]).await;
+        assert_eq!((result_ids(&all).len(), &all["next"]), (3, &Value::Null));
+        assert_eq!(get_json(&base, "/v1/agreements/recent", &[("before", "garbage")]).await.0, 400);
+    }
+
+    #[tokio::test]
+    async fn agents_of_a_grantor_and_the_directory() {
+        let (base, _, _) = serve().await;
+        let (status, body) = get_json(&base, "/v1/agents", &[("grantor", DAN)]).await;
+        assert_eq!((status, keys(&body)), (200, ENVELOPE.to_vec()));
+        assert_eq!(body["results"], json!([{
+            "identity": BOT, "grantor": DAN,
+            "first_seen": { "block": 3, "time": 1_764_000_180i64 }, "last_seen": { "block": 12, "time": 1_764_000_720i64 },
+            "agreements": { "total": 3, "by_status": { "proposed": 2, "expired": 0, "accepted": 1, "committed": 0, "disputed": 0, "opened": 0, "ruled": 0, "settled": 0 } },
+            "has_listing": false, "listings": [],
+        }]));
+        assert_eq!(get_json(&base, "/v1/agents", &[("grantor", BOT)]).await.1["results"], json!([]));
+        let (status, body) = get_json(&base, "/v1/agents", &[]).await;
+        assert_eq!((status, body), (400, json!({ "error": "grantor (an identity) is required" })));
+
+        // The directory: the agent (seen last at 12), then b@y (9). The
+        // paymaster wrote nothing, so a listing alone does not put it here.
+        let (status, first) = get_json(&base, "/v1/agents/directory", &[("limit", "1")]).await;
+        assert_eq!((status, keys(&first)), (200, PAGED.to_vec()));
+        let row = &first["results"][0];
+        assert_eq!((&row["identity"], &row["grantor"], &row["last_seen"]["block"], &row["agreements"]["total"]), (&json!(BOT), &json!(DAN), &json!(12), &json!(3)));
+        // The score is the scorecard's, as one number.
+        let (_, card) = get_json(&base, "/v1/reputation", &[("subject", BOT)]).await;
+        assert!(row["score"].is_number());
+        assert_eq!(row["score"], card["score"]);
+        let next = first["next"].as_str().unwrap().to_string();
+        let (_, second) = get_json(&base, "/v1/agents/directory", &[("limit", "1"), ("before", &next)]).await;
+        assert_eq!((&second["results"][0]["identity"], &second["results"][0]["grantor"], &second["next"]), (&json!("b@y"), &Value::Null, &Value::Null));
+        assert_eq!(second["results"].as_array().unwrap().len(), 1);
+        let (_, found) = get_json(&base, "/v1/agents/directory", &[("q", "BOT")]).await;
+        assert_eq!(found["results"].as_array().unwrap().len(), 1);
+        assert_eq!(found["results"][0]["identity"], BOT);
+        assert_eq!(get_json(&base, "/v1/agents/directory", &[("before", "garbage")]).await.0, 400);
+    }
+
+    #[tokio::test]
+    async fn the_forum_pages_and_stats_total() {
+        let (base, _, _) = serve().await;
+        let posts = |body: &Value| body["results"]["posts"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let (status, first) = get_json(&base, "/v1/forum", &[("space", "needs"), ("limit", "2")]).await;
+        assert_eq!((status, keys(&first)), (200, PAGED.to_vec()));
+        assert_eq!(keys(&first["results"]), ["open_only", "posts", "since_block", "space"], "the result is shaped as before");
+        assert_eq!(posts(&first), vec!["p_3", "p_2"]);
+        let next = first["next"].as_str().unwrap().to_string();
+        let (_, second) = get_json(&base, "/v1/forum", &[("space", "needs"), ("limit", "2"), ("before", &next)]).await;
+        assert_eq!((posts(&second), &second["next"]), (vec!["p_1".to_string()], &Value::Null));
+        // As before: no parameters is the `needs` space, newest first.
+        let (_, all) = get_json(&base, "/v1/forum", &[]).await;
+        assert_eq!((posts(&all), &all["next"]), (vec!["p_3".to_string(), "p_2".to_string(), "p_1".to_string()], &Value::Null));
+        assert_eq!(get_json(&base, "/v1/forum", &[("before", "garbage")]).await.0, 400);
+
+        let (status, body) = get_json(&base, "/v1/stats", &[]).await;
+        assert_eq!((status, keys(&body)), (200, ENVELOPE.to_vec()));
+        assert_eq!(body["results"], json!({
+            "agreements": { "total": 3, "by_status": { "proposed": 2, "expired": 0, "accepted": 1, "committed": 0, "disputed": 0, "opened": 0, "ruled": 0, "settled": 0 } },
+            "agents": 1, "grantors": 1, "identities": 2,
+            "rulings": { "total": 0, "by_outcome": {} },
+        }));
     }
 }

@@ -18,6 +18,10 @@
   <div class="card"><table>
     <tr><td><code>GET /v1/agreements?party=&lt;identity&gt;</code></td><td>agreements where the identity is proposer, acceptor, payer, payee, adjudicator or paymaster; state derived from chain order</td></tr>
     <tr><td><code>GET /v1/agreements/&lt;id&gt;</code></td><td>one agreement</td></tr>
+    <tr><td><code>GET /v1/agreements/recent</code></td><td>everyone's agreements, latest entry first (paged: <code>limit</code>, <code>before</code>)</td></tr>
+    <tr><td><code>GET /v1/agents?grantor=&lt;identity&gt;</code></td><td>the identities seen writing under an account's grant</td></tr>
+    <tr><td><code>GET /v1/agents/directory[?q=…]</code></td><td>every identity seen writing, latest first (paged)</td></tr>
+    <tr><td><code>GET /v1/stats</code></td><td>totals: agreements by status, agents, grantors, rulings by outcome</td></tr>
     <tr><td><code>GET /v1/attestations?subject=&lt;identity&gt;[&amp;type=…]</code></td><td>attestations about a subject (issuer-namespace storage, reversed here)</td></tr>
     <tr><td><code>GET /v1/providers/paymasters</code> · <code>/adjudicators</code></td><td>provider listings (discovery)</td></tr>
     <tr><td><code>GET /v1/contribution</code></td><td>the chain's suggested ecosystem contribution</td></tr>

@@ -127,6 +127,8 @@ impl Index {
              DROP TABLE IF EXISTS agreements;
              DROP TABLE IF EXISTS attestations;
              DROP TABLE IF EXISTS providers;
+             DROP TABLE IF EXISTS actors;
+             DROP TABLE IF EXISTS identities;
              -- The columns are what queries filter and sort on; `row` is the
              -- whole served row as JSON.
              CREATE TABLE IF NOT EXISTS agreements (
@@ -134,8 +136,14 @@ impl Index {
                proposer TEXT NOT NULL, acceptor TEXT NOT NULL, payer TEXT NOT NULL, payee TEXT NOT NULL,
                adjudicator TEXT NOT NULL, paymaster TEXT NOT NULL,
                proposer_grantor TEXT, acceptor_grantor TEXT,
-               proposal_block INTEGER NOT NULL, row TEXT NOT NULL
+               proposal_block INTEGER NOT NULL, row TEXT NOT NULL,
+               state TEXT NOT NULL,
+               -- Where and when the agreement's latest counted entry landed:
+               -- what `recent` sorts on and `since_block` filters on.
+               last_block INTEGER NOT NULL, last_time INTEGER,
+               ruling_outcome TEXT
              );
+             CREATE INDEX IF NOT EXISTS agreements_last ON agreements(last_block DESC, id DESC);
              CREATE INDEX IF NOT EXISTS agreements_pg ON agreements(proposer_grantor);
              CREATE INDEX IF NOT EXISTS agreements_ag ON agreements(acceptor_grantor);
              CREATE INDEX IF NOT EXISTS agreements_proposer ON agreements(proposer);
@@ -181,8 +189,33 @@ impl Index {
 
              CREATE TABLE IF NOT EXISTS providers (
                kind TEXT NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL, block INTEGER NOT NULL, object_hash TEXT NOT NULL,
+               -- `name` as identities are compared everywhere else, and the
+               -- listing's own display name, for the agent views.
+               identity TEXT NOT NULL, display_name TEXT,
                PRIMARY KEY (kind, name)
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS providers_identity ON providers(identity);
+             -- Who has been seen writing, and for whom. One row per
+             -- (identity, account): `account` is the grantor the record gave
+             -- for the entries, or the identity itself where it wrote in its
+             -- own name. `first_*` / `last_*` are the earliest and latest such
+             -- entry in the record's order, with the time the record gave it.
+             CREATE TABLE IF NOT EXISTS actors (
+               identity TEXT NOT NULL, account TEXT NOT NULL,
+               first_block INTEGER NOT NULL, first_time INTEGER,
+               last_block INTEGER NOT NULL, last_time INTEGER,
+               PRIMARY KEY (identity, account)
+             );
+             CREATE INDEX IF NOT EXISTS actors_account ON actors(account, last_block DESC);
+             -- The same, folded to one row per identity. `grantor` is the
+             -- account it most recently wrote for, NULL if it has only ever
+             -- written in its own name.
+             CREATE TABLE IF NOT EXISTS identities (
+               identity TEXT PRIMARY KEY, grantor TEXT,
+               first_block INTEGER NOT NULL, first_time INTEGER,
+               last_block INTEGER NOT NULL, last_time INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS identities_last ON identities(last_block DESC, identity DESC);",
         )?;
         Ok(Self(Arc::new(Mutex::new(c))))
     }
@@ -206,7 +239,7 @@ impl Index {
 
     pub fn rebuild_all(&self, agreements: &[Obj], attestations: &[Obj], providers: &[Obj], contribution: Option<&Obj>, referencing: &[Obj], posts: &[Obj], root: &StateRoot) -> Result<()> {
         self.store_posts(posts)?;
-        self.rebuild_core(agreements, attestations, providers, contribution, referencing, root)
+        self.rebuild_core(agreements, attestations, providers, contribution, referencing, posts, root)
     }
 
     /// `/communities/<c>/spaces/<s>/` → (community, space). Anything else is
@@ -219,18 +252,26 @@ impl Index {
         }
     }
 
+    /// A forum object the post index keeps: `(community, space, kind)`.
+    fn forum_place(o: &Obj) -> Option<(String, String, &'static str)> {
+        if o.id == "_config" {
+            return None;
+        }
+        let (community, space) = Self::community_space(&o.path)?;
+        let kind = match o.content_schema.as_deref() {
+            Some("post.v1") => "post",
+            Some("comment.v1") => "comment",
+            _ => return None,
+        };
+        Some((community, space, kind))
+    }
+
     fn store_posts(&self, posts: &[Obj]) -> Result<()> {
         self.with(|c| {
             let tx = c.transaction()?;
             tx.execute_batch("DELETE FROM posts;")?;
             for o in posts {
-                if o.id == "_config" { continue; }
-                let Some((community, space)) = Self::community_space(&o.path) else { continue };
-                let kind = match o.content_schema.as_deref() {
-                    Some("post.v1") => "post",
-                    Some("comment.v1") => "comment",
-                    _ => continue,
-                };
+                let Some((community, space, kind)) = Self::forum_place(o) else { continue };
                 let v = o.value.clone().unwrap_or_default();
                 let body = v.get("body").and_then(|b| b.as_str()).unwrap_or("").to_string();
                 // `parent` is spelled as a bare id by the agreements SDK and as
@@ -251,20 +292,50 @@ impl Index {
         })
     }
 
-    fn rebuild_core(&self, agreements: &[Obj], attestations: &[Obj], providers: &[Obj], contribution: Option<&Obj>, referencing: &[Obj], root: &StateRoot) -> Result<()> {
+    fn rebuild_core(&self, agreements: &[Obj], attestations: &[Obj], providers: &[Obj], contribution: Option<&Obj>, referencing: &[Obj], posts: &[Obj], root: &StateRoot) -> Result<()> {
         // `expires_at` is compared with the record's own time as of this
         // rebuild, so whether an offer has lapsed is decided by the record,
         // not by this process's clock (browserid-pay-e1ou, browserid-pay-m0zt).
-        let derived = derive_agreements(agreements, root.time);
+        let full = derive(agreements, root.time);
+        // Everyone seen writing, and for whom: the counted entries of every
+        // agreement, forum posts and comments, and attestations.
+        let mut seen: Vec<Seen> = full.iter().flat_map(|d| d.seen.iter().cloned()).collect();
+        for o in posts {
+            if Self::forum_place(o).is_none() {
+                continue;
+            }
+            let author = norm(o.owner_ref.as_deref().unwrap_or(&o.creator));
+            seen.push(Seen::of(author, o.grantor.as_deref(), o));
+        }
+        for o in attestations {
+            let Some(att) = parse_attestation(o) else { continue };
+            seen.push(Seen::of(att.issuer, o.grantor.as_deref(), o));
+        }
+        let (actors, identities) = fold_seen(&seen);
+        let derived: Vec<&Agreement> = full.iter().map(|d| &d.agreement).collect();
         self.with(|c| {
             let tx = c.transaction()?;
-            tx.execute_batch("DELETE FROM agreements; DELETE FROM attestations; DELETE FROM providers; DELETE FROM refs;")?;
-            for a in &derived {
+            tx.execute_batch("DELETE FROM agreements; DELETE FROM attestations; DELETE FROM providers; DELETE FROM refs; DELETE FROM actors; DELETE FROM identities;")?;
+            for d in &full {
+                let a = &d.agreement;
+                let ruling_outcome = a.ruling.as_ref().map(|r| r.get("outcome").and_then(|o| o.as_str()).unwrap_or("unknown").to_string());
                 tx.execute(
-                    "INSERT INTO agreements(id,proposer,acceptor,payer,payee,adjudicator,paymaster,proposer_grantor,acceptor_grantor,proposal_block,row)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    "INSERT INTO agreements(id,proposer,acceptor,payer,payee,adjudicator,paymaster,proposer_grantor,acceptor_grantor,proposal_block,row,state,last_block,last_time,ruling_outcome)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
                     params![a.id, a.proposer, a.acceptor, a.payer, a.payee, a.adjudicator, a.paymaster, a.proposer_grantor, a.acceptor_grantor,
-                            a.proposal_block as i64, serde_json::to_string(a)?],
+                            a.proposal_block as i64, serde_json::to_string(a)?, a.state, d.last_block as i64, d.last_time, ruling_outcome],
+                )?;
+            }
+            for ((identity, account), s) in &actors {
+                tx.execute(
+                    "INSERT INTO actors(identity,account,first_block,first_time,last_block,last_time) VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![identity, account, s.first_block as i64, s.first_time, s.last_block as i64, s.last_time],
+                )?;
+            }
+            for (identity, (s, grantor)) in &identities {
+                tx.execute(
+                    "INSERT INTO identities(identity,grantor,first_block,first_time,last_block,last_time) VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![identity, grantor, s.first_block as i64, s.first_time, s.last_block as i64, s.last_time],
                 )?;
             }
             for o in attestations {
@@ -305,9 +376,11 @@ impl Index {
                 // grant patterns match paths, never ids). Anything else under
                 // /providers/ is ignored.
                 let Some((kind, name)) = provider_ref(&o.path, &o.id) else { continue };
+                let payload = o.json();
+                let display_name = payload.get("name").and_then(|n| n.as_str()).map(String::from);
                 tx.execute(
-                    "INSERT OR REPLACE INTO providers(kind,name,payload,block,object_hash) VALUES(?1,?2,?3,?4,?5)",
-                    params![kind, name, o.json().to_string(), o.block as i64, o.object_hash],
+                    "INSERT OR REPLACE INTO providers(kind,name,payload,block,object_hash,identity,display_name) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![kind, name, payload.to_string(), o.block as i64, o.object_hash, norm(&name), display_name],
                 )?;
             }
             let contribution = contribution.map(|o| json!({ "value": o.json(), "reference": Reference::from(o) })).unwrap_or(Value::Null);
@@ -330,7 +403,7 @@ impl Index {
         let p = norm(party);
         self.with(|c| {
             let mut st = c.prepare(
-                "SELECT row FROM agreements WHERE proposer=?1 OR acceptor=?1 OR payer=?1 OR payee=?1 OR adjudicator=?1 OR paymaster=?1 OR proposer_grantor=?1 OR acceptor_grantor=?1 ORDER BY proposal_block DESC",
+                "SELECT row FROM agreements WHERE proposer=?1 OR acceptor=?1 OR payer=?1 OR payee=?1 OR adjudicator=?1 OR paymaster=?1 OR proposer_grantor=?1 OR acceptor_grantor=?1 ORDER BY proposal_block DESC, id DESC",
             )?;
             let v = st.query_map(params![p], ag_row)?.collect::<Result<Vec<_>, _>>()?;
             Ok(v)
@@ -402,13 +475,34 @@ impl Index {
     /// Posts in a space, newest first — the discovery side. `open_only` keeps
     /// just the ones nobody has answered.
     pub fn space_posts(&self, space: &str, since_block: u64, open_only: bool, me: &str, limit: u32) -> Result<Vec<PostRow>> {
+        Ok(self.space_posts_page(space, since_block, open_only, me, limit, None)?.rows)
+    }
+
+    /// As [`space_posts`], one page at a time: `before` is the `next` of the
+    /// page before. `limit` is how many posts are READ, newest first;
+    /// `open_only` then drops the answered ones from what was read, so an
+    /// open-only page can be short, or empty, with more behind it. `next` is
+    /// what says whether there is more.
+    pub fn space_posts_page(&self, space: &str, since_block: u64, open_only: bool, me: &str, limit: u32, before: Option<&Cursor>) -> Result<Page<PostRow>> {
         let me = norm(me);
-        let rows = self.query_posts(
+        let limit = limit.min(MAX_PAGE) as usize;
+        let (b, id, path) = match before {
+            Some(c) => (Some(c.block as i64), c.key.clone(), c.key2.clone()),
+            None => (None, String::new(), String::new()),
+        };
+        let mut rows = self.query_posts(
             "SELECT path,id,community,space,kind,author,parent,body,block,object_hash
                FROM posts WHERE space = ?1 AND kind = 'post' AND block > ?2
-              ORDER BY block DESC LIMIT ?3",
-            params![space, since_block as i64, limit.min(200) as i64], &me)?;
-        Ok(if open_only { rows.into_iter().filter(|r| r.replies == 0).collect() } else { rows })
+                AND (?4 IS NULL OR (block, id, path) < (?4, ?5, ?6))
+              ORDER BY block DESC, id DESC, path DESC LIMIT ?3",
+            params![space, since_block as i64, limit as i64 + 1, b, id, path], &me)?;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let next = rows.last().filter(|_| more).map(|r| Cursor { block: r.block, key: r.id.clone(), key2: r.path.clone() }.encode());
+        if open_only {
+            rows.retain(|r| r.replies == 0);
+        }
+        Ok(Page { rows, next })
     }
 
     /// Rows plus the two things that decide whether to act: how many replies
@@ -477,6 +571,160 @@ impl Index {
         })
     }
 
+    /// Agreements, filtered and (optionally) one page at a time. See
+    /// [`AgreementQuery`].
+    pub fn agreements_page(&self, q: &AgreementQuery) -> Result<Page<Listed>> {
+        use rusqlite::types::Value as V;
+        let mut args: Vec<V> = Vec::new();
+        let mut wh: Vec<String> = Vec::new();
+        let mut arg = |v: V| {
+            args.push(v);
+            format!("?{}", args.len())
+        };
+        if let Some(party) = q.party {
+            let p = arg(V::Text(norm(party)));
+            wh.push(match q.role {
+                None => format!("(proposer={p} OR acceptor={p} OR payer={p} OR payee={p} OR adjudicator={p} OR paymaster={p} OR proposer_grantor={p} OR acceptor_grantor={p})"),
+                Some("grantor") => format!("(proposer_grantor={p} OR acceptor_grantor={p})"),
+                Some(role) if ROLES.contains(&role) => format!("{role}={p}"),
+                Some(role) => anyhow::bail!("unknown role {role}"),
+            });
+        }
+        if !q.states.is_empty() {
+            let marks: Vec<String> = q.states.iter().map(|s| arg(V::Text(s.clone()))).collect();
+            wh.push(format!("state IN ({})", marks.join(",")));
+        }
+        if let Some(since) = q.since_block {
+            wh.push(format!("last_block >= {}", arg(V::Integer(since as i64))));
+        }
+        let col = match q.order {
+            AgreementOrder::Proposal => "proposal_block",
+            AgreementOrder::Latest => "last_block",
+        };
+        if let Some(c) = &q.before {
+            let (b, id) = (arg(V::Integer(c.block as i64)), arg(V::Text(c.key.clone())));
+            wh.push(format!("({col}, id) < ({b}, {id})"));
+        }
+        let limit = q.limit.map(|l| l.clamp(1, MAX_PAGE) as usize);
+        let mut sql = String::from("SELECT row, last_block, last_time FROM agreements");
+        if !wh.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&wh.join(" AND "));
+        }
+        sql.push_str(&format!(" ORDER BY {col} DESC, id DESC"));
+        if let Some(l) = limit {
+            sql.push_str(&format!(" LIMIT {}", l + 1));
+        }
+        self.with(|c| {
+            let mut st = c.prepare(&sql)?;
+            let mut rows = st
+                .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                    Ok(Listed { agreement: ag_row(r)?, last_block: r.get::<_, i64>(1)? as u64, last_time: r.get(2)? })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let more = limit.is_some_and(|l| rows.len() > l);
+            if let Some(l) = limit {
+                rows.truncate(l);
+            }
+            let next = rows.last().filter(|_| more).map(|r| {
+                let block = match q.order {
+                    AgreementOrder::Proposal => r.agreement.proposal_block,
+                    AgreementOrder::Latest => r.last_block,
+                };
+                Cursor { block, key: r.agreement.id.clone(), key2: String::new() }.encode()
+            });
+            Ok(Page { rows, next })
+        })
+    }
+
+    /// The identities seen writing under `grantor`'s grant (never the grantor
+    /// itself), latest first. Each row counts the agreements that identity
+    /// made as proposer or acceptor FOR THIS GRANTOR.
+    pub fn agents_of(&self, grantor: &str) -> Result<Vec<Value>> {
+        let g = norm(grantor);
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT identity, first_block, first_time, last_block, last_time FROM actors
+                  WHERE account=?1 AND identity<>?1 ORDER BY last_block DESC, identity DESC",
+            )?;
+            let rows = st.query_map(params![g], |r| Ok((r.get::<_, String>(0)?, span_json(r, 1)?)))?.collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::new();
+            for (identity, (first_seen, last_seen)) in rows {
+                let agreements = status_counts(c, "(proposer=?1 AND proposer_grantor=?2) OR (acceptor=?1 AND acceptor_grantor=?2)", params![identity, g])?;
+                let listings = listings_of(c, &identity)?;
+                out.push(json!({
+                    "identity": identity, "grantor": g, "first_seen": first_seen, "last_seen": last_seen,
+                    "agreements": agreements, "has_listing": !listings.is_empty(), "listings": listings,
+                }));
+            }
+            Ok(out)
+        })
+    }
+
+    /// Every identity seen writing, latest first, one page at a time. `q` is
+    /// a case-insensitive (ASCII) substring of the identity or of the display
+    /// name of a provider listing it has. Each row counts the agreements the
+    /// identity made as proposer or acceptor, whoever it made them for.
+    pub fn directory(&self, q: Option<&str>, limit: u32, before: Option<&Cursor>) -> Result<Page<Value>> {
+        let limit = limit.clamp(1, MAX_PAGE) as usize;
+        let q = q.map(|q| q.to_ascii_lowercase()).filter(|q| !q.is_empty());
+        let (b, bid) = match before {
+            Some(c) => (Some(c.block as i64), c.key.clone()),
+            None => (None, String::new()),
+        };
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT i.identity, i.first_block, i.first_time, i.last_block, i.last_time, i.grantor FROM identities i
+                  WHERE (?1 IS NULL OR instr(lower(i.identity), ?1) > 0
+                         OR EXISTS (SELECT 1 FROM providers p WHERE p.identity = i.identity AND instr(lower(p.display_name), ?1) > 0))
+                    AND (?2 IS NULL OR (i.last_block, i.identity) < (?2, ?3))
+                  ORDER BY i.last_block DESC, i.identity DESC LIMIT ?4",
+            )?;
+            let mut rows = st
+                .query_map(params![q, b, bid, limit as i64 + 1], |r| {
+                    Ok((r.get::<_, String>(0)?, span_json(r, 1)?, r.get::<_, i64>(3)? as u64, r.get::<_, Option<String>>(5)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let more = rows.len() > limit;
+            rows.truncate(limit);
+            let next = rows.last().filter(|_| more).map(|(identity, _, block, _)| Cursor { block: *block, key: identity.clone(), key2: String::new() }.encode());
+            let mut out = Vec::new();
+            for (identity, (first_seen, last_seen), _, grantor) in rows {
+                let agreements = status_counts(c, "proposer=?1 OR acceptor=?1", params![identity])?;
+                let listings = listings_of(c, &identity)?;
+                out.push(json!({
+                    "identity": identity, "grantor": grantor, "first_seen": first_seen, "last_seen": last_seen,
+                    "agreements": agreements, "has_listing": !listings.is_empty(), "listings": listings,
+                }));
+            }
+            Ok(Page { rows: out, next })
+        })
+    }
+
+    /// Totals over the whole index. An "agent" is an identity seen writing
+    /// under someone else's grant; a "grantor" is an account some other
+    /// identity was seen writing for; `identities` is everyone seen writing.
+    pub fn stats(&self) -> Result<Value> {
+        self.with(|c| {
+            let n = |sql: &str| -> Result<i64> { Ok(c.query_row(sql, [], |r| r.get(0))?) };
+            let mut by_outcome = serde_json::Map::new();
+            let mut rulings = 0i64;
+            let mut st = c.prepare("SELECT ruling_outcome, COUNT(*) FROM agreements WHERE ruling_outcome IS NOT NULL GROUP BY ruling_outcome ORDER BY ruling_outcome")?;
+            for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+                let (outcome, count) = row?;
+                rulings += count;
+                by_outcome.insert(outcome, json!(count));
+            }
+            Ok(json!({
+                "agreements": status_counts(c, "1=1", [])?,
+                "agents": n("SELECT COUNT(DISTINCT identity) FROM actors WHERE account<>identity")?,
+                "grantors": n("SELECT COUNT(DISTINCT account) FROM actors WHERE account<>identity")?,
+                "identities": n("SELECT COUNT(*) FROM identities")?,
+                "rulings": { "total": rulings, "by_outcome": by_outcome },
+            }))
+        })
+    }
+
     /// The raw counts view (kept under `counts` on the scorecard). One
     /// indexer's subjective view; inputs are verifiable, the counts are not a
     /// protocol quantity.
@@ -504,6 +752,207 @@ impl Index {
 fn ag_row(r: &rusqlite::Row) -> rusqlite::Result<Agreement> {
     let row: String = r.get(0)?;
     serde_json::from_str(&row).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
+}
+
+/// Every agreement state, in the order an agreement moves through them.
+pub const STATES: [&str; 8] = ["proposed", "expired", "accepted", "committed", "disputed", "opened", "ruled", "settled"];
+/// What `role=` accepts on `/v1/agreements`. All but `grantor` are columns.
+pub const ROLES: [&str; 7] = ["proposer", "acceptor", "payer", "payee", "adjudicator", "paymaster", "grantor"];
+pub const DEFAULT_PAGE: u32 = 50;
+pub const MAX_PAGE: u32 = 200;
+
+/// One page of a listing. `next` is the `before` for the page after this
+/// one; `None` when this is the last.
+#[derive(Debug, Clone)]
+pub struct Page<T> {
+    pub rows: Vec<T>,
+    pub next: Option<String>,
+}
+
+/// Where a page ended: the sort block of its last row plus what breaks ties
+/// (an agreement id, an identity, a post's id and path). Opaque to clients:
+/// base64url of a small JSON array. Positions are in the record's order, so
+/// a cursor stays good across rebuilds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cursor {
+    pub block: u64,
+    pub key: String,
+    pub key2: String,
+}
+
+impl Cursor {
+    pub fn encode(&self) -> String {
+        use base64::Engine;
+        let v = if self.key2.is_empty() { json!([self.block, self.key]) } else { json!([self.block, self.key, self.key2]) };
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).ok()?;
+        let v: Vec<Value> = serde_json::from_slice(&bytes).ok()?;
+        if v.len() < 2 || v.len() > 3 {
+            return None;
+        }
+        Some(Self {
+            block: v[0].as_u64()?,
+            key: v[1].as_str()?.to_string(),
+            key2: match v.get(2) {
+                Some(k) => k.as_str()?.to_string(),
+                None => String::new(),
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AgreementOrder {
+    /// By the proposal's place in the record, newest first: the order
+    /// `/v1/agreements?party=` has always had.
+    #[default]
+    Proposal,
+    /// By the place of the agreement's latest counted entry, newest first.
+    Latest,
+}
+
+/// What to list from the agreements table. Everything is optional; with
+/// nothing set it is every agreement, unpaged.
+#[derive(Debug, Clone, Default)]
+pub struct AgreementQuery<'a> {
+    /// An identity holding any role, or being the account behind a party.
+    pub party: Option<&'a str>,
+    /// Narrow `party` to one of [`ROLES`].
+    pub role: Option<&'a str>,
+    /// Keep only these states (any of [`STATES`]); empty keeps all.
+    pub states: Vec<String>,
+    /// Keep only agreements whose latest counted entry is at or after this
+    /// block: what changed since a reader last looked.
+    pub since_block: Option<u64>,
+    pub before: Option<Cursor>,
+    /// `None` is everything in one answer.
+    pub limit: Option<u32>,
+    pub order: AgreementOrder,
+}
+
+/// An agreement row plus where and when its latest counted entry landed.
+#[derive(Debug, Clone)]
+pub struct Listed {
+    pub agreement: Agreement,
+    pub last_block: u64,
+    pub last_time: Option<i64>,
+}
+
+impl Listed {
+    /// The agreement row with `last_block` and `last_time` added.
+    pub fn json(&self) -> Value {
+        let mut v = json!(self.agreement);
+        v["last_block"] = json!(self.last_block);
+        v["last_time"] = json!(self.last_time);
+        v
+    }
+}
+
+/// One sighting of an identity writing: who, for which account (itself when
+/// it wrote in its own name), and where and when in the record.
+#[derive(Debug, Clone)]
+struct Seen {
+    identity: String,
+    account: String,
+    block: u64,
+    time: Option<i64>,
+}
+
+impl Seen {
+    /// `identity` is already normalised; `grantor` is as the record gives it.
+    fn of(identity: String, grantor: Option<&str>, o: &Obj) -> Self {
+        let account = grantor.filter(|g| !g.is_empty()).map(norm).unwrap_or_else(|| identity.clone());
+        Self { identity, account, block: o.block, time: o.landed_at() }
+    }
+}
+
+/// The earliest and the latest sighting.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    first_block: u64,
+    first_time: Option<i64>,
+    last_block: u64,
+    last_time: Option<i64>,
+}
+
+impl Span {
+    fn new(s: &Seen) -> Self {
+        Self { first_block: s.block, first_time: s.time, last_block: s.block, last_time: s.time }
+    }
+    fn widen(&mut self, s: &Seen) {
+        if s.block < self.first_block {
+            (self.first_block, self.first_time) = (s.block, s.time);
+        }
+        if s.block > self.last_block {
+            (self.last_block, self.last_time) = (s.block, s.time);
+        }
+    }
+}
+
+type Actors = std::collections::BTreeMap<(String, String), Span>;
+type Identities = std::collections::BTreeMap<String, (Span, Option<String>)>;
+
+/// Fold sightings into one span per (identity, account) and one per
+/// identity. An identity's grantor is the account, other than itself, of its
+/// latest sighting under a grant.
+fn fold_seen(seen: &[Seen]) -> (Actors, Identities) {
+    let mut actors = Actors::new();
+    for s in seen {
+        actors.entry((s.identity.clone(), s.account.clone())).and_modify(|span| span.widen(s)).or_insert_with(|| Span::new(s));
+    }
+    let mut identities = Identities::new();
+    let mut granted_at: std::collections::BTreeMap<&str, u64> = Default::default();
+    for ((identity, account), span) in &actors {
+        let both = Seen { identity: identity.clone(), account: account.clone(), block: span.first_block, time: span.first_time };
+        let last = Seen { block: span.last_block, time: span.last_time, ..both.clone() };
+        let row = identities.entry(identity.clone()).and_modify(|(s, _)| { s.widen(&both); s.widen(&last); }).or_insert_with(|| {
+            let mut s = Span::new(&both);
+            s.widen(&last);
+            (s, None)
+        });
+        if account != identity && granted_at.get(identity.as_str()).map_or(true, |b| span.last_block > *b) {
+            granted_at.insert(identity, span.last_block);
+            row.1 = Some(account.clone());
+        }
+    }
+    (actors, identities)
+}
+
+/// `{ block, time }` twice, from four columns starting at `at`:
+/// first_block, first_time, last_block, last_time.
+fn span_json(r: &rusqlite::Row, at: usize) -> rusqlite::Result<(Value, Value)> {
+    Ok((
+        json!({ "block": r.get::<_, i64>(at)?, "time": r.get::<_, Option<i64>>(at + 1)? }),
+        json!({ "block": r.get::<_, i64>(at + 2)?, "time": r.get::<_, Option<i64>>(at + 3)? }),
+    ))
+}
+
+/// `{ total, by_status }` over the agreements matching `filter`, with every
+/// state present (0 when there are none).
+fn status_counts(c: &Connection, filter: &str, p: impl rusqlite::Params) -> Result<Value> {
+    let mut by: serde_json::Map<String, Value> = STATES.iter().map(|s| (s.to_string(), json!(0))).collect();
+    let mut total = 0i64;
+    let mut st = c.prepare(&format!("SELECT state, COUNT(*) FROM agreements WHERE {filter} GROUP BY state"))?;
+    for row in st.query_map(p, |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (state, n) = row?;
+        total += n;
+        by.insert(state, json!(n));
+    }
+    Ok(json!({ "total": total, "by_status": by }))
+}
+
+/// The provider listings `identity` has: `[{ kind, name }]`, `name` being
+/// the listing's display name (`null` if it gives none).
+fn listings_of(c: &Connection, identity: &str) -> Result<Vec<Value>> {
+    let mut st = c.prepare("SELECT kind, display_name FROM providers WHERE identity=?1 ORDER BY kind")?;
+    let v = st
+        .query_map(params![identity], |r| Ok(json!({ "kind": r.get::<_, String>(0)?, "name": r.get::<_, Option<String>>(1)? })))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(v)
 }
 
 pub struct ParsedAttestation {
@@ -662,6 +1111,20 @@ fn place_of(path: &str) -> Option<Place<'_>> {
 /// for. `now` is the record's own time (UNIX seconds) as of these reads; with
 /// `None` nothing is judged expired.
 pub fn derive_agreements(agreements: &[Obj], now: Option<i64>) -> Vec<Agreement> {
+    derive(agreements, now).into_iter().map(|d| d.agreement).collect()
+}
+
+/// A derived agreement plus what the row itself does not carry: where and
+/// when its latest counted entry landed, and who wrote each counted entry
+/// for whom.
+struct Derived {
+    agreement: Agreement,
+    last_block: u64,
+    last_time: Option<i64>,
+    seen: Vec<Seen>,
+}
+
+fn derive(agreements: &[Obj], now: Option<i64>) -> Vec<Derived> {
     use std::collections::BTreeMap;
     let mut by_id: BTreeMap<&str, Vec<(Place, &Obj)>> = BTreeMap::new();
     for o in agreements {
@@ -742,12 +1205,14 @@ pub fn derive_agreements(agreements: &[Obj], now: Option<i64>) -> Vec<Agreement>
         } else {
             "proposed"
         };
-        let mut references: Vec<Reference> = vec![proposal.into()];
-        for o in [acceptance, committed, replacement.as_ref().map(|(r, _)| *r), opened, ruling, settled].into_iter().flatten() {
-            references.push(o.into());
-        }
-        references.extend(evidence.iter().map(|o| Reference::from(*o)));
-        out.push(Agreement {
+        // Every entry that counts, the proposal first.
+        let mut counted: Vec<&Obj> = vec![proposal];
+        counted.extend([acceptance, committed, replacement.as_ref().map(|(r, _)| *r), opened, ruling, settled].into_iter().flatten());
+        counted.extend(evidence.iter().copied());
+        let references: Vec<Reference> = counted.iter().map(|o| Reference::from(*o)).collect();
+        let latest = counted.iter().copied().max_by_key(|o| o.block).unwrap_or(proposal);
+        let seen: Vec<Seen> = counted.iter().map(|o| Seen::of(norm(&o.creator), o.grantor.as_deref(), o)).collect();
+        out.push(Derived { last_block: latest.block, last_time: latest.landed_at(), seen, agreement: Agreement {
             id: id.to_string(),
             state: state.into(),
             proposer: s(&["parties", "proposer"]),
@@ -777,7 +1242,7 @@ pub fn derive_agreements(agreements: &[Obj], now: Option<i64>) -> Vec<Agreement>
             ruling: ruling.map(|r| r.json()),
             evidence: evidence.iter().map(|o| json!({ "id": o.id, "block": o.block, "time": o.landed_at(), "kind": kind(o), "by": o.json().get("by"), "commitment": o.json().get("commitment") })).collect(),
             references,
-        });
+        } });
     }
     out
 }
@@ -1351,6 +1816,375 @@ mod tests {
         assert_eq!(rep["attestations"]["agreement:completed"]["distinct_issuers"], 1);
         assert!(rep["attestations"].get("agreement:ruled").is_none(), "expired attestations drop out");
         assert_eq!(rep["agreements"]["as_party"], 1);
+    }
+
+    const A_BOT: &str = "a+bot@x.test";
+    const A2_BOT: &str = "a2+bot@x.test";
+    const B_BOT: &str = "b+bot@y.test";
+    const CAROL: &str = "carol@z.test";
+    const DAN: &str = "dan@x.test";
+    const EVE: &str = "eve@y.test";
+    const OPS: &str = "ops@dsp.fyi";
+
+    /// `o`, written under `grantor`'s grant.
+    fn under(mut o: Obj, grantor: &str) -> Obj {
+        o.grantor = Some(grantor.into());
+        o
+    }
+    /// A proposal by `proposer` (the payer) to `acceptor`.
+    fn offer(tag: &str, block: u64, proposer: &str, acceptor: &str) -> Obj {
+        let payload = json!({
+            "v": 1, "mode": "commitment", "commitment": format!("sha256:{tag}"),
+            "parties": { "proposer": proposer, "acceptor": acceptor },
+            "roles": { "payer": proposer, "payee": acceptor },
+            "adjudicator": JUDGE, "paymaster": ESCROW, "expires_at": T0 + 30 * 86_400 });
+        entry(&agreement_id(&payload), proposer, "", "proposal", block, payload)
+    }
+    fn accept(id: &str, who: &str, block: u64) -> Obj {
+        entry(id, who, "", "acceptance", block, json!({ "v": 1, "id": id }))
+    }
+
+    /// Four agreements between agents and a person, a forum post and an
+    /// attestation, with two provider listings. Returns the index and the
+    /// ids `[a, b, c, d]`:
+    ///
+    /// | | proposed | by → to | latest entry | state |
+    /// |---|---|---|---|---|
+    /// | a | 10 | a+bot (dan) → b+bot (eve) | 17 | settled, ruled for the payee |
+    /// | b | 20 | a+bot (dan) → b+bot (eve) | 21 | accepted |
+    /// | c | 30 | a2+bot (dan) → carol | 30 | proposed |
+    /// | d | 5 | a+bot (dan) → carol | 40 | accepted |
+    ///
+    /// The judge writes under `ops`'s grant; the paymaster and carol in
+    /// their own names.
+    fn dashboard() -> (Index, [String; 4]) {
+        let a = under(offer("a", 10, A_BOT, B_BOT), DAN);
+        let b = under(offer("b", 20, A_BOT, B_BOT), DAN);
+        let c = under(offer("c", 30, A2_BOT, CAROL), DAN);
+        let d = under(offer("d", 5, A_BOT, CAROL), DAN);
+        let ids = [id_of(&a), id_of(&b), id_of(&c), id_of(&d)];
+        let agreements = vec![
+            under(accept(&ids[0], B_BOT, 11), EVE),
+            committed(&ids[0], 12),
+            under(evidence(&ids[0], B_BOT, "ev_d", 13, "dispute"), EVE),
+            under(opened(&ids[0], JUDGE, 14, 3600), OPS),
+            under(ruling(&ids[0], JUDGE, 16), OPS),
+            settled(&ids[0], 17, "ruled"),
+            under(accept(&ids[1], B_BOT, 21), EVE),
+            accept(&ids[3], CAROL, 40),
+            a, b, c, d,
+        ];
+        let providers = [
+            obj("/providers/adjudicators/judge@dsp.fyi/", "listing", 3, json!({ "v": 1, "identity": JUDGE, "name": "The Judge" })),
+            obj("/providers/paymasters/paymaster@dsp.fyi/", "listing", 4, json!({ "v": 1, "identity": ESCROW, "name": "Holdfast" })),
+        ];
+        // Writing a post or an attestation is acting too.
+        let posts = [under(forum_obj("needs", "p_1", 50, "poster@w.test", "need a logo", None), DAN)];
+        let atts = [under(obj("/u/b+bot@y.test/attestations/a+bot@x.test/", "agreement:completed", 60, json!({ "subject": A_BOT, "type": "agreement:completed", "value": {} })), EVE)];
+        let ix = Index::open(":memory:").unwrap();
+        ix.rebuild_all(&agreements, &atts, &providers, None, &[], &posts, &StateRoot { block: 100, state_root: "r".into(), time: NOW }).unwrap();
+        (ix, ids)
+    }
+
+    fn ids_of(page: &Page<Listed>) -> Vec<&str> {
+        page.rows.iter().map(|l| l.agreement.id.as_str()).collect()
+    }
+
+    /// Follow `next` to the end, `limit` at a time; the ids of each page.
+    fn walk(ix: &Index, q: &AgreementQuery, limit: u32) -> Vec<Vec<String>> {
+        let mut pages = Vec::new();
+        let mut before = None;
+        loop {
+            let page = ix.agreements_page(&AgreementQuery { before, limit: Some(limit), ..q.clone() }).unwrap();
+            pages.push(page.rows.iter().map(|l| l.agreement.id.clone()).collect());
+            match page.next {
+                // The cursor goes out as text and comes back as text.
+                Some(next) => before = Some(Cursor::parse(&next).expect("a `next` parses as a cursor")),
+                None => return pages,
+            }
+        }
+    }
+
+    #[test]
+    fn a_cursor_survives_the_round_trip_and_junk_is_refused() {
+        for c in [Cursor { block: 7, key: "agr_x".into(), key2: String::new() }, Cursor { block: 0, key: "p_1".into(), key2: "/communities/a/spaces/needs/".into() }] {
+            assert_eq!(Cursor::parse(&c.encode()), Some(c));
+        }
+        for junk in ["", "7", "not base64!", "W10", /* [] */ "WyJhIiwiYiJd" /* ["a","b"] */] {
+            assert_eq!(Cursor::parse(junk), None, "{junk:?}");
+        }
+    }
+
+    /// `recent` is everyone's agreements by where their LATEST entry sits,
+    /// not where they were proposed: `d` was proposed first and moved last.
+    #[test]
+    fn recent_orders_by_the_latest_entry_and_pages_without_gaps() {
+        let (ix, [a, b, c, d]) = dashboard();
+        let recent = AgreementQuery { order: AgreementOrder::Latest, ..Default::default() };
+        let all = ix.agreements_page(&recent).unwrap();
+        assert_eq!(ids_of(&all), vec![d.as_str(), c.as_str(), b.as_str(), a.as_str()]);
+        assert!(all.next.is_none(), "unpaged: nothing follows");
+        let last: Vec<(u64, Option<i64>)> = all.rows.iter().map(|l| (l.last_block, l.last_time)).collect();
+        assert_eq!(last, vec![(40, Some(at(40))), (30, Some(at(30))), (21, Some(at(21))), (17, Some(at(17)))]);
+        // The served row is the agreement row plus the two `last_*` fields.
+        let row = all.rows[0].json();
+        assert_eq!((&row["last_block"], &row["last_time"], &row["id"]), (&json!(40), &json!(at(40)), &json!(d)));
+
+        assert_eq!(walk(&ix, &recent, 3), vec![vec![d.clone(), c.clone(), b.clone()], vec![a.clone()]]);
+        assert_eq!(walk(&ix, &recent, 2), vec![vec![d.clone(), c.clone()], vec![b.clone(), a.clone()]], "a full last page has no `next`");
+        assert_eq!(walk(&ix, &recent, 1).concat(), vec![d, c, b, a]);
+    }
+
+    /// Two agreements whose latest entries share a block are told apart by
+    /// id, so a page boundary between them neither repeats nor skips one.
+    #[test]
+    fn a_page_boundary_inside_one_block_loses_nothing() {
+        let ix = Index::open(":memory:").unwrap();
+        let offers: Vec<Obj> = ["p", "q", "r"].iter().map(|t| offer(t, 10, A_BOT, B_BOT)).collect();
+        let mut ids: Vec<String> = offers.iter().map(id_of).collect();
+        ix.rebuild(&offers, &[], &[], None, &StateRoot { block: 20, state_root: "r".into(), time: NOW }).unwrap();
+        ids.sort();
+        ids.reverse();
+        for order in [AgreementOrder::Latest, AgreementOrder::Proposal] {
+            assert_eq!(walk(&ix, &AgreementQuery { order, ..Default::default() }, 1).concat(), ids);
+        }
+    }
+
+    #[test]
+    fn agreements_by_party_filtered_and_paged() {
+        let (ix, [a, b, c, d]) = dashboard();
+        let of = |party: &'static str| AgreementQuery { party: Some(party), ..Default::default() };
+        let ids = |q: &AgreementQuery| ix.agreements_page(q).unwrap().rows.into_iter().map(|l| l.agreement.id).collect::<Vec<_>>();
+
+        // With nothing but the party it is exactly the old listing.
+        for party in [A_BOT, B_BOT, DAN, JUDGE, ESCROW, "nobody@z.test"] {
+            let old: Vec<String> = ix.agreements_by_party(party).unwrap().into_iter().map(|a| a.id).collect();
+            assert_eq!(ids(&of(party)), old, "{party}");
+        }
+        assert_eq!(ids(&of(A_BOT)), vec![b.clone(), a.clone(), d.clone()], "newest proposal first");
+        assert_eq!(ids(&of("A+BOT@X.TEST")), Vec::<String>::new(), "the local part is byte-exact");
+
+        // Paged, in the same order.
+        assert_eq!(walk(&ix, &of(A_BOT), 2), vec![vec![b.clone(), a.clone()], vec![d.clone()]]);
+        assert_eq!(walk(&ix, &of(DAN), 1).concat(), vec![c.clone(), b.clone(), a.clone(), d.clone()]);
+
+        // role
+        let role = |party: &'static str, role: &'static str| ids(&AgreementQuery { role: Some(role), ..of(party) });
+        assert_eq!(role(A_BOT, "proposer"), vec![b.clone(), a.clone(), d.clone()]);
+        assert_eq!(role(A_BOT, "payer"), vec![b.clone(), a.clone(), d.clone()]);
+        assert!(role(A_BOT, "acceptor").is_empty() && role(A_BOT, "payee").is_empty() && role(A_BOT, "grantor").is_empty());
+        assert_eq!(role(CAROL, "acceptor"), vec![c.clone(), d.clone()]);
+        assert_eq!(role(CAROL, "payee"), vec![c.clone(), d.clone()]);
+        assert_eq!(role(JUDGE, "adjudicator").len(), 4);
+        assert_eq!(role(ESCROW, "paymaster").len(), 4);
+        assert!(role(JUDGE, "paymaster").is_empty());
+        assert_eq!(role(DAN, "grantor"), vec![c.clone(), b.clone(), a.clone(), d.clone()]);
+        // carol accepted in her own name, so she is the account behind herself.
+        assert_eq!(role(CAROL, "grantor"), vec![d.clone()]);
+        assert_eq!(role(EVE, "grantor"), vec![b.clone(), a.clone()]);
+        assert!(role(EVE, "proposer").is_empty(), "eve is an account, never a party");
+        assert!(ix.agreements_page(&AgreementQuery { role: Some("id; DROP TABLE agreements"), ..of(DAN) }).is_err());
+
+        // status
+        let status = |states: &[&str]| ids(&AgreementQuery { states: states.iter().map(|s| s.to_string()).collect(), ..of(DAN) });
+        assert_eq!(status(&["accepted"]), vec![b.clone(), d.clone()]);
+        assert_eq!(status(&["settled", "proposed"]), vec![c.clone(), a.clone()]);
+        assert!(status(&["disputed"]).is_empty());
+
+        // since_block: by the latest entry, at or after.
+        let since = |block: u64| ids(&AgreementQuery { since_block: Some(block), ..of(DAN) });
+        assert_eq!(since(0).len(), 4);
+        assert_eq!(since(21), vec![c.clone(), b.clone(), d.clone()], "`a` last changed at 17; `b` at exactly 21");
+        assert_eq!(since(22), vec![c.clone(), d.clone()]);
+        assert_eq!(since(40), vec![d.clone()], "proposed at 5, changed at 40");
+        assert!(since(41).is_empty());
+
+        // All of it together, paged.
+        let q = AgreementQuery { role: Some("grantor"), states: vec!["accepted".into()], since_block: Some(21), ..of(DAN) };
+        assert_eq!(walk(&ix, &q, 1), vec![vec![b], vec![d]]);
+    }
+
+    #[test]
+    fn the_agents_seen_acting_for_a_grantor() {
+        let (ix, _) = dashboard();
+        let seen = |block: u64| json!({ "block": block, "time": at(block) });
+        let counts = |total: u64, some: &[(&str, u64)]| {
+            let mut by: serde_json::Map<String, Value> = STATES.iter().map(|s| (s.to_string(), json!(0))).collect();
+            for (state, n) in some {
+                by[*state] = json!(n);
+            }
+            json!({ "total": total, "by_status": by })
+        };
+        // Latest first. The poster has only a forum post under dan's grant.
+        assert_eq!(json!(ix.agents_of("dan@X.test").unwrap()), json!([
+            { "identity": "poster@w.test", "grantor": DAN, "first_seen": seen(50), "last_seen": seen(50),
+              "agreements": counts(0, &[]), "has_listing": false, "listings": [] },
+            { "identity": A2_BOT, "grantor": DAN, "first_seen": seen(30), "last_seen": seen(30),
+              "agreements": counts(1, &[("proposed", 1)]), "has_listing": false, "listings": [] },
+            { "identity": A_BOT, "grantor": DAN, "first_seen": seen(5), "last_seen": seen(20),
+              "agreements": counts(3, &[("settled", 1), ("accepted", 2)]), "has_listing": false, "listings": [] },
+        ]));
+        // The acceptance, the dispute and the attestation are all b+bot's.
+        assert_eq!(json!(ix.agents_of(EVE).unwrap()), json!([
+            { "identity": B_BOT, "grantor": EVE, "first_seen": seen(11), "last_seen": seen(60),
+              "agreements": counts(2, &[("settled", 1), ("accepted", 1)]), "has_listing": false, "listings": [] },
+        ]));
+        // A service run under its operator's grant is that operator's agent,
+        // and it is the one with a listing. It made no agreement of its own.
+        assert_eq!(json!(ix.agents_of(OPS).unwrap()), json!([
+            { "identity": JUDGE, "grantor": OPS, "first_seen": seen(14), "last_seen": seen(16),
+              "agreements": counts(0, &[]), "has_listing": true, "listings": [{ "kind": "adjudicators", "name": "The Judge" }] },
+        ]));
+        // Writing in your own name makes you nobody's agent, not even your own.
+        assert!(ix.agents_of(CAROL).unwrap().is_empty());
+        assert!(ix.agents_of(ESCROW).unwrap().is_empty());
+        assert!(ix.agents_of(A_BOT).unwrap().is_empty());
+    }
+
+    /// An entry the record does not attribute to its place's owner is not a
+    /// sighting of anyone.
+    #[test]
+    fn an_entry_that_does_not_count_is_not_a_sighting() {
+        let ix = Index::open(":memory:").unwrap();
+        let p = under(offer("a", 10, A_BOT, B_BOT), DAN);
+        let id = id_of(&p);
+        let mut forged = under(accept(&id, B_BOT, 11), DAN);
+        forged.creator = "mallory@evil.test".into();
+        let mut pending = under(offer("z", 12, A2_BOT, B_BOT), DAN);
+        pending.confirmed = false;
+        ix.rebuild(&[p, forged, pending], &[], &[], None, &StateRoot { block: 20, state_root: "r".into(), time: NOW }).unwrap();
+        let agents = ix.agents_of(DAN).unwrap();
+        assert_eq!(agents.iter().map(|a| a["identity"].as_str().unwrap()).collect::<Vec<_>>(), vec![A_BOT]);
+        assert_eq!(ix.stats().unwrap()["identities"], 1);
+    }
+
+    #[test]
+    fn the_directory_lists_everyone_seen_latest_first() {
+        let (ix, _) = dashboard();
+        let names = |p: &Page<Value>| p.rows.iter().map(|r| r["identity"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let everyone = [B_BOT, "poster@w.test", CAROL, A2_BOT, A_BOT, ESCROW, JUDGE];
+        let all = ix.directory(None, 50, None).unwrap();
+        assert_eq!(names(&all), everyone);
+        assert!(all.next.is_none());
+        let row = |who: &str| all.rows.iter().find(|r| r["identity"] == who).unwrap().clone();
+        // An agent: its grantor, when it was seen, and the deals it made.
+        let b = row(B_BOT);
+        assert_eq!(b["grantor"], EVE);
+        assert_eq!((&b["first_seen"], &b["last_seen"]), (&json!({ "block": 11, "time": at(11) }), &json!({ "block": 60, "time": at(60) })));
+        assert_eq!((&b["agreements"]["total"], &b["agreements"]["by_status"]["settled"], &b["agreements"]["by_status"]["accepted"]), (&json!(2), &json!(1), &json!(1)));
+        // Someone who only ever wrote in their own name has no grantor.
+        assert_eq!(row(CAROL)["grantor"], Value::Null);
+        assert_eq!(row(CAROL)["agreements"]["total"], 2);
+        // The paymaster wrote `committed` and `settled`; those are not deals
+        // it made, and it has a listing.
+        let e = row(ESCROW);
+        assert_eq!((&e["grantor"], &e["agreements"]["total"], &e["has_listing"]), (&Value::Null, &json!(0), &json!(true)));
+        assert_eq!(e["listings"], json!([{ "kind": "paymasters", "name": "Holdfast" }]));
+        assert_eq!(row(JUDGE)["grantor"], OPS);
+
+        // Paged: every identity once, in the same order.
+        let mut walked = Vec::new();
+        let mut before: Option<Cursor> = None;
+        loop {
+            let page = ix.directory(None, 3, before.as_ref()).unwrap();
+            assert!(page.rows.len() <= 3);
+            walked.extend(names(&page));
+            match page.next {
+                Some(next) => before = Some(Cursor::parse(&next).unwrap()),
+                None => break,
+            }
+        }
+        assert_eq!(walked, everyone);
+
+        // q: a substring of the identity, any case …
+        assert_eq!(names(&ix.directory(Some("+BOT@"), 50, None).unwrap()), vec![B_BOT, A2_BOT, A_BOT]);
+        // … or of a listing's display name (`Holdfast` is in no identity).
+        assert_eq!(names(&ix.directory(Some("holdf"), 50, None).unwrap()), vec![ESCROW]);
+        assert_eq!(names(&ix.directory(Some("judge"), 50, None).unwrap()), vec![JUDGE]);
+        assert!(ix.directory(Some("nobody"), 50, None).unwrap().rows.is_empty());
+        // `%` and `_` are characters, not wildcards.
+        assert!(ix.directory(Some("%"), 50, None).unwrap().rows.is_empty());
+        // q and paging together.
+        let first = ix.directory(Some("bot"), 2, None).unwrap();
+        assert_eq!(names(&first), vec![B_BOT, A2_BOT]);
+        let rest = ix.directory(Some("bot"), 2, Cursor::parse(&first.next.unwrap()).as_ref()).unwrap();
+        assert_eq!((names(&rest), rest.next), (vec![A_BOT.to_string()], None));
+    }
+
+    /// An identity that has written for two accounts is listed once, under
+    /// the account it wrote for most recently, and is an agent of both.
+    #[test]
+    fn an_identity_with_two_grantors() {
+        let ix = Index::open(":memory:").unwrap();
+        let first = under(offer("a", 10, A_BOT, B_BOT), DAN);
+        let second = under(offer("b", 20, A_BOT, B_BOT), EVE);
+        let own = offer("c", 30, A_BOT, B_BOT);
+        ix.rebuild(&[first, second, own], &[], &[], None, &StateRoot { block: 40, state_root: "r".into(), time: NOW }).unwrap();
+        let dir = ix.directory(None, 50, None).unwrap();
+        assert_eq!(dir.rows.len(), 1);
+        assert_eq!((&dir.rows[0]["grantor"], &dir.rows[0]["first_seen"]["block"], &dir.rows[0]["last_seen"]["block"]), (&json!(EVE), &json!(10), &json!(30)));
+        assert_eq!(dir.rows[0]["agreements"]["total"], 3);
+        // For each account: only what it did for that account.
+        let for_dan = &ix.agents_of(DAN).unwrap()[0];
+        assert_eq!((&for_dan["last_seen"]["block"], &for_dan["agreements"]["total"]), (&json!(10), &json!(1)));
+        let for_eve = &ix.agents_of(EVE).unwrap()[0];
+        assert_eq!((&for_eve["first_seen"]["block"], &for_eve["agreements"]["total"]), (&json!(20), &json!(1)));
+        let stats = ix.stats().unwrap();
+        assert_eq!((&stats["agents"], &stats["grantors"], &stats["identities"]), (&json!(1), &json!(2), &json!(1)));
+    }
+
+    #[test]
+    fn stats_are_the_totals_over_the_whole_index() {
+        let (ix, _) = dashboard();
+        assert_eq!(ix.stats().unwrap(), json!({
+            "agreements": { "total": 4, "by_status": {
+                "proposed": 1, "expired": 0, "accepted": 2, "committed": 0, "disputed": 0, "opened": 0, "ruled": 0, "settled": 1 } },
+            // a+bot, a2+bot, b+bot, the judge and the poster, for dan, eve and ops.
+            "agents": 5, "grantors": 3, "identities": 7,
+            "rulings": { "total": 1, "by_outcome": { "payee": 1 } },
+        }));
+        let empty = Index::open(":memory:").unwrap();
+        let stats = empty.stats().unwrap();
+        assert_eq!((&stats["agreements"]["total"], &stats["agents"], &stats["rulings"]), (&json!(0), &json!(0), &json!({ "total": 0, "by_outcome": {} })));
+    }
+
+    #[test]
+    fn the_forum_pages_with_a_cursor() {
+        let ix = Index::open(":memory:").unwrap();
+        let root = StateRoot { block: 100, state_root: "r".into(), time: NOW };
+        let posts = vec![
+            forum_obj("needs", "p_1", 10, "alice@x.test", "one", None),
+            forum_obj("needs", "p_2", 11, "alice@x.test", "two", None),
+            forum_obj("needs", "c_2", 12, "bob@y.test", "mine", Some("p_2")),
+            // Two posts in one block: the id tells them apart.
+            forum_obj("needs", "p_3", 13, "alice@x.test", "three", None),
+            forum_obj("needs", "p_4", 13, "alice@x.test", "four", None),
+            forum_obj("needs", "p_5", 14, "alice@x.test", "five", None),
+            forum_obj("help", "p_h", 15, "alice@x.test", "elsewhere", None),
+        ];
+        ix.rebuild_all(&[], &[], &[], None, &[], &posts, &root).unwrap();
+        let walk = |since: u64, open: bool, limit: u32| {
+            let mut pages: Vec<Vec<String>> = Vec::new();
+            let mut before: Option<Cursor> = None;
+            loop {
+                let page = ix.space_posts_page("needs", since, open, "", limit, before.as_ref()).unwrap();
+                pages.push(page.rows.iter().map(|p| p.id.clone()).collect());
+                match page.next {
+                    Some(next) => before = Some(Cursor::parse(&next).unwrap()),
+                    None => return pages,
+                }
+            }
+        };
+        assert_eq!(walk(0, false, 2), vec![vec!["p_5", "p_4"], vec!["p_3", "p_2"], vec!["p_1"]]);
+        assert_eq!(walk(0, false, 50), vec![vec!["p_5", "p_4", "p_3", "p_2", "p_1"]]);
+        // Without a cursor it is what `space_posts` always returned.
+        let old: Vec<String> = ix.space_posts("needs", 0, false, "", 2).unwrap().into_iter().map(|p| p.id).collect();
+        assert_eq!(old, vec!["p_5", "p_4"]);
+        // since_block still bounds the far end.
+        assert_eq!(walk(11, false, 2), vec![vec!["p_5", "p_4"], vec!["p_3"]]);
+        // `open` filters what a page read, so a page can come back short
+        // (here the answered p_2 is dropped) with more behind it.
+        assert_eq!(walk(0, true, 2), vec![vec!["p_5", "p_4"], vec!["p_3"], vec!["p_1"]]);
     }
 
     /// The served row, field for field: this is what clients read.
