@@ -536,12 +536,31 @@ same deal, the manager answers with the same request.
 `not_signed_in` and `unknown_agent`. The paymaster's `over_ceiling` reaches
 the agent only as asked.
 
+**Optional: showing the person their deals.** A manager may show its person
+the deals their agents make. The record holds only hashes of the private
+parts, so the agent sends them, and only if the person lets the manager
+see them (a setting at the manager). Same presentation and errors as above.
+
+| Call | Body | Answer |
+|---|---|---|
+| `POST <manager>/api/deals/sharing` | `{ presentation }` | `{ ok: true, share }` |
+| `POST <manager>/api/deals/share` | `{ presentation, agreement, terms?, deliveries?: [{ evidence, content }], ruling? }` | `{ ok: true }` \| `403 sharing_off` \| `400 bad_request` |
+
+The agent asks `sharing` first and sends nothing when `share` is false.
+`terms`: the full terms, after proposing or accepting. `deliveries`: the
+content of a `delivery` entry it wrote. `ruling`: a sealed ruling's
+plaintext as it opened the parties' copy. The manager believes nothing it
+is sent: it shows each only when it hashes to the record (the proposal's
+`commitment`, the delivery's `commitment`, the ruling's `sealed.commitment`),
+and only to the person behind the agent that sent it. A manager without this
+answers `404`; the agent then sends nothing.
+
 ## Who may call what
 
 | Call | Caller | Authority |
 |---|---|---|
 | write `proposal` / `acceptance` / evidence | a party's agent | its agent record under its person's grant to the manager (or a record-write grant straight from its person) |
-| manager `POST /api/agents/check`, `/api/commit`, `/api/requests/poll` | the agent (commit: the paying agent) | signed in as itself, four objects; must be connected there |
+| manager `POST /api/agents/check`, `/api/commit`, `/api/requests/poll`, `/api/deals/sharing`, `/api/deals/share` | the agent (commit: the paying agent; share: a party) | signed in as itself, four objects; must be connected there |
 | paymaster `POST /api/accounts/setup`, `/status` | the manager; or an account as itself | `pay:setup` (status also `pay:commit`); or self |
 | paymaster `POST /api/commit` | the manager | `pay:commit` with a cap |
 | paymaster `POST /api/agreements/<id>/look`, `GET /api/agreements/<id>` | anyone | none: it acts on the record |

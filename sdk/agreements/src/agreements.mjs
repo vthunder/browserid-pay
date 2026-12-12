@@ -139,6 +139,10 @@ export class Agreements {
   #services = new Map();
   // When each agreement's service was last told to look, and for what.
   #looked = new Map();
+  // Whether my person lets the manager see their deals, as the manager last
+  // said, and when it said so. And what has been shared, so nothing is sent twice.
+  #shareSetting = null;
+  #shared = new Set();
 
   constructor(o) {
     if (!o?.agent) throw new Error("agent required");
@@ -483,6 +487,7 @@ export class Agreements {
     // proposing the same thing again on the next tick.
     if (o.goal && this.goals.get(o.goal)) this.updateGoal(o.goal, { agreement: id, state: "running" });
     this.terms.set(id, { terms: full, salt: full.salt, proposal });
+    if (proposal.mode !== "public") await this.shareWithManager(id, { terms: full }, "terms");
     return { id, terms: full, salt: full.salt, commitment: com, proposal, submission };
   }
 
@@ -511,6 +516,7 @@ export class Agreements {
     const acceptance = { v: 1, id };
     const { submission } = await this.post(writerPath(id, this.email), "acceptance", acceptance, "agreement.acceptance.v1");
     this.terms.set(id, { ...(this.terms.get(id) || {}), terms: full, salt: full.salt, proposal: p });
+    if (p.mode !== "public") await this.shareWithManager(id, { terms: full }, "terms");
     return { id, acceptance, submission };
   }
 
@@ -608,6 +614,71 @@ export class Agreements {
     return asked == null ? { state: a.state } : { state: a.state, asked };
   }
 
+  // ---- sharing a deal with my person, through the manager -------------------------
+  //
+  // agreement-v1, "The manager's route". A manager may show my person the
+  // deals I make for them. When my person lets it (the manager says so, at
+  // `/api/deals/sharing`), I send it what the record does not show: the
+  // terms (after I propose or accept), what I deliver, and a sealed ruling as
+  // I opened it. It checks each against the record. If my person turned it
+  // off, nothing is sent. Sharing never stops a deal: a failure here is
+  // returned, never thrown.
+
+  async #sharing() {
+    // Only with a sign-in at the manager I already hold (a manager hands one
+    // over when it connects me): asking about sharing never asks my person.
+    if (!this.manager || !this.agent.warrantedAudiences().includes(this.manager)) return false;
+    const now = Date.now();
+    if (this.#shareSetting && now - this.#shareSetting.at < 10 * 60 * 1000) return this.#shareSetting.share;
+    let share = false;
+    try { share = (await this.#toManager("/api/deals/sharing", {}))?.share === true; } catch { share = false; }
+    this.#shareSetting = { share, at: now };
+    return share;
+  }
+
+  /**
+   * Send my manager `what` about agreement `id` (`{ terms }`, `{ deliveries:
+   * [{ evidence, content }] }` or `{ ruling }`) if my person lets it see their
+   * deals. `once` names the thing, so it is sent once. Returns `{ shared }`.
+   */
+  async shareWithManager(id, what, once) {
+    if (once && this.#shared.has(`${id}:${once}`)) return { shared: true, repeat: true };
+    try {
+      if (!(await this.#sharing())) return { shared: false, why: "not_shared" };
+      const r = await this.#toManager("/api/deals/share", { agreement: id, ...what });
+      if (r?.ok !== true) return { shared: false, why: r?.error || "refused" };
+      if (once) this.#shared.add(`${id}:${once}`);
+      return { shared: true };
+    } catch (e) {
+      // `sharing_off`: my person turned it off since the manager last said.
+      if (e.code === "sharing_off") this.#shareSetting = { share: false, at: Date.now() };
+      return { shared: false, why: e.code || "unreachable" };
+    }
+  }
+
+  // ---- my listing at the manager ----------------------------------------------------
+  //
+  // A manager may keep a directory of the agents it connects (Dulybound
+  // does): what I offer, my listed prices and my standard terms. It is the
+  // manager's, not the record's. A manager that keeps none answers 404.
+
+  /** My listing at my manager: `{ listing | null, page }`. */
+  async getListing() {
+    this.#needManager();
+    return this.#toManager("/api/listing/get", {});
+  }
+
+  /**
+   * Replace my listing at my manager. `listing` is `{ summary, kind, offers:
+   * [{ title, detail?, price }], terms: [sentence], listed? }`, a price as
+   * `"90.00"` (USD). Returns `{ listing, page }`; a listing the manager will
+   * not take throws `bad_listing` with the reason.
+   */
+  async setListing(listing) {
+    this.#needManager();
+    return this.#toManager("/api/listing/set", { listing });
+  }
+
   // ---- deliver / settle / dispute ----------------------------------------------
 
   async #evidence(id, kind, extra = {}) {
@@ -639,6 +710,7 @@ export class Agreements {
       const st = this.terms.get(id) || {};
       st.deliveries = { ...(st.deliveries || {}), [ev.evidence_id]: content };
       this.terms.set(id, st);
+      if (!pub) await this.shareWithManager(id, { deliveries: [{ evidence: ev.evidence_id, content }] }, `delivery:${ev.evidence_id}`);
     }
     return ev;
   }
@@ -1230,7 +1302,10 @@ export class Agreements {
     const key = rulingKey(id, this.terms.get(id)?.terms);
     if (!key) return closed("no_terms");
     try {
-      const { split, fee, reasoning, late_party, partial } = openRuling(entry, id, "parties", key.secretKey);
+      const plain = openRuling(entry, id, "parties", key.secretKey);
+      const { split, fee, reasoning, late_party, partial } = plain;
+      // My person may read why, on the manager's site, if they let it.
+      this.shareWithManager(id, { ruling: plain }, "ruling");
       return { ...view, unsealed: true, ...(split ? { split } : {}), fee, reasoning, late_party, partial };
     } catch (e) { return closed(e.code || "ruling_unreadable"); }
   }

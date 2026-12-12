@@ -45,6 +45,13 @@ pub struct Agreement {
     /// The paymaster's record identity, as the proposal names it.
     pub paymaster: String,
     pub mode: String,
+    /// The proposal's commitment over its private terms (commitment mode),
+    /// so whoever is shown the terms can check them against the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment: Option<String>,
+    /// A public proposal's terms, which are on the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terms: Option<Value>,
     /// The proposal's offer expiry: a time (UNIX seconds), compared with the
     /// record's time.
     pub expires_at: Option<i64>,
@@ -79,6 +86,12 @@ pub struct Agreement {
     /// The public part of the ruling when ruled: `v`, `id`, `outcome`,
     /// `considered` ([`public_ruling`]). Never its reasons or amounts.
     pub ruling: Option<Value>,
+    /// A sealed ruling's `sealed.commitment`: the hash of the plaintext
+    /// sealed to the parties and the paymaster. It reveals nothing (the
+    /// plaintext carries a salt) and lets whoever a party shows the opened
+    /// ruling check it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruling_commitment: Option<String>,
     pub evidence: Vec<Value>,
     pub references: Vec<Reference>,
 }
@@ -1223,6 +1236,8 @@ fn derive(agreements: &[Obj], now: Option<i64>) -> Vec<Derived> {
             adjudicator: norm(&adjudicator),
             paymaster: norm(&paymaster),
             mode: p.get("mode").and_then(|m| m.as_str()).unwrap_or("commitment").to_string(),
+            commitment: p.get("commitment").and_then(|c| c.as_str()).map(String::from),
+            terms: p.get("terms").filter(|t| t.is_object() && p.get("mode").and_then(|m| m.as_str()) == Some("public")).cloned(),
             expires_at,
             proposal_block: proposal.block,
             proposal_time: proposal.landed_at(),
@@ -1241,6 +1256,7 @@ fn derive(agreements: &[Obj], now: Option<i64>) -> Vec<Derived> {
             proposer_grantor: Some(norm(proposal.account())),
             acceptor_grantor: acceptance.map(|a| norm(a.account())),
             ruling: ruling.map(|r| public_ruling(&r.json())),
+            ruling_commitment: ruling.and_then(|r| r.json().pointer("/sealed/commitment").and_then(|c| c.as_str()).map(String::from)),
             evidence: evidence.iter().map(|o| json!({ "id": o.id, "block": o.block, "time": o.landed_at(), "kind": kind(o), "by": o.json().get("by"), "commitment": o.json().get("commitment") })).collect(),
             references,
         } });
@@ -2211,7 +2227,7 @@ mod tests {
             "sealed": { "scheme": "sealed-mlkem768-v1", "commitment": "sha256:feed", "parties": "SEALEDFORPARTIES", "paymaster": "SEALEDFORPAYMASTER", "paymaster_key": "sha256:beef" } });
         let clear = |id: &str| json!({ "v": 1, "id": id, "outcome": "split", "split": { "payee": "31.00", "payer": "19.00" }, "fee": "payee",
             "reasoning": "six of ten were shown", "late_party": "payee", "partial": true, "considered": { "through": at(16), "opened": [] } });
-        for (tag, make) in [("sealed", &sealed as &dyn Fn(&str) -> Value), ("clear", &clear)] {
+        for (tag, make) in [("boxed", &sealed as &dyn Fn(&str) -> Value), ("clear", &clear)] {
             let ix = Index::open(":memory:").unwrap();
             let p = proposal(tag, 10);
             let id = id_of(&p);
@@ -2220,6 +2236,8 @@ mod tests {
             ix.rebuild(&objs, &[], &[], None, &StateRoot { block: 20, state_root: "r".into(), time: NOW }).unwrap();
             let a = ix.agreement(&id).unwrap().unwrap();
             assert_eq!(a.ruling, Some(json!({ "v": make(&id)["v"], "id": id, "outcome": "split", "considered": make(&id)["considered"] })), "{tag}");
+            // Only the hash of a sealed ruling's plaintext, to check an opened copy against.
+            assert_eq!(a.ruling_commitment.as_deref(), if tag == "boxed" { Some("sha256:feed") } else { None }, "{tag}");
             let stats = ix.stats().unwrap();
             assert_eq!(stats["rulings"], json!({ "total": 1, "by_outcome": { "split": 1 } }), "{tag}");
             let card = crate::reputation::scorecard(&ix, BOB, NOW).unwrap();
@@ -2248,7 +2266,7 @@ mod tests {
         assert_eq!(row, json!({
             "id": id, "state": "settled",
             "proposer": "alice@x.test", "acceptor": BOB, "payer": "alice@x.test", "payee": BOB,
-            "adjudicator": JUDGE, "paymaster": ESCROW, "mode": "commitment",
+            "adjudicator": JUDGE, "paymaster": ESCROW, "mode": "commitment", "commitment": "sha256:one",
             "expires_at": T0 + 30 * 86_400,
             "proposal_block": 10, "proposal_time": at(10),
             "acceptance_block": 11, "acceptance_time": at(11),
