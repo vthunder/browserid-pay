@@ -1,13 +1,16 @@
-//! The judge's sealing key: parties seal the private terms to it so the
-//! paymaster can hold a copy nobody but the adjudicator can read.
+//! Sealing keys: private material is sealed to a key its reader publishes.
+//! The adjudicator publishes one for the terms and opened deliveries it is
+//! sent; the paymaster publishes one for its copy of a ruling; the parties'
+//! copy of a ruling is sealed to a key both derive from the terms
+//! (`chain::ruling`).
 //!
-//! Scheme **`sealed-mlkem768-v1`** (docs/specs/agreement-v1.md, "Sealed copy";
-//! sealer reference: `sdk/agreements/src/seal.mjs`):
+//! Scheme **`sealed-mlkem768-v1`** (docs/specs/agreement-v1.md, "Sealed
+//! material"; JS reference: `sdk/agreements/src/seal.mjs`):
 //!   (kct, shared) = ML-KEM-768.Encaps(rpk)        kct is 1088 bytes
 //!   key    = HKDF-SHA256(ikm = shared, salt = kct ‖ rpk, info = "agreement.v1 seal", 32 bytes)
 //!   ct     = ChaCha20-Poly1305(key, nonce = 12 zero bytes, aad = kct, plaintext) ‖ tag
 //!   sealed = base64url(kct ‖ ct)
-//! The listing publishes `sealing_key` = base64url of the raw 1184-byte
+//! A listing publishes `sealing_key` = base64url of the raw 1184-byte
 //! ML-KEM-768 encapsulation key. The secret is the 64-byte FIPS 203 seed
 //! (d ‖ z).
 
@@ -19,14 +22,15 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
 use ml_kem::kem::{Decapsulate, Encapsulate};
 use ml_kem::{Ciphertext, Encoded, EncodedSizeUser, KemCore, MlKem768, B32};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub const SCHEME: &str = "sealed-mlkem768-v1";
 const INFO: &[u8] = b"agreement.v1 seal";
 const EK_LEN: usize = 1184;
 const KCT_LEN: usize = 1088;
-const SEED_LEN: usize = 64;
+/// A sealing key's secret: the FIPS 203 seed (d ‖ z).
+pub const SEED_LEN: usize = 64;
 
 type Dk = <MlKem768 as KemCore>::DecapsulationKey;
 type Ek = <MlKem768 as KemCore>::EncapsulationKey;
@@ -86,22 +90,36 @@ impl SealKey {
         B64.encode(&self.rpk)
     }
 
+    /// The id a sealer names this key by: `sha256:` + hex over the raw key.
+    pub fn key_id(&self) -> String {
+        format!("sha256:{}", hex::encode(Sha256::digest(&self.rpk)))
+    }
+
     pub fn unseal(&self, sealed_b64: &str) -> Result<Vec<u8>> {
-        let bytes = B64.decode(sealed_b64.trim()).context("sealed_terms: bad base64url")?;
+        let bytes = B64.decode(sealed_b64.trim()).context("sealed: bad base64url")?;
         if bytes.len() < KCT_LEN + 16 {
-            anyhow::bail!("sealed_terms: too short");
+            anyhow::bail!("sealed: too short");
         }
         let (kct, ct) = bytes.split_at(KCT_LEN);
-        let kct_arr = Ciphertext::<MlKem768>::try_from(kct).map_err(|_| anyhow!("sealed_terms: bad encapsulation"))?;
+        let kct_arr = Ciphertext::<MlKem768>::try_from(kct).map_err(|_| anyhow!("sealed: bad encapsulation"))?;
         // Decapsulation never fails: a wrong or altered encapsulation gives
         // an unrelated secret, and the AEAD below rejects it.
-        let shared = self.dk.decapsulate(&kct_arr).map_err(|_| anyhow!("sealed_terms: cannot unseal with the judge's key"))?;
+        let shared = self.dk.decapsulate(&kct_arr).map_err(|_| anyhow!("sealed: cannot unseal with this key"))?;
         let key = derive_key(&shared, kct, &self.rpk);
         let cipher = ChaCha20Poly1305::new((&key).into());
         cipher
             .decrypt(Nonce::from_slice(&[0u8; 12]), Payload { msg: ct, aad: kct })
-            .map_err(|_| anyhow!("sealed_terms: cannot unseal with the judge's key"))
+            .map_err(|_| anyhow!("sealed: cannot unseal with this key"))
     }
+}
+
+/// The id of a published `sealing_key` (see [`SealKey::key_id`]).
+pub fn key_id_of(public_b64: &str) -> Result<String> {
+    let rpk = B64.decode(public_b64.trim()).context("sealing_key: bad base64url")?;
+    if rpk.len() != EK_LEN {
+        anyhow::bail!("sealing_key must be {EK_LEN} bytes");
+    }
+    Ok(format!("sha256:{}", hex::encode(Sha256::digest(&rpk))))
 }
 
 /// Seal `plaintext` to a published `sealing_key` (what an SDK does).
@@ -141,6 +159,8 @@ mod tests {
             assert!(k.unseal(&B64.encode(raw)).is_err());
         }
         assert!(seal_to(&B64.encode([0u8; 32]), b"x").is_err());
+        assert_eq!(key_id_of(&k.public_b64()).unwrap(), k.key_id());
+        assert!(k.key_id().starts_with("sha256:") && k.key_id() != other.key_id());
     }
 
     /// The vector the JS SDK made (`sdk/agreements/test/fixtures`): same

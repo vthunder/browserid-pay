@@ -7,14 +7,14 @@
 //! writes `opened` when a dispute can be heard, rules with Claude when the
 //! other party has answered or the response window has passed, writes the
 //! ruling under its own name, attests the outcome on both parties, and tells
-//! the paymaster to look.
+//! the paymaster to look. A ruling says in public only who won; its reasons
+//! and amounts are sealed to the parties and the paymaster (`chain::ruling`).
 
 mod cases;
 mod config;
 mod llm;
 mod paymaster;
 mod record;
-mod seal;
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -26,7 +26,7 @@ use axum::{
     Json, Router,
 };
 use cases::Cases;
-use chain::{ChainReader, ChainWriter, Identity, ObjectView, ProvisionSpec, WriteSpec};
+use chain::{seal, ChainReader, ChainWriter, Identity, ObjectView, ProvisionSpec, WriteSpec};
 use config::Config;
 use llm::{CaseFile, Ruler};
 use serde::Deserialize;
@@ -556,32 +556,6 @@ fn party_role<'a>(proposal: &'a serde_json::Value, who: &str) -> &'a str {
     }
 }
 
-/// The fraction of the price the ruling awards to `role` (0..1).
-fn share_for(ruling: &llm::Ruling, role: &str) -> f64 {
-    let payee = match ruling.outcome.as_str() {
-        "payee" => 1.0,
-        "payer" => 0.0,
-        _ => {
-            let (a, b) = ruling
-                .split
-                .as_ref()
-                .map(|s| {
-                    (
-                        browserid_core::device::parse_money_minor(&s.payee).unwrap_or(0) as f64,
-                        browserid_core::device::parse_money_minor(&s.payer).unwrap_or(0) as f64,
-                    )
-                })
-                .unwrap_or((0.0, 0.0));
-            if a + b > 0.0 { a / (a + b) } else { 0.5 }
-        }
-    };
-    match role {
-        "payee" => payee,
-        "payer" => 1.0 - payee,
-        _ => 0.5,
-    }
-}
-
 /// Rule on a case that has come due. One ruling at a time per agreement; a
 /// failure is kept on the case and tried again later.
 async fn rule(app: &App, id: &str, due: Due) {
@@ -622,11 +596,20 @@ async fn rule_inner(app: &App, id: &str, due: Due) -> anyhow::Result<()> {
     let other = due.agreement.other_party(&due.disputed_by).to_string();
     let other_opened_its_own = opened.iter().any(|o| o["by"].as_str() == Some(other.as_str()));
 
-    // The ruling: kept as soon as the model has given it, so that a write
-    // that fails is retried with the same ruling.
-    let ruling_v = match case.ruling.clone() {
+    // The ruling entry: kept as soon as the model has ruled and the ruling
+    // is sealed, so that a write that fails is retried with the same entry.
+    // What is kept is what goes on the record: the reasons and amounts are
+    // in it only sealed.
+    let entry = match case.ruling.clone().filter(chain::ruling::is_sealed) {
         Some(v) => v,
+        // Nothing kept, or a ruling kept in the clear by a build from before
+        // rulings were sealed and never posted: rule (again), sealed.
         None => {
+            // The paymaster has to be able to read what to send where: no
+            // sealing key in its listing, no ruling (tried again later).
+            let paymaster_key = record::paymaster_sealing_key(app.reader.as_ref(), &due.agreement.paymaster)
+                .await?
+                .with_context(|| format!("{} lists no sealing key, so a ruling cannot be sealed to it", due.agreement.paymaster))?;
             // Evidence goes to the model in the record's ORDER. `block` gives
             // the order and nothing else; `time` is when the record included
             // the entry, the only time here no party controls and what a
@@ -649,30 +632,37 @@ async fn rule_inner(app: &App, id: &str, due: Due) -> anyhow::Result<()> {
             };
             let raw = app.ruler.rule(&file).await?;
             let ruling = llm::validate(&raw, id, &due.terms)?;
-            let mut v = serde_json::to_value(&ruling)?;
-            v["considered"] = json!({ "through": due.through, "opened": opened_hashes });
+            // The sealed plaintext: the validated ruling and a salt, so the
+            // commitment on the record cannot be guessed at.
+            let mut plain = serde_json::to_value(&ruling)?;
+            let mut salt = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
+            plain["salt"] = json!(base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, salt));
+            // The parties' copy is sealed to a key derived from the private
+            // terms both hold. A public proposal's terms are on the record,
+            // so nothing derived from them is private: it gets no such copy.
+            let parties = if due.agreement.public() { None } else { chain::ruling::parties_key(id, &due.terms) };
+            let considered = json!({ "through": due.through, "opened": opened_hashes });
+            let v = chain::ruling::compose(&plain, &considered, parties.as_ref(), &paymaster_key)?;
             app.cases.keep_ruling(id, &v)?;
             v
         }
     };
-    let ruling: llm::Ruling = serde_json::from_value(ruling_v.clone())?;
+    let outcome = entry["outcome"].as_str().context("the kept ruling has no outcome")?.to_string();
 
     // 1. The ruling on the record, under the adjudicator's own name.
-    let sub = app.actor.post(ruling_spec(id, &me, &ruling_v)?).await.context("posting the ruling")?;
+    let sub = app.actor.post(ruling_spec(id, &me, &entry)?).await.context("posting the ruling")?;
     app.cases.ruled(id, &sub)?;
-    tracing::info!(agreement = %id, outcome = %ruling.outcome, "ruled");
+    tracing::info!(agreement = %id, %outcome, "ruled");
 
-    // 2. Attestations on both parties, with the reputation-bearing facts the
-    //    ruling established (draft 2026-09-16): each party's share of the
-    //    price, whether it was late, whether performance was partial, and
-    //    whether the disputed party answered and opened what it committed to.
+    // 2. Attestations on both parties: the public outcome, and whether the
+    //    disputed party answered and opened what it committed to. Nothing
+    //    from the sealed part (no share of the price, no findings).
     let responded = due.response.is_some();
     for p in [&due.agreement.proposer, &due.agreement.acceptor] {
         let role = party_role(&due.agreement.proposal, p);
         let value = json!({
-            "contract": id, "outcome": ruling.outcome, "role": role,
-            "share": format!("{:.4}", share_for(&ruling, role)),
-            "late": ruling.late_party == role, "partial": ruling.partial,
+            "contract": id, "outcome": outcome, "role": role,
             "disputed_by": due.disputed_by,
             "responded": if p != &due.disputed_by { responded } else { true },
             "reveals_matched": if p != &due.disputed_by { other_opened_its_own } else { true },
@@ -722,7 +712,9 @@ async fn follow_up_ruling(app: &App, id: &str) -> anyhow::Result<bool> {
         }
         Some(_) => Ok(false),
         None => {
-            if let (Some(ruling), Some(at)) = (&case.ruling, case.ruling_posted_at) {
+            // Only ever a sealed entry: a ruling kept in the clear by an
+            // older build is not put on the record now.
+            if let (Some(ruling), Some(at)) = (case.ruling.as_ref().filter(|r| chain::ruling::is_sealed(r)), case.ruling_posted_at) {
                 if cases::now() - at > REPOST_AFTER_SECS {
                     let sub = app.actor.post(ruling_spec(id, &me, ruling)?).await.context("posting the ruling again")?;
                     app.cases.ruling_reposted(id, &sub)?;

@@ -450,7 +450,7 @@ async fn contribution(State(app): State<App>) -> Response {
     }
 }
 
-/// The scorecard (`browserid-pay-reputation-v1`): one indexer's signed view
+/// The scorecard (`browserid-pay-reputation-v2`): one indexer's signed view
 /// of a subject — an agent identity, or a controlling account (its agents'
 /// agreements pooled). See reputation.rs and the README.
 async fn reputation(State(app): State<App>, Query(q): Query<SubjectQ>) -> Response {

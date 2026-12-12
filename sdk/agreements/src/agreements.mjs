@@ -8,6 +8,7 @@ import { randomBytes, createHash } from "node:crypto";
 import { canonicalize, commitment, sha256hex, termsParts, termsCommitment, agreementId, isAgreementId } from "./jcs.mjs";
 import { buildEnvelope, chainKey } from "./envelope.mjs";
 import { seal } from "./seal.mjs";
+import { isSealedRuling, publicRuling, rulingKey, openRuling } from "./ruling.mjs";
 import { scopeEntryEq } from "@browserid-ng/agent";
 import { DaemonChain, DEFAULTS, presentationRecords } from "./chain.mjs";
 
@@ -1062,6 +1063,13 @@ export class Agreements {
    * `committed`) → `delivered` → `acknowledged` (payout owed) or `disputed`
    * → `ruled` (payout owed) → `settled` (the paymaster wrote `settled`;
    * `outcome` says how). Only `settled` is final.
+   *
+   * `ruling` is the adjudicator's entry as this agent can read it. Its public
+   * part (`v`, `id`, `outcome`, `considered`) is there for anyone. A party
+   * that holds the terms also gets the sealed part opened and checked
+   * against the commitment: `unsealed: true` with `reasoning`, `split` (the
+   * amounts, on a split), `fee`, `late_party`, `partial`. Anyone else gets
+   * `unsealed: false` and `why`.
    */
   async status(id) {
     const proposal = await this.#readProposal(id);
@@ -1117,7 +1125,7 @@ export class Agreements {
       id, stage, outcome: settled?.payload?.outcome ?? null,
       proposal: p, acceptance: acceptance?.payload || null,
       committed: committed?.payload || null, settled: settled?.payload || null,
-      opened: opened?.payload || null, ruling: ruling?.payload || null,
+      opened: opened?.payload || null, ruling: ruling ? this.#rulingView(id, p, ruling.payload) : null,
       adjudicator,
       evidence: evidence.map((e) => ({ ...e.payload, agreement: e.payload?.id, id: e.id, time: e.time ?? null })),
       dispute,
@@ -1125,6 +1133,28 @@ export class Agreements {
   }
 
   // ---- helpers -------------------------------------------------------------------
+
+  /**
+   * A ruling entry as I may read it. A `v: 1` ruling was written in the clear
+   * and is returned as it is. A sealed one gives its public part to anyone;
+   * its reasons and amounts only to a party, opened with the key derived from
+   * the terms this agent holds and checked against the commitment.
+   */
+  #rulingView(id, p, entry) {
+    if (!isSealedRuling(entry)) return entry;
+    const view = { ...publicRuling(entry), commitment: entry.sealed?.commitment ?? null };
+    const closed = (why) => ({ ...view, unsealed: false, why });
+    if (![p.parties?.proposer, p.parties?.acceptor].includes(this.email)) return closed("not_a_party");
+    // A public proposal's salt is on the record, so no key derived from it
+    // is private: its ruling carries no copy for the parties.
+    if (p.mode === "public") return closed("public_proposal");
+    const key = rulingKey(id, this.terms.get(id)?.terms);
+    if (!key) return closed("no_terms");
+    try {
+      const { split, fee, reasoning, late_party, partial } = openRuling(entry, id, "parties", key.secretKey);
+      return { ...view, unsealed: true, ...(split ? { split } : {}), fee, reasoning, late_party, partial };
+    } catch (e) { return closed(e.code || "ruling_unreadable"); }
+  }
 
   async #proposal(id) {
     const st = this.terms.get(id);

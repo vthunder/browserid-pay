@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { open, canonicalize, writerPath, evidencePath } from "../index.mjs";
-import { fakeWorld, PAYMASTER, JUDGE } from "./fakes.mjs";
+import { open, canonicalize, writerPath, evidencePath, openRuling, rulingKey, sealRuling, generateSealingKey, Agreements } from "../index.mjs";
+import { fakeWorld, FakeAgent, PAYMASTER, JUDGE } from "./fakes.mjs";
 
 const TERMS = {
   title: "Summarize 10 papers",
@@ -64,6 +64,7 @@ test("dispute → material → opened → response → ruling → settled, with 
     assert.ok(st.ruling.considered.through > 0);
     assert.deepEqual(st.settled, { v: 1, id: p.id, outcome: "ruled" });
     assert.deepEqual(await (await fetch(`${w.paymaster.origin}/api/agreements/${p.id}`)).json(), { id: p.id, state: "settled", outcome: "ruled" });
+    assert.deepEqual(w.paymaster.agreements.get(p.id).paid, { payee: "30.00", payer: "20.00" }, "the paymaster paid from its own sealed copy");
     // Retrying either call writes nothing new.
     assert.equal((await w.alice.sdk.dispute(p.id)).reused, true);
     assert.equal((await w.bob.sdk.respond(p.id)).reused, true);
@@ -173,5 +174,124 @@ test("a replacement adjudicator: both parties' entries, a look, and the new one 
     assert.equal((await w.chain.get(writerPath(p.id, "judge2@dsp.fyi"), "ruling")).author, "judge2@dsp.fyi");
     assert.equal(await w.chain.get(writerPath(p.id, JUDGE), "ruling"), null);
     void d;
+  } finally { await w.close(); }
+});
+
+// ---- a ruling's reasons and amounts are sealed ---------------------------------
+
+/** Dispute and rule one agreement; returns the proposal. */
+async function ruled(w, o = {}) {
+  const p = await committed(w, o);
+  await w.bob.sdk.deliver(p.id, { content: { summaries: ["five of ten"] } });
+  await w.alice.sdk.dispute(p.id, { note: "only half delivered" });
+  await w.bob.sdk.respond(p.id, { note: "five were delivered", reveal: true });
+  return p;
+}
+
+/** An agent that is no party to anything, reading the same record. */
+function stranger(w) {
+  return new Agreements({ agent: new FakeAgent("carol@z.test"), chain: w.chain, index: "http://127.0.0.1:1" });
+}
+
+test("a ruling on the record says who won; a party opens the reasons and amounts, a non-party cannot", async () => {
+  const w = await fakeWorld();
+  try {
+    const p = await ruled(w);
+    // On the record: the public part and the sealed part, nothing in the clear.
+    const entry = (await w.chain.get(writerPath(p.id, JUDGE), "ruling")).payload;
+    assert.deepEqual(Object.keys(entry).sort(), ["considered", "id", "outcome", "sealed", "v"]);
+    assert.deepEqual([entry.v, entry.id, entry.outcome], [2, p.id, "split"]);
+    assert.deepEqual(Object.keys(entry.sealed).sort(), ["commitment", "parties", "paymaster", "paymaster_key", "scheme"]);
+    for (const secret of ["Half was delivered", "30.00", "20.00", "reasoning", "late_party"]) {
+      assert.ok(!JSON.stringify(entry).includes(secret), `${secret} is in the clear`);
+    }
+
+    // Each party reads the ruling through `status`, as before, opened.
+    for (const side of [w.alice, w.bob]) {
+      const r = (await side.sdk.status(p.id)).ruling;
+      assert.deepEqual(r, {
+        v: 2, id: p.id, outcome: "split", considered: entry.considered, commitment: entry.sealed.commitment,
+        unsealed: true, split: { payee: "30.00", payer: "20.00" }, fee: "escrow", reasoning: "Half was delivered.", late_party: "none", partial: true,
+      });
+    }
+    // A non-party gets the public part and no more.
+    const pub = (await stranger(w).status(p.id)).ruling;
+    assert.deepEqual(pub, { v: 2, id: p.id, outcome: "split", considered: entry.considered, commitment: entry.sealed.commitment, unsealed: false, why: "not_a_party" });
+    // A party that no longer holds the terms cannot open it either.
+    const forgetful = new Agreements({ agent: w.bob.agent, chain: w.chain, index: "http://127.0.0.1:1" });
+    assert.deepEqual([(await forgetful.status(p.id)).ruling.unsealed, (await forgetful.status(p.id)).ruling.why], [false, "no_terms"]);
+
+    // The paymaster's copy says the same thing; nobody else's key opens either.
+    const forPaymaster = openRuling(entry, p.id, "paymaster", w.paymaster.key.secretKey);
+    const forParties = openRuling(entry, p.id, "parties", rulingKey(p.id, p.terms).secretKey);
+    assert.deepEqual(forPaymaster, forParties);
+    assert.equal(forParties.salt.length, 43);
+    for (const key of [w.judge.key.secretKey, generateSealingKey().secretKey, rulingKey(p.id, { salt: "guess" }).secretKey]) {
+      for (const copy of ["parties", "paymaster"]) assert.throws(() => openRuling(entry, p.id, copy, key), { code: "ruling_unreadable" });
+    }
+  } finally { await w.close(); }
+});
+
+test("a party is not shown a copy that differs from the commitment", async () => {
+  const w = await fakeWorld();
+  try {
+    // The adjudicator tells the parties one thing and the paymaster another.
+    w.judge.spoil = (entry, { plain, partiesKey }) => {
+      const other = sealRuling({ ...plain, split: { payee: "45.00", payer: "5.00" } }, entry.considered, { partiesKey, paymasterKey: w.paymaster.key.publicKey });
+      return { ...entry, sealed: { ...entry.sealed, parties: other.sealed.parties } };
+    };
+    const p = await ruled(w);
+    const r = (await w.bob.sdk.status(p.id)).ruling;
+    assert.deepEqual([r.outcome, r.unsealed, r.why, r.split], ["split", false, "ruling_commitment_mismatch", undefined]);
+  } finally { await w.close(); }
+});
+
+test("a sealed ruling that contradicts its public outcome, or does not add up, is refused where both parties can see", async () => {
+  const spoilt = {
+    ruling_contradiction: (entry) => ({ ...entry, outcome: "payee" }),
+    ruling_does_not_add_up: (entry, { plain, partiesKey, paymasterKey }) => sealRuling({ ...plain, split: { payee: "30.00", payer: "30.00" } }, entry.considered, { partiesKey, paymasterKey }),
+    ruling_unreadable: (entry, { plain, partiesKey }) => sealRuling(plain, entry.considered, { partiesKey, paymasterKey: generateSealingKey().publicKey }),
+  };
+  for (const [code, spoil] of Object.entries(spoilt)) {
+    const w = await fakeWorld();
+    try {
+      w.judge.spoil = spoil;
+      const p = await ruled(w);
+      // No money moved: the agreement is ruled on the record and not settled.
+      const st = await w.alice.sdk.status(p.id);
+      assert.deepEqual([st.stage, st.settled], ["ruled", null], code);
+      assert.equal(w.paymaster.agreements.get(p.id).paid, undefined, code);
+      // Either party who tells the paymaster to look is told why; so is anyone who asks.
+      w.chain.advance(61);
+      const looked = await w.bob.sdk.look(p.id);
+      assert.deepEqual([looked.asked, looked.result], ["paymaster", { state: "disputed", refused: code }], code);
+      assert.deepEqual(await (await fetch(`${w.paymaster.origin}/api/agreements/${p.id}`)).json(), { id: p.id, state: "disputed", outcome: null, refused: code });
+    } finally { await w.close(); }
+  }
+});
+
+test("a public proposal's ruling is sealed to the paymaster only; a ruling from before sealing is read as it is", async () => {
+  const w = await fakeWorld();
+  try {
+    const p = await committed(w, { mode: "public" });
+    await w.bob.sdk.dispute(p.id);
+    w.chain.advance(301);
+    await w.alice.sdk.look(p.id);
+    const st = await w.alice.sdk.status(p.id);
+    assert.equal(st.stage, "settled");
+    assert.deepEqual([st.ruling.outcome, st.ruling.unsealed, st.ruling.why], ["split", false, "public_proposal"]);
+    const entry = (await w.chain.get(writerPath(p.id, JUDGE), "ruling")).payload;
+    assert.equal(entry.sealed.parties, undefined, "the salt is public, so a key derived from it would be too");
+    assert.equal(openRuling(entry, p.id, "paymaster", w.paymaster.key.secretKey).reasoning, "Half was delivered.");
+
+    // A v1 ruling already on a record, in the clear: nothing is hidden or changed.
+    const old = await committed(w, { salt: "old" });
+    await w.alice.sdk.dispute(old.id);
+    const v1 = { v: 1, id: old.id, outcome: "split", split: { payee: "30.00", payer: "20.00" }, fee: "escrow", reasoning: "Half was delivered.", considered: { through: 1, opened: [] } };
+    w.chain.put(writerPath(old.id, JUDGE), "ruling", v1, JUDGE);
+    assert.deepEqual((await w.bob.sdk.status(old.id)).ruling, v1);
+    assert.deepEqual((await stranger(w).status(old.id)).ruling, v1);
+    await w.bob.sdk.look(old.id);
+    assert.deepEqual(w.paymaster.agreements.get(old.id).paid, { payee: "30.00", payer: "20.00" });
   } finally { await w.close(); }
 });

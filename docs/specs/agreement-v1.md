@@ -69,8 +69,11 @@ look. The paymaster pays and writes `settled` (`acknowledged`).
    then writes `response`, and tells the adjudicator to look. Material
    goes first: a confirmed response lets the adjudicator rule.
 4. The adjudicator writes `ruling` when the response is confirmed or the
-   window has passed, then tells the paymaster to look.
-5. The paymaster pays as ruled and writes `settled` (`ruled`).
+   window has passed, then tells the paymaster to look. On the record the
+   ruling says only who won; its reasons and amounts are sealed to the two
+   parties and the paymaster.
+5. The paymaster opens its copy, checks it, pays as ruled and writes
+   `settled` (`ruled`). Each party opens its own copy to read why.
 
 **6. Replacing an adjudicator that does not rule.** Each party writes a
 `replace_adjudicator` entry naming the same identity. Once the record's time
@@ -169,7 +172,9 @@ ChaCha20-Poly1305(key, nonce = 12 zero bytes, aad = kct, plaintext) ‖ 16-byte
 tag; `sealed` = base64url(kct ‖ ct). Single-use key, so the fixed nonce is
 safe; the sender is anonymous. The plaintext is JSON: `{ "terms": <terms> }`
 or `{ "content": <string or JSON> }`. Reference:
-`sdk/agreements/src/seal.mjs` (seal), `crates/judge/src/seal.rs` (unseal).
+`sdk/agreements/src/seal.mjs`, `crates/chain/src/seal.rs`. A ruling's sealed
+part uses the same scheme (see `ruling`). A sealing key's id is
+`"sha256:" + hex(sha256(raw key))`.
 
 ## Proposal — `ID: proposal`, `Content-Schema: agreement.proposal.v1` (by the proposer)
 
@@ -241,20 +246,57 @@ lateness).
 - `opened` `{ v, id, window_secs }`: the case is open. The response deadline
   is this entry's own record time + `window_secs`; nobody writes the deadline
   itself.
-- `ruling`:
+- `ruling` (`v: 2`, since 2026-12-12). Public: who won, and what was looked
+  at. `split` means the price was divided; how is not public.
 
 ```json
-{ "v": 1, "id": "agr_…", "outcome": "payee" | "payer" | "split",
-  "split": { "payee": "30.00", "payer": "20.00" },   // outcome "split" only; sums to the price
-  "fee": "escrow",                                  // who bears the adjudicator's fee: "escrow" (default: from the committed fee, which the payer funded) | "payer" (same) | "payee" (taken from the payee's share, returned to the payer)
-  "reasoning": "… (unverified prose)",
-  "late_party": "payee" | "payer" | "none", "partial": false,
-  "considered": { "through": 1765500000, "opened": ["sha256:…"] } }
+{ "v": 2, "id": "agr_…", "outcome": "payee" | "payer" | "split",
+  "considered": { "through": 1765500000, "opened": ["sha256:…"] },
+  "sealed": { "scheme": "sealed-mlkem768-v1",
+              "commitment": "sha256:…",        // hex(sha256(plaintext bytes))
+              "parties": "<sealed>",           // absent on a public proposal
+              "paymaster": "<sealed>",
+              "paymaster_key": "sha256:…" } }  // id of the key it was sealed to
 ```
 
 `considered.through` is the record time it read up to; `considered.opened`
 the commitments whose content it was sent. A commitment nobody opened counts
 as not delivered.
+
+Both sealed copies hold the same plaintext bytes, canonical JSON:
+
+```json
+{ "v": 2, "id": "agr_…", "salt": "<32 bytes base64url>",
+  "outcome": "payee" | "payer" | "split",
+  "split": { "payee": "30.00", "payer": "20.00" },  // "split" only; both above zero; sums to the price
+  "fee": "escrow",            // who bears the adjudicator's fee: "escrow" (default: from the committed fee, which the payer funded) | "payer" (same) | "payee" (taken from the payee's share, returned to the payer)
+  "reasoning": "… (unverified prose)",
+  "late_party": "payee" | "payer" | "none", "partial": false }
+```
+
+| Copy | Sealed to | Who opens it |
+|---|---|---|
+| `parties` | the ML-KEM-768 key whose 64-byte seed is HKDF-SHA256(ikm = the terms' `salt`, salt = the agreement id, info = `"agreement.v1 ruling seal"`) | whoever holds the private terms: the two agents (and whoever they show them to) |
+| `paymaster` | `sealing_key` in the listing of the paymaster the proposal names | that paymaster |
+
+A reader opens its copy and accepts it only if all hold; the paymaster
+otherwise moves no money (see "look"):
+
+| # | Check | `refused` |
+|---|---|---|
+| 1 | The copy exists, names this scheme and (paymaster) this key, and opens. | `ruling_unreadable` |
+| 2 | sha256 of the opened bytes is `sealed.commitment`: every reader was told the same. | `ruling_commitment_mismatch` |
+| 3 | The plaintext's `id` and `outcome` are the entry's; `split` is there, both sides above zero, exactly when the outcome is `split`. | `ruling_contradiction` |
+| 4 | (paymaster) The split adds up to the price it holds. | `ruling_does_not_add_up` |
+
+A public proposal's terms, salt included, are on the record, so its ruling
+has no `parties` copy: the parties see the outcome and what they are paid.
+
+A `v: 1` ruling (before 2026-12-12) carries `split`, `fee`, `reasoning`,
+`late_party` and `partial` in the clear beside `outcome` and `considered`.
+It stays as written and is read as it is; none is written any more. An
+entry with `v >= 2` or a `sealed` member is read as sealed, and any such
+clear member in it is ignored.
 
 ## Timing
 
@@ -280,7 +322,9 @@ A listing on the record, `Path: /providers/paymasters/<identity>/` or
 ```json
 { "v": 1, "identity": "paymaster@dsp.fyi", "name": "Paymaster", "origin": "https://pay.dsp.fyi",
   "fee": { "amount": "0.50", "currency": "USD" }, "currencies": ["USD"],
-  "ruling_window_secs": 21600, "conformance": "browserid-pay-paymaster-v2" }
+  "ruling_window_secs": 21600,
+  "sealing_key": "<ML-KEM-768 key, base64url>", "sealing_scheme": "sealed-mlkem768-v1",
+  "conformance": "browserid-pay-paymaster-v2" }
 
 { "v": 1, "identity": "judge@dsp.fyi", "origin": "https://judge.dsp.fyi",
   "price": { "amount": "5.00", "currency": "USD" },
@@ -295,6 +339,11 @@ and uses the service only if `identity` and `origin` agree in both. Always
 identity → listing → origin, never the reverse. A reader that only needs to
 know who wrote an entry needs no fetch: the agreement names both services by
 identity.
+
+A service has one current `sealing_key`. It rotates by listing a new one. A
+ruling names the key it was sealed to (`paymaster_key`); the paymaster
+refuses one sealed to a key it no longer holds, so it rotates when no
+ruling is waiting to be settled.
 
 ## The grant
 
@@ -369,8 +418,8 @@ Then it writes `committed` and answers. A repeat call for the same agreement
 returns the first result and charges nothing. How long a deal may run, with
 whom, and at what reputation are the manager's business, not checked here.
 
-`POST /api/agreements/<id>/look` (no body, no sign-in) → `200 { state }`; an
-id it has not committed → `404`, without reading the record. Otherwise it
+`POST /api/agreements/<id>/look` (no body, no sign-in) → `200 { state, refused? }`;
+an id it has not committed → `404`, without reading the record. Otherwise it
 reads the agreement and acts, in record order:
 
 - an `acknowledgement` (`ok` not false) by the payer's agent → pay the
@@ -380,8 +429,11 @@ reads the agreement and acts, in record order:
 - a `dispute` by either party's agent → state `disputed`; the entry's record
   time is the dispute time.
 - a `ruling` by the adjudicator the agreement currently names, later in
-  record order than a party's `dispute` → pay as ruled; `settled` with
-  `ruled`.
+  record order than a party's `dispute` → open its copy, check it (see
+  `ruling`), pay as ruled; `settled` with `ruled`. A ruling that fails a
+  check moves no money: the state stays `disputed` and `refused` names the
+  check, here and on `GET`, until the adjudicator writes one that passes.
+  A refused ruling counts as no ruling for the next step.
 - both parties' `replace_adjudicator` entries naming the same identity, the
   record's time past dispute time + `ruling_window_secs`, and no ruling →
   the `adjudicator` entry, provided the new one has an account that can be
@@ -389,8 +441,8 @@ reads the agreement and acts, in record order:
 
 After settling it writes `settled` and its attestations.
 
-`GET /api/agreements/<id>` → `200 { id, state, outcome }`. Public; nothing
-else is shown.
+`GET /api/agreements/<id>` → `200 { id, state, outcome, refused? }`. Public;
+nothing else is shown. `outcome` is as coarse as `settled`: no amounts.
 
 ## Adjudicator routes
 
@@ -419,8 +471,9 @@ Looking at an agreement:
   is confirmed or the record's time is past `opened.time + window_secs`. Its
   own timer rechecks its open cases. Matched material is read as the
   delivered content.
-- After writing `ruling` it resolves the paymaster's origin from the
-  paymaster's listing, calls `POST <origin>/api/agreements/<id>/look`, and
+- It writes `ruling` only if the paymaster's listing carries a
+  `sealing_key`. After writing it, it resolves the paymaster's origin from
+  the same listing, calls `POST <origin>/api/agreements/<id>/look`, and
   writes its attestations.
 
 It is paid into its own account at the paymaster, which it sets up by
@@ -461,11 +514,14 @@ Reputation-bearing fields (all additive, never the amount):
 - paymaster `agreement:settled` / `agreement:disputed` value:
   `{ "contract", "outcome", "role": "payer"|"payee", "value_band": "lt10"|"10-100"|"100-1k"|"1k-10k"|"gte10k", "currency" }`.
 - adjudicator `agreement:ruled` value: `{ "contract", "outcome", "role",
-  "share": "<0..1, 4 decimals>" (this subject's share of the price),
-  "late": bool, "partial": bool, "disputed_by", "responded": bool,
-  "reveals_matched": bool }` — the last two describe the disputed party; they
-  are `true` on the disputer's own record.
+  "disputed_by", "responded": bool, "reveals_matched": bool }` — the last
+  two describe the disputed party; they are `true` on the disputer's own
+  record. Nothing from the ruling's sealed part (before 2026-12-12 also
+  `share`, `late`, `partial`; no longer written, no longer read).
 
 Scores are never on the record: an indexer computes a scorecard from these
 (`GET https://index.dsp.fyi/v1/reputation?subject=…`, formula
-`browserid-pay-reputation-v1`, signed by the indexer) — one indexer's view.
+`browserid-pay-reputation-v2`, signed by the indexer) — one indexer's view.
+Of a ruling it reads and serves only `v`, `id`, `outcome` and `considered`:
+`payee` or `payer` counts for one side and against the other, `split` for
+neither.

@@ -7,6 +7,9 @@ use browserid_core::device::parse_money_minor;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+/// A validated ruling: with a salt added, the plaintext that is sealed to
+/// the parties and the paymaster. Only `outcome` goes on the record in the
+/// clear.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Ruling {
     pub v: u8,
@@ -99,6 +102,7 @@ pub fn validate(raw: &Value, contract_id: &str, terms: &Value) -> Result<Ruling>
         Value::Bool(b) => *b,
         _ => bail!("ruling: partial must be a boolean"),
     };
+    let mut outcome = outcome;
     let split = if outcome == "split" {
         let s = &raw["split"];
         let payee = s["payee"].as_str().context("ruling: split.payee")?.to_string();
@@ -112,11 +116,21 @@ pub fn validate(raw: &Value, contract_id: &str, terms: &Value) -> Result<Ruling>
         if a + b != p {
             bail!("ruling: split {payee} + {payer} != price {price}");
         }
-        Some(Split { payee, payer })
+        // The outcome is all the record says in public, so it has to be
+        // true: a "split" that gives one side everything is that side's win.
+        if b == 0 {
+            outcome = "payee".into();
+            None
+        } else if a == 0 {
+            outcome = "payer".into();
+            None
+        } else {
+            Some(Split { payee, payer })
+        }
     } else {
         None
     };
-    Ok(Ruling { v: 1, id: contract_id.to_string(), outcome, split, fee, reasoning: reasoning.chars().take(4000).collect(), late_party, partial })
+    Ok(Ruling { v: chain::ruling::VERSION as u8, id: contract_id.to_string(), outcome, split, fee, reasoning: reasoning.chars().take(4000).collect(), late_party, partial })
 }
 
 /// Dev/demo ruler: returns a fixed JSON ruling (`JUDGE_FAKE_RULING`), so the
@@ -160,7 +174,7 @@ something. Decide who the escrowed \
 price goes to: \"payee\" (the performer delivered as agreed), \"payer\" (delivery failed or was not shown \
 as the terms require), or \"split\" with exact amounts summing to the price when the terms themselves \
 support partial performance. The adjudicator fee is normally taken from escrow (\"escrow\"). \
-Also report two facts the record supports (they feed the parties' reputation): \"late_party\" — which party \
+Also report two facts the record supports (the parties are told them with your reasoning): \"late_party\" — which party \
 missed a deadline in the terms after sliding for dependencies (\"payee\", \"payer\", or \"none\"), and \"partial\" — \
 true when the performance proven was some but not all of what the terms required. \
 Respond with ONLY a JSON object: {\"outcome\": \"payee\"|\"payer\"|\"split\", \"split\"?: {\"payee\": \"<amount>\", \
@@ -317,6 +331,12 @@ mod tests {
         assert_eq!(s.fee, "escrow");
         assert_eq!(s.split.unwrap().payer, "20.00");
         assert!(validate(&json!({ "outcome": "split", "split": { "payee": "30.00", "payer": "10.00" }, "reasoning": "x" }), "a", &terms()).is_err());
+        // A split that gives one side everything is that side's win: the
+        // outcome is the only public part, so it says so.
+        for (split, outcome) in [(json!({ "payee": "50.00", "payer": "0.00" }), "payee"), (json!({ "payee": "0", "payer": "50.00" }), "payer")] {
+            let r = validate(&json!({ "outcome": "split", "split": split, "reasoning": "x" }), "a", &terms()).unwrap();
+            assert_eq!((r.outcome.as_str(), r.split, r.v), (outcome, None, 2));
+        }
         assert!(validate(&json!({ "outcome": "maybe", "reasoning": "x" }), "a", &terms()).is_err());
         assert!(validate(&json!({ "outcome": "payer", "reasoning": "" }), "a", &terms()).is_err());
         assert!(validate(&json!({ "outcome": "payer", "fee": "everyone", "reasoning": "x" }), "a", &terms()).is_err());

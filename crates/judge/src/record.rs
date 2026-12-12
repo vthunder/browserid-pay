@@ -99,11 +99,26 @@ pub fn openable(evidence: &[ObjectView]) -> impl Iterator<Item = (&ObjectView, &
     })
 }
 
+/// A paymaster's own listing, read by identity: landed, written by that
+/// identity, and naming it.
+async fn paymaster_listing(reader: &dyn ChainReader, identity: &str) -> Result<Option<Value>> {
+    let listing = reader.get_object(&chain::listing_path("paymasters", identity), chain::LISTING_ID).await?;
+    Ok(listing.filter(|o| landed(o) && o.creator == identity && o.value["identity"].as_str() == Some(identity)).map(|o| o.value))
+}
+
 /// The origin in a paymaster's listing, read by identity.
 pub async fn paymaster_origin(reader: &dyn ChainReader, identity: &str) -> Result<Option<String>> {
-    let listing = reader.get_object(&chain::listing_path("paymasters", identity), chain::LISTING_ID).await?;
-    Ok(listing
-        .filter(|o| landed(o) && o.creator == identity && o.value["identity"].as_str() == Some(identity))
-        .and_then(|o| o.value["origin"].as_str().map(|s| s.trim_end_matches('/').to_string()))
+    Ok(paymaster_listing(reader, identity)
+        .await?
+        .and_then(|l| l["origin"].as_str().map(|s| s.trim_end_matches('/').to_string()))
         .filter(|o| o.starts_with("https://") || o.starts_with("http://")))
+}
+
+/// The key a paymaster's copy of a ruling is sealed to: `sealing_key` in its
+/// listing, when the listing names the scheme this adjudicator seals with.
+pub async fn paymaster_sealing_key(reader: &dyn ChainReader, identity: &str) -> Result<Option<String>> {
+    Ok(paymaster_listing(reader, identity)
+        .await?
+        .filter(|l| l["sealing_scheme"].as_str() == Some(chain::seal::SCHEME))
+        .and_then(|l| l["sealing_key"].as_str().map(String::from)))
 }

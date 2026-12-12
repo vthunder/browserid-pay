@@ -35,8 +35,12 @@ struct FakeChain {
 }
 
 impl FakeChain {
+    /// A record that already holds the paymaster's listing with its sealing
+    /// key (and no origin: nobody is called unless a test lists one).
     fn new() -> Arc<Self> {
-        Arc::new(Self { objects: Mutex::new(HashMap::new()), time: Mutex::new(T0) })
+        let path = chain::listing_path("paymasters", PAYMASTER);
+        let listing = view(&path, "listing", PAYMASTER, paymaster_listing(""), Some((1, T0)));
+        Arc::new(Self { objects: Mutex::new(HashMap::from([((path, "listing".to_string()), listing)])), time: Mutex::new(T0) })
     }
     fn now(&self) -> i64 {
         *self.time.lock().unwrap()
@@ -236,13 +240,7 @@ async fn open_case(ruling: Value) -> (Arc<FakeChain>, App, Arc<FakeRuler>, Deal)
 }
 
 #[test]
-fn shares_and_roles_from_a_ruling() {
-    let split = llm::Ruling { v: 1, id: "a".into(), outcome: "split".into(), split: Some(llm::Split { payee: "30.00".into(), payer: "20.00".into() }), fee: "escrow".into(), reasoning: "x".into(), late_party: "payee".into(), partial: true };
-    assert!((share_for(&split, "payee") - 0.6).abs() < 1e-9);
-    assert!((share_for(&split, "payer") - 0.4).abs() < 1e-9);
-    let payee = llm::Ruling { outcome: "payee".into(), split: None, late_party: "none".into(), partial: false, ..split.clone() };
-    assert_eq!(share_for(&payee, "payee"), 1.0);
-    assert_eq!(share_for(&payee, "payer"), 0.0);
+fn roles_from_a_proposal() {
     let p = json!({ "roles": { "payer": "a@x", "payee": "b@y" } });
     assert_eq!(party_role(&p, "a@x"), "payer");
     assert_eq!(party_role(&p, "b@y"), "payee");
@@ -469,8 +467,11 @@ async fn it_rules_on_the_other_partys_confirmed_response() {
     assert_eq!(ruling.creator, JUDGE);
     assert_eq!(ruling.value["id"], d.id);
     assert_eq!(ruling.value["outcome"], "payee");
-    assert_eq!(ruling.value["fee"], "escrow");
     assert_eq!(ruling.value["considered"], json!({ "through": through, "opened": [hash] }));
+    // The reasons are sealed: a party opens them with the terms it holds.
+    assert!(ruling.value.get("reasoning").is_none() && ruling.value.get("fee").is_none());
+    let plain = opened_by_a_party(&d, &ruling.value).unwrap();
+    assert_eq!((plain["reasoning"].as_str(), plain["fee"].as_str()), (Some("opened content matches the terms"), Some("escrow")));
 
     // The model was given the opened content as the delivery, and the response.
     let seen = ruler.seen();
@@ -484,9 +485,9 @@ async fn it_rules_on_the_other_partys_confirmed_response() {
 
     // Both parties are attested.
     let b = chain.attestation(B);
-    assert_eq!((b["role"].as_str(), b["share"].as_str(), b["responded"].as_bool(), b["reveals_matched"].as_bool()), (Some("payee"), Some("1.0000"), Some(true), Some(true)));
+    assert_eq!(b, json!({ "contract": d.id, "outcome": "payee", "role": "payee", "disputed_by": A, "responded": true, "reveals_matched": true }));
     let a = chain.attestation(A);
-    assert_eq!((a["role"].as_str(), a["share"].as_str(), a["disputed_by"].as_str()), (Some("payer"), Some("0.0000"), Some(A)));
+    assert_eq!((a["role"].as_str(), a["outcome"].as_str(), a["disputed_by"].as_str()), (Some("payer"), Some("payee"), Some(A)));
 
     // A ruled case stays ruled: more looks and more material change nothing.
     let entries = chain.count();
@@ -676,9 +677,133 @@ impl Stub {
     }
 }
 
+/// The paymaster's sealing key, as its listing publishes it.
+fn paymaster_seal() -> seal::SealKey {
+    seal::SealKey::from_secret([4u8; 64])
+}
+
 fn paymaster_listing(origin: &str) -> Value {
     json!({ "v": 1, "identity": PAYMASTER, "origin": origin, "fee": { "amount": "0.50", "currency": "USD" },
-        "currencies": ["USD"], "ruling_window_secs": 21600, "conformance": "browserid-pay-paymaster-v2" })
+        "currencies": ["USD"], "ruling_window_secs": 21600,
+        "sealing_key": paymaster_seal().public_b64(), "sealing_scheme": "sealed-mlkem768-v1",
+        "conformance": "browserid-pay-paymaster-v2" })
+}
+
+/// A ruling entry as a party opens it: with the key derived from the terms.
+fn opened_by_a_party(d: &Deal, entry: &Value) -> Result<Value, chain::ruling::Refused> {
+    chain::ruling::open(entry, &d.id, chain::ruling::Copy::Parties, &chain::ruling::parties_key(&d.id, &terms()).unwrap())
+}
+
+/// Every ruling goes on the record sealed: in public only who won and what
+/// was looked at. Both parties (who hold the terms) and the paymaster (with
+/// the key in its listing) open the same reasons and amounts; nobody else
+/// opens anything.
+#[tokio::test]
+async fn a_ruling_is_sealed_to_the_parties_and_the_paymaster() {
+    let rulings = [
+        json!({ "outcome": "payee", "fee": "escrow", "reasoning": "all ten summaries were shown", "late_party": "none", "partial": false }),
+        json!({ "outcome": "payer", "fee": "payee", "reasoning": "nothing was shown delivered", "late_party": "payee", "partial": false }),
+        json!({ "outcome": "split", "split": { "payee": "30.00", "payer": "20.00" }, "fee": "escrow", "reasoning": "six of ten were shown", "late_party": "none", "partial": true }),
+    ];
+    for model in rulings {
+        let (chain, app, _, d) = open_case(model.clone()).await;
+        chain.set_time(chain.now() + WINDOW + 1);
+        tick(&app).await;
+        let entry = chain.judges(&d, "ruling").expect("ruled").value;
+        let outcome = model["outcome"].as_str().unwrap();
+
+        // In public: the version, the id, who won, what was looked at, and
+        // the sealed part. No reasons, no amounts, no findings.
+        let mut keys: Vec<&str> = entry.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["considered", "id", "outcome", "sealed", "v"]);
+        assert_eq!((entry["v"].as_u64(), entry["id"].as_str(), entry["outcome"].as_str()), (Some(2), Some(d.id.as_str()), Some(outcome)));
+        let public = entry.to_string();
+        for secret in [model["reasoning"].as_str().unwrap(), "30.00", "20.00", "late_party", "partial"] {
+            assert!(!public.contains(secret), "{secret} is in the clear: {public}");
+        }
+        assert_eq!(entry["sealed"]["paymaster_key"], paymaster_seal().key_id(), "the ruling names the key it sealed to");
+        for party in [A, B] {
+            let att = chain.attestation(party).to_string();
+            for secret in ["share", "late", "partial", "30.00"] {
+                assert!(!att.contains(secret), "{secret} is attested in public: {att}");
+            }
+        }
+
+        // The paymaster and either party open the same plaintext, and it
+        // hashes to the commitment on the record.
+        let for_paymaster = chain::ruling::open(&entry, &d.id, chain::ruling::Copy::Paymaster, &paymaster_seal()).unwrap();
+        let for_parties = opened_by_a_party(&d, &entry).unwrap();
+        assert_eq!(for_paymaster, for_parties);
+        assert_eq!(entry["sealed"]["commitment"], chain::terms::hash(&for_parties));
+        let mut want = model.clone();
+        want["v"] = json!(2);
+        want["id"] = json!(d.id);
+        want["salt"] = for_parties["salt"].clone();
+        assert_eq!(for_parties, want);
+        assert_eq!(for_parties["salt"].as_str().unwrap().len(), 43, "32 random bytes");
+
+        // A stranger holds neither the terms nor the paymaster's key; the
+        // adjudicator's own sealing key opens neither copy.
+        let stranger = chain::ruling::parties_key(&d.id, &json!({ "salt": "guess" })).unwrap();
+        for key in [&stranger, app.seal.as_ref()] {
+            for copy in [chain::ruling::Copy::Parties, chain::ruling::Copy::Paymaster] {
+                assert_eq!(chain::ruling::open(&entry, &d.id, copy, key).unwrap_err().code, "ruling_unreadable");
+            }
+        }
+        // What the adjudicator keeps for a retry is the sealed entry itself.
+        assert_eq!(app.cases.get(&d.id).unwrap().unwrap().ruling, Some(entry));
+    }
+}
+
+/// A ruling the paymaster could not read would move no money, so none is
+/// written, and the model is not asked, until the paymaster's own listing
+/// carries a sealing key.
+#[tokio::test]
+async fn no_ruling_until_the_paymaster_lists_a_sealing_key() {
+    let (chain, app, ruler, d) = open_case(payer_wins()).await;
+    let path = chain::listing_path("paymasters", PAYMASTER);
+    let mut keyless = paymaster_listing("");
+    keyless.as_object_mut().unwrap().remove("sealing_key");
+    chain.put(&path, "listing", PAYMASTER, keyless);
+    chain.set_time(chain.now() + WINDOW + 1);
+    tick(&app).await;
+    assert!(chain.judges(&d, "ruling").is_none());
+    assert!(ruler.seen().is_empty());
+    let case = app.cases.get(&d.id).unwrap().unwrap();
+    assert_eq!(case.state, "open");
+    assert!(case.error.as_deref().unwrap().contains("sealing key"), "{:?}", case.error);
+
+    // A key in a listing somebody else wrote is not the paymaster's key.
+    let (chain, app, ruler, d) = open_case(payer_wins()).await;
+    chain.put(&path, "listing", "mallory@evil.test", paymaster_listing(""));
+    chain.set_time(chain.now() + WINDOW + 1);
+    tick(&app).await;
+    assert!(chain.judges(&d, "ruling").is_none() && ruler.seen().is_empty());
+}
+
+/// A public proposal's terms, salt included, are on the record: a key
+/// derived from them is nobody's secret. Its ruling is sealed to the
+/// paymaster only.
+#[tokio::test]
+async fn a_public_proposals_ruling_has_no_parties_copy() {
+    let chain = FakeChain::new();
+    let d = deal_with(|p| {
+        p["mode"] = json!("public");
+        p["terms"] = terms();
+        p.as_object_mut().unwrap().remove("commitment");
+    });
+    chain.put_agreement(&d);
+    chain.put_committed(&d);
+    chain.put_evidence(&d, "ev_dispute", B, "dispute", json!({}));
+    let (app, _) = app(chain.clone(), payer_wins());
+    assert_eq!(state(&app, &d.id).await, "open");
+    chain.set_time(chain.judges(&d, "opened").unwrap().time.unwrap() + WINDOW + 1);
+    tick(&app).await;
+    let entry = chain.judges(&d, "ruling").expect("ruled").value;
+    assert!(entry["sealed"].get("parties").is_none());
+    assert_eq!(opened_by_a_party(&d, &entry).unwrap_err().code, "ruling_unreadable");
+    assert_eq!(chain::ruling::open(&entry, &d.id, chain::ruling::Copy::Paymaster, &paymaster_seal()).unwrap()["reasoning"], "nothing shown delivered");
 }
 
 /// After the ruling the adjudicator tells the paymaster to look, at the
@@ -688,17 +813,20 @@ fn paymaster_listing(origin: &str) -> Value {
 async fn after_a_ruling_it_tells_the_paymaster_to_look() {
     let stub = Stub::start().await;
     let (chain, app, _, d) = open_case(payer_wins()).await;
-    // A listing for the paymaster's identity that somebody else wrote is
-    // not the paymaster's listing.
+    // The paymaster's listing gives no origin yet: nobody is called.
     let path = chain::listing_path("paymasters", PAYMASTER);
-    chain.put(&path, "listing", "mallory@evil.test", paymaster_listing(&stub.origin));
     chain.set_time(chain.now() + WINDOW + 1);
     tick(&app).await;
     assert!(chain.judges(&d, "ruling").is_some());
+    assert!(!app.cases.get(&d.id).unwrap().unwrap().told_paymaster);
+    // A listing for the paymaster's identity that somebody else wrote is
+    // not the paymaster's listing.
+    chain.put(&path, "listing", "mallory@evil.test", paymaster_listing(&stub.origin));
+    tick(&app).await;
     assert!(stub.hits().is_empty(), "nobody is called on a stranger's say-so");
     assert!(!app.cases.get(&d.id).unwrap().unwrap().told_paymaster);
 
-    // The paymaster's own listing appears: the timer follows up.
+    // The paymaster's own listing gives the origin: the timer follows up.
     chain.put(&path, "listing", PAYMASTER, paymaster_listing(&stub.origin));
     tick(&app).await;
     assert_eq!(stub.hits(), vec![format!("look {}", d.id)]);

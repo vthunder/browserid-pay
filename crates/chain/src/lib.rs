@@ -9,6 +9,8 @@ pub mod daemon;
 pub mod identity;
 pub mod listing;
 pub mod provision;
+pub mod ruling;
+pub mod seal;
 pub mod terms;
 
 pub use daemon::{ChainReader, ChainWriter, DaemonReader, DaemonWriter, LogWriter, ObjectView};

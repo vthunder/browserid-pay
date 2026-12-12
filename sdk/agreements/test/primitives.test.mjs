@@ -32,6 +32,16 @@ test("sealed-mlkem768-v1 fixed vector (shared with the judge's Rust tests)", () 
   assert.equal(open(v.sealed, v.secret).toString(), v.plaintext);
 });
 
+test("sealed ruling fixed vector (shared with the Rust services): the derived parties' key, both copies, the commitment", async () => {
+  const { rulingKey, openRuling, sealingKeyId } = await import("../index.mjs");
+  const v = JSON.parse(readFileSync(new URL("./fixtures/ruling-v2.json", import.meta.url), "utf8"));
+  const parties = rulingKey(v.id, v.terms);
+  assert.equal(parties.publicKey, v.parties_key);
+  assert.deepEqual(openRuling(v.entry, v.id, "parties", parties.secretKey), v.plain);
+  assert.deepEqual(openRuling(v.entry, v.id, "paymaster", v.paymaster_secret), v.plain);
+  assert.equal(v.entry.sealed.paymaster_key, sealingKeyId(generateSealingKey(Buffer.from(v.paymaster_secret, "base64url")).publicKey));
+});
+
 test("envelope: canonical header order, hash, signature verifies", () => {
   const kp = KeyPair.generate();
   const { wire, headers } = buildEnvelope({

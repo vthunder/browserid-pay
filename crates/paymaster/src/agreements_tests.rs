@@ -254,6 +254,8 @@ pub(crate) struct Setup {
     pub verify: Verify,
     pub chain: Arc<FakeChain>,
     pub publisher: OnRecord,
+    /// The paymaster's sealing key.
+    pub seal: chain::seal::SealKey,
 }
 
 /// Alice has 1000.00 of test credit and pays from her account; Bob, the
@@ -275,7 +277,7 @@ pub(crate) fn setup() -> Setup {
     .unwrap();
     let verify = Verify::new(&cfg).unwrap();
     let chain = Arc::new(FakeChain::default());
-    Setup { issuer, db, verify, publisher: OnRecord { chain: chain.clone(), attested: Default::default() }, chain }
+    Setup { issuer, db, verify, publisher: OnRecord { chain: chain.clone(), attested: Default::default() }, chain, seal: chain::seal::SealKey::from_secret([8u8; 64]) }
 }
 
 impl Setup {
@@ -284,7 +286,7 @@ impl Setup {
     }
     /// The same paymaster reading another record.
     fn cx_reading<'a>(&'a self, reader: &'a dyn ChainReader) -> Ctx<'a> {
-        Ctx { verify: &self.verify, db: &self.db, publisher: &self.publisher, reader, identity: ME, currency: "USD", fee_minor: 50, ruling_window_secs: WINDOW }
+        Ctx { verify: &self.verify, db: &self.db, publisher: &self.publisher, reader, identity: ME, currency: "USD", fee_minor: 50, ruling_window_secs: WINDOW, seal: &self.seal }
     }
     /// The grant Alice gave her manager: a ceiling of 1000.00 every 30 days.
     fn grant(&self) -> String {
@@ -326,6 +328,19 @@ impl Setup {
         ruling["v"] = json!(1);
         ruling["id"] = json!(id);
         self.chain.put(&record::writer_path(id, by), "ruling", by, ruling);
+    }
+    /// A sealed ruling (`v: 2`) at `by`'s own place: `plain` is what the
+    /// adjudicator decided, sealed to this paymaster's key and to the
+    /// parties'; only the outcome is in the clear.
+    fn sealed_ruling(&self, id: &str, by: &str, plain: Value) {
+        self.chain.put(&record::writer_path(id, by), "ruling", by, self.seal_ruling(id, plain));
+    }
+    fn seal_ruling(&self, id: &str, mut plain: Value) -> Value {
+        plain["v"] = json!(2);
+        plain["id"] = json!(id);
+        plain["salt"] = json!("c2FsdC1mb3ItdGhlLXJ1bGluZw");
+        let parties = chain::ruling::parties_key(id, &json!({ "salt": "the terms' salt" }));
+        chain::ruling::compose(&plain, &json!({ "through": 1, "opened": [] }), parties.as_ref(), &self.seal.public_b64()).unwrap()
     }
     async fn look(&self, id: &str) -> Agreement {
         look(&self.cx(), id).await.unwrap_or_else(|e| panic!("look: {} {:?}", e.error, e.detail))
@@ -1106,7 +1121,9 @@ async fn every_outcome_settles_with_every_fee_allocation() {
         ("split", Some(("30.00", "20.00")), "payee", 2_500, 96_900),
         ("split", Some(("30.00", "20.00")), "payer", 3_000, 96_400),
     ];
-    for (outcome, split, fee, bob, alice) in cases {
+    // A sealed ruling pays exactly as the same ruling written in the clear
+    // before 2026-12-12 did.
+    for ((outcome, split, fee, bob, alice), sealed) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
         let s = setup();
         let id = s.committed("fee").await;
         s.evidence(&id, "ev_d", BOB, "dispute");
@@ -1114,7 +1131,7 @@ async fn every_outcome_settles_with_every_fee_allocation() {
         if let Some((a, b)) = split {
             r["split"] = json!({ "payee": a, "payer": b });
         }
-        s.ruling(&id, JUDGE, r);
+        if sealed { s.sealed_ruling(&id, JUDGE, r) } else { s.ruling(&id, JUDGE, r) }
         let e = s.look(&id).await;
         assert_eq!(e.state, "settled", "{outcome}/{fee}");
         assert_eq!(s.bal(JUDGE), 500, "{outcome}/{fee}: adjudicator paid in full");
@@ -1122,6 +1139,123 @@ async fn every_outcome_settles_with_every_fee_allocation() {
         assert_eq!(s.bal(ALICE_PERSON), alice, "{outcome}/{fee}: payer");
         assert_eq!((s.bal("paymaster"), s.bal(FUND)), (50, 50), "{outcome}/{fee}");
     }
+}
+
+/// A sealed ruling says in public only that the price was divided. The
+/// paymaster learns how from its own sealed copy, and what it then says in
+/// public is as coarse as the ruling.
+#[tokio::test]
+async fn a_sealed_split_is_paid_from_the_paymasters_copy_and_nothing_public_says_how() {
+    let s = setup();
+    let id = s.committed("s1").await;
+    s.evidence(&id, "ev_d", BOB, "dispute");
+    s.sealed_ruling(&id, JUDGE, json!({ "outcome": "split", "split": { "payee": "30.00", "payer": "20.00" }, "fee": "escrow", "reasoning": "six of ten were shown", "late_party": "none", "partial": true }));
+    let on_record = s.chain.entry(&record::writer_path(&id, JUDGE), "ruling").unwrap().to_string();
+    assert!(!on_record.contains("30.00") && !on_record.contains("six of ten"), "{on_record}");
+
+    let before = s.bal(ALICE_PERSON);
+    let e = s.look(&id).await;
+    assert_eq!((e.state.as_str(), e.outcome.as_deref(), e.refused.as_deref()), ("settled", Some("ruled:split"), None));
+    assert_eq!((s.bal(BOB_PERSON), s.bal(ALICE_PERSON) - before, s.bal(JUDGE)), (3_000, 2_000, 500));
+    // In public: `settled` with `ruled`, and no more from the route.
+    assert_eq!(s.my_entry(&id, "settled"), Some(json!({ "v": 1, "id": id, "outcome": "ruled" })));
+    assert_eq!(public_view(&e), json!({ "id": id, "state": "settled", "outcome": "ruled" }));
+    assert_eq!(look_view(&e), json!({ "state": "settled" }));
+    // The people behind the parties are shown what it opened, on their own
+    // account page.
+    assert_eq!(e.ruling_for_the_parties(), Some(json!({ "outcome": "split", "split": { "payee": "30.00", "payer": "20.00" }, "fee": "escrow", "reasoning": "six of ten were shown" })));
+}
+
+/// A sealed ruling the paymaster cannot carry out moves no money, and the
+/// agreement says why where anyone who asks about it can see.
+#[tokio::test]
+async fn a_sealed_ruling_that_contradicts_itself_or_does_not_add_up_is_refused() {
+    let split = |a: &str, b: &str| json!({ "outcome": "split", "split": { "payee": a, "payer": b }, "fee": "escrow", "reasoning": "x" });
+    let s = setup();
+    let other_key = chain::seal::SealKey::from_secret([9u8; 64]);
+    let good = |id: &str| s.seal_ruling(id, split("30.00", "20.00"));
+    type Spoil<'a> = Box<dyn Fn(&str) -> Value + 'a>;
+    let cases: Vec<(&str, &str, Spoil)> = vec![
+        // The amounts do not add up to the 50.00 held.
+        ("n1", "ruling_does_not_add_up", Box::new(|id| s.seal_ruling(id, split("30.00", "30.00")))),
+        ("n2", "ruling_does_not_add_up", Box::new(|id| s.seal_ruling(id, split("30.00", "19.99")))),
+        ("n3", "ruling_does_not_add_up", Box::new(|id| s.seal_ruling(id, split("thirty", "20.00")))),
+        // The record says the payee won; the sealed copy divides the price.
+        ("c1", "ruling_contradiction", Box::new(|id| {
+            let mut e = good(id);
+            e["outcome"] = json!("payee");
+            e
+        })),
+        // The record says divided; the sealed copy gives the payee all of it.
+        ("c2", "ruling_contradiction", Box::new(|id| {
+            let mut e = s.seal_ruling(id, json!({ "outcome": "payee", "fee": "escrow", "reasoning": "x" }));
+            e["outcome"] = json!("split");
+            e
+        })),
+        ("c3", "ruling_contradiction", Box::new(|id| s.seal_ruling(id, split("50.00", "0.00")))),
+        // A ruling sealed for another agreement, copied here.
+        ("c4", "ruling_contradiction", Box::new(|id| {
+            let mut e = s.seal_ruling(&aid("elsewhere"), split("30.00", "20.00"));
+            e["id"] = json!(id);
+            e
+        })),
+        // The paymaster's copy is not the one the commitment is over.
+        ("m1", "ruling_commitment_mismatch", Box::new(|id| {
+            let mut e = good(id);
+            e["sealed"]["paymaster"] = s.seal_ruling(id, split("45.00", "5.00"))["sealed"]["paymaster"].clone();
+            e
+        })),
+        // Sealed to a key this paymaster does not hold; and no copy at all.
+        ("u1", "ruling_unreadable", Box::new(|id| {
+            let plain = json!({ "v": 2, "id": id, "salt": "x", "outcome": "payer", "fee": "escrow", "reasoning": "x" });
+            chain::ruling::compose(&plain, &json!({}), None, &other_key.public_b64()).unwrap()
+        })),
+        ("u2", "ruling_unreadable", Box::new(|id| json!({ "v": 2, "id": id, "outcome": "payee" }))),
+        // `v: 2` with the amounts in the clear and nothing sealed is not read as a v1 ruling.
+        ("u3", "ruling_unreadable", Box::new(|id| json!({ "v": 2, "id": id, "outcome": "split", "split": { "payee": "30.00", "payer": "20.00" } }))),
+    ];
+    for (tag, code, spoil) in &cases {
+        let id = s.committed(tag).await;
+        s.evidence(&id, "ev_d", ALICE, "dispute");
+        let held = (s.bal(ALICE_PERSON), s.bal(BOB_PERSON), s.bal(JUDGE));
+        s.chain.put(&record::writer_path(&id, JUDGE), "ruling", JUDGE, spoil(&id));
+        let e = s.look(&id).await;
+        assert_eq!((e.state.as_str(), e.refused.as_deref()), ("disputed", Some(*code)), "{tag}");
+        assert_eq!((s.bal(ALICE_PERSON), s.bal(BOB_PERSON), s.bal(JUDGE)), held, "{tag}: no money moved");
+        assert!(s.my_entry(&id, "settled").is_none(), "{tag}");
+        assert_eq!(public_view(&e), json!({ "id": id, "state": "disputed", "outcome": null, "refused": code }), "{tag}");
+        assert_eq!(look_view(&e), json!({ "state": "disputed", "refused": code }), "{tag}");
+
+        // The adjudicator writes a ruling that can be carried out: it is.
+        s.chain.put(&record::writer_path(&id, JUDGE), "ruling", JUDGE, good(&id));
+        let e = s.look(&id).await;
+        assert_eq!((e.state.as_str(), e.outcome.as_deref(), e.refused.as_deref()), ("settled", Some("ruled:split"), None), "{tag}");
+        assert_eq!(s.bal(BOB_PERSON) - held.1, 3_000, "{tag}");
+    }
+}
+
+/// A ruling the paymaster refuses is no ruling: once the window has passed
+/// the parties can still name another adjudicator, whose ruling settles it.
+#[tokio::test]
+async fn a_refused_ruling_does_not_keep_the_parties_from_replacing_the_adjudicator() {
+    let s = setup();
+    const JUDGE2: &str = "judge2@dsp.test";
+    s.db.with(|c| Ok(set_flags(c, JUDGE2, "USD", None, Some(true))?)).unwrap();
+    let id = s.committed("rr").await;
+    s.evidence(&id, "ev_d", ALICE, "dispute");
+    s.sealed_ruling(&id, JUDGE, json!({ "outcome": "split", "split": { "payee": "30.00", "payer": "30.00" }, "fee": "escrow", "reasoning": "x" }));
+    for (eid, who) in [("ev_n1", ALICE), ("ev_n2", BOB)] {
+        s.evidence_with(&id, eid, who, json!({ "kind": "replace_adjudicator", "adjudicator": JUDGE2 }));
+    }
+    assert_eq!(s.look(&id).await.refused.as_deref(), Some("ruling_does_not_add_up"));
+    assert_eq!(s.db.with(|c| get(c, &id)).unwrap().unwrap().adjudicator, JUDGE, "not before the window has passed");
+    s.chain.advance(WINDOW + 60);
+    s.look(&id).await;
+    assert_eq!(s.db.with(|c| get(c, &id)).unwrap().unwrap().adjudicator, JUDGE2);
+    s.sealed_ruling(&id, JUDGE2, json!({ "outcome": "payee", "fee": "escrow", "reasoning": "x" }));
+    let e = s.look(&id).await;
+    assert_eq!((e.state.as_str(), e.outcome.as_deref(), e.refused.as_deref()), ("settled", Some("ruled:payee"), None));
+    assert_eq!((s.bal(JUDGE), s.bal(JUDGE2)), (0, 500));
 }
 
 #[tokio::test]
@@ -1225,6 +1359,7 @@ fn bare_agreement(state: &str, span: Option<i64>) -> Agreement {
         adjudicator_fee_minor: 500, contribution_minor: 50, contribution_recipient: None,
         currency: "USD".into(), committed_at: 0, committed_time: 1_000, disputed_time: None,
         latest_deadline_at: span.map(|s| 1_000 + s), settled_at: None, outcome: None,
+        ruling: None, refused: None,
     }
 }
 

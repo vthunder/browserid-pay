@@ -23,7 +23,7 @@ export interface Chain {
 }
 
 /** A paymaster's listing, as on the record and at `<origin>/.well-known/paymaster`. */
-export interface PaymasterListing { v: 1; identity: string; origin: string; fee: { amount: string; currency: string }; currencies: string[]; ruling_window_secs: number; conformance: string }
+export interface PaymasterListing { v: 1; identity: string; origin: string; fee: { amount: string; currency: string }; currencies: string[]; ruling_window_secs: number; /** The key an adjudicator seals this paymaster's copy of a ruling to. */ sealing_key: string; sealing_scheme: string; conformance: string }
 /** An adjudicator's listing, as on the record and at `<origin>/.well-known/adjudicator`. */
 export interface AdjudicatorListing { v: 1; identity: string; origin: string; price: { amount: string; currency: string }; sealing_key: string; response_window_secs: number; conformance: string }
 
@@ -64,7 +64,9 @@ export interface Status {
   /** The paymaster's entries at its own place. */
   committed: { v: 1; id: string } | null; settled: { v: 1; id: string; outcome: string } | null;
   /** The entries of the adjudicator the agreement currently names. */
-  opened: { v: 1; id: string; window_secs: number } | null; ruling: any;
+  opened: { v: 1; id: string; window_secs: number } | null;
+  /** The ruling as this agent can read it: opened for a party that holds the terms, the public part for anyone else. A `v: 1` ruling is returned as it was written. */
+  ruling: RulingView | null;
   /** The adjudicator the agreement currently names: the proposal's, or the replacement the paymaster took up. */
   adjudicator: string | null;
   evidence: any[];
@@ -147,6 +149,26 @@ export function termsParts(terms: FullTerms): { money: any; rest: any };
 export function termsCommitment(terms: FullTerms): string;
 export function combineParts(money_hash: string, rest_hash: string): string;
 export const MONEY_KEYS: string[];
+/** The public part of a ruling entry. `split` says the price was divided, never how. */
+export interface PublicRuling { v: number; id: string; outcome: "payee" | "payer" | "split"; considered?: { through: number; opened: string[] } }
+/** The sealed plaintext of a `v: 2` ruling. */
+export interface RulingPlaintext { v: 2; id: string; salt: string; outcome: "payee" | "payer" | "split"; split?: { payee: string; payer: string }; fee: "escrow" | "payer" | "payee"; reasoning: string; late_party: "payee" | "payer" | "none"; partial: boolean }
+/** The `ruling` entry at `v: 2`. */
+export interface SealedRuling extends PublicRuling { v: 2; sealed: { scheme: "sealed-mlkem768-v1"; commitment: string; parties?: string; paymaster: string; paymaster_key: string } }
+export type RulingView =
+  | (PublicRuling & { commitment: string | null; unsealed: true; split?: { payee: string; payer: string }; fee: string; reasoning: string; late_party: string; partial: boolean })
+  | (PublicRuling & { commitment: string | null; unsealed: false; why: "not_a_party" | "public_proposal" | "no_terms" | "ruling_unreadable" | "ruling_commitment_mismatch" | "ruling_contradiction" })
+  /** A ruling from before 2026-12-12, in the clear. */
+  | (PublicRuling & { v: 1; split?: { payee: string; payer: string }; fee?: string; reasoning?: string; late_party?: string; partial?: boolean });
+export const RULING_VERSION: 2;
+export function isSealedRuling(entry: any): boolean;
+export function publicRuling(entry: any): PublicRuling;
+/** The key pair the parties' copy of a ruling is sealed to, derived from the terms' salt and the agreement id; null when the terms carry no salt. */
+export function rulingKey(id: string, terms: any): { publicKey: string; secretKey: string } | null;
+export function sealRuling(plain: RulingPlaintext, considered: any, keys: { partiesKey?: string; paymasterKey: string }): SealedRuling;
+/** Open and check one copy; throws with `code` `ruling_unreadable` | `ruling_commitment_mismatch` | `ruling_contradiction`. */
+export function openRuling(entry: any, id: string, copy: "parties" | "paymaster", secretKey: string): RulingPlaintext;
+export function sealingKeyId(publicKeyB64: string): string;
 export function seal(plaintext: string | Buffer, recipientPublicKeyB64: string): string;
 export function open(sealed: string, recipientSecretKeyB64: string): Buffer;
 export function generateSealingKey(): { publicKey: string; secretKey: string };

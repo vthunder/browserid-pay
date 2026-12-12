@@ -76,8 +76,10 @@ What it asserts, in order:
   matches the sealed terms to the proposal's commitment and writes `opened`
   with its window; bob's status shows the deadline as that entry's time plus
   the window; bob's response is on the record and his opened delivery is
-  matched to its commitment; the judge's `ruling` (with `considered`) and
-  `agreement:ruled` attestations are on the record; the paymaster writes
+  matched to its commitment; the judge's `ruling` is on the record saying
+  only `split` (with `considered`), its reasons and amounts sealed: alice
+  and bob each open them with the terms they hold, an onlooker and the
+  indexer get only the public part; the paymaster opens its own copy, writes
   `settled` (`ruled`) and pays 30/20 with the judge paid $5.00.
 - **Reputation.** The indexer's signed scorecard for bob counts both
   agreements.

@@ -60,7 +60,9 @@ A row of `/v1/agreements/recent` is the agreement row plus `last_block` and
 `last_time`: where and when its latest counted entry landed (any entry in the
 table under "Which entries make an agreement"). Nothing in a row is sealed:
 the index keeps the parties, the entries' places and times, each evidence
-entry's `kind`, `by` and `commitment`, and the ruling. It never holds terms.
+entry's `kind`, `by` and `commitment`, and the public part of the ruling
+(`v`, `id`, `outcome`, `considered`). It never holds terms, and never keeps
+or serves a ruling's reasons or amounts.
 
 ## Agents and grantors
 
@@ -226,7 +228,7 @@ the paymaster says so. Before `committed`, a dispute, `opened`, ruling or
 
 ## Reputation: the scorecard (`/v1/reputation?subject=…`)
 
-One indexer's **subjective** view, formula `browserid-pay-reputation-v1`
+One indexer's **subjective** view, formula `browserid-pay-reputation-v2`
 (docs/plans/2026-09-16-reputation-design-draft.md). The subject is an agent
 identity, or a **controlling account** (a warrant grantor) — then its
 agents' agreements are pooled. Nothing here is sybil-proof: accounts are
@@ -237,11 +239,12 @@ Inputs per agreement (all referenced so a client can re-fetch from the
 daemon): the subject's role (payer/payee), the counterparty and its
 controlling account (the `grantor` the record gives for each party's proposal
 or acceptance), state, and outcome. The outcome is the `settled` entry's
-(`acknowledged`, `abandoned`), or a ruling: then this side's `share`, `late`,
-`partial` and `reveals_matched` come from the adjudicator's `agreement:ruled`
-attestation (the share falling back to the ruling's split), and `responded`
-from the record: on a dispute raised against the subject, whether its
-`response` entry landed by `respond_by`.
+(`acknowledged`, `abandoned`), or a ruling. A ruling's reasons and amounts
+are sealed, so only who won is read: `share` is 1 for the side a `payee` or
+`payer` ruling was for, 0 for the other, and `null` on a `split`.
+`reveals_matched` comes from the adjudicator's `agreement:ruled` attestation,
+and `responded` from the record: on a dispute raised against the subject,
+whether its `response` entry landed by `respond_by`.
 
 An agreement **counts** iff money was committed and the two controlling
 accounts are known and differ. With `total` counted agreements and `n`
@@ -249,10 +252,9 @@ distinct counterparty accounts:
 
 | component | formula |
 |---|---|
-| completion | `(settled_ok + 0.5·ruled_mostly_for + 1) / (total + 2)` — acknowledged settlements, rulings awarding ≥ 0.8 of the price; a one-win-one-loss prior |
-| dispute_record | `1 − rulings_against / max(total, 1)` — rulings awarding < 0.5 |
+| completion | `(settled_ok + 0.5·ruled_mostly_for + 1) / (total + 2)` — acknowledged settlements, rulings for the subject's side; a one-win-one-loss prior |
+| dispute_record | `1 − rulings_against / max(total, 1)` — rulings for the other side; a `split` is neither |
 | responsiveness | `0.5 ^ misses` — a miss is a ruled dispute against the subject with no `response` entry by `respond_by`, or an attested `reveals_matched: false` |
-| promptness | `max(0, 1 − 0.1 · late_or_partial_findings)` from the judge's ruling attestations; multiplies the headline |
 | tenure | `min(1, (record_time − first_time) / 7 776 000)`: seconds from the time the record gave the subject's first proposal to the record's time now, over 90 days. Proposals with no recorded time are left out |
 
 `score = 100 · completion · dispute_record · (0.7 + 0.3·responsiveness) ·

@@ -10,6 +10,11 @@
 //! the payer's acknowledgement, a party's dispute, the named adjudicator's
 //! ruling, or both parties asking for another adjudicator. An agreement
 //! nobody finishes is split by the paymaster's own timer (`sweep_due`).
+//!
+//! A ruling says in public only who won. What to send where is in the copy
+//! sealed to this paymaster's key (`chain::ruling`), which it opens and
+//! checks against the public outcome before anything moves. A ruling it
+//! cannot carry out moves nothing, and the agreement says why (`refused`).
 
 use crate::accounts;
 use crate::db::{self, Db, Receipt};
@@ -57,6 +62,8 @@ pub struct Ctx<'a> {
     /// How long the named adjudicator has to rule after a dispute before the
     /// parties may name another.
     pub ruling_window_secs: i64,
+    /// The key this paymaster's copy of a ruling is sealed to.
+    pub seal: &'a chain::seal::SealKey,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +101,13 @@ pub struct Agreement {
     pub settled_at: Option<i64>,
     /// `acknowledged`, `abandoned`, or `ruled:<payee|payer|split>`.
     pub outcome: Option<String>,
+    /// The ruling it settled on, as this paymaster read it: the opened
+    /// plaintext of a sealed ruling, or a `v: 1` ruling as it was written.
+    pub ruling: Option<String>,
+    /// Why the ruling on the record was not carried out, while that is so:
+    /// `ruling_unreadable`, `ruling_commitment_mismatch`,
+    /// `ruling_contradiction`, `ruling_does_not_add_up` or `ruling_invalid`.
+    pub refused: Option<String>,
 }
 
 impl Agreement {
@@ -105,6 +119,13 @@ impl Agreement {
     /// `acknowledged`, `ruled` or `abandoned`.
     pub fn public_outcome(&self) -> Option<&str> {
         self.outcome.as_deref().map(|o| o.split(':').next().unwrap_or(o))
+    }
+
+    /// The reasons and amounts of the ruling this agreement settled on, for
+    /// the people behind its two parties (the account page). Never public.
+    pub fn ruling_for_the_parties(&self) -> Option<Value> {
+        let r: Value = serde_json::from_str(self.ruling.as_deref()?).ok()?;
+        Some(json!({ "outcome": r["outcome"], "split": r["split"], "fee": r["fee"], "reasoning": r["reasoning"] }))
     }
 }
 
@@ -133,7 +154,8 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
            disputed_time INTEGER,
            settled_at INTEGER,
            outcome TEXT,
-           ruling TEXT
+           ruling TEXT,
+           refused TEXT
          );
          CREATE INDEX IF NOT EXISTS agreements_accounts ON agreements(payer_account, payee_account);
          CREATE INDEX IF NOT EXISTS agreements_ceiling_time ON agreements(payer_account, manager, committed_time);
@@ -146,10 +168,14 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
            PRIMARY KEY (account, manager)
          );",
     )?;
+    // A database from before 2026-12-12 has no `refused` column.
+    if c.prepare("SELECT refused FROM agreements LIMIT 0").is_err() {
+        c.execute_batch("ALTER TABLE agreements ADD COLUMN refused TEXT")?;
+    }
     Ok(())
 }
 
-const COLS: &str = "id, state, payer, payee, payer_account, payee_account, manager, adjudicator, price_minor, paymaster_fee_minor, adjudicator_fee_minor, contribution_minor, contribution_recipient, currency, committed_at, committed_time, latest_deadline_at, disputed_time, settled_at, outcome";
+const COLS: &str = "id, state, payer, payee, payer_account, payee_account, manager, adjudicator, price_minor, paymaster_fee_minor, adjudicator_fee_minor, contribution_minor, contribution_recipient, currency, committed_at, committed_time, latest_deadline_at, disputed_time, settled_at, outcome, ruling, refused";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Agreement> {
     Ok(Agreement {
@@ -173,6 +199,8 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Agreement> {
         disputed_time: r.get(17)?,
         settled_at: r.get(18)?,
         outcome: r.get(19)?,
+        ruling: r.get(20)?,
+        refused: r.get(21)?,
     })
 }
 
@@ -187,9 +215,23 @@ pub fn for_account(c: &Connection, account: &str) -> anyhow::Result<Vec<Agreemen
     Ok(v)
 }
 
-/// What `GET /api/agreements/<id>` says, and nothing more.
+/// What `GET /api/agreements/<id>` says, and nothing more. `refused` is
+/// there only while a ruling on the record is not being carried out.
 pub fn public_view(e: &Agreement) -> Value {
-    json!({ "id": e.id, "state": e.state, "outcome": e.public_outcome() })
+    let mut v = json!({ "id": e.id, "state": e.state, "outcome": e.public_outcome() });
+    if let Some(r) = &e.refused {
+        v["refused"] = json!(r);
+    }
+    v
+}
+
+/// What a look answers: the state, and `refused` as in [`public_view`].
+pub fn look_view(e: &Agreement) -> Value {
+    let mut v = json!({ "state": e.state });
+    if let Some(r) = &e.refused {
+        v["refused"] = json!(r);
+    }
+    v
 }
 
 /// How much of its ceiling an (account, manager) pair has used in the current
@@ -574,21 +616,31 @@ pub async fn look(cx: &Ctx<'_>, id: &str) -> Result<Agreement, Refusal> {
                 return Ok(e);
             }
             let by = e.adjudicator.clone();
-            return match settle(cx.db, id, |e| {
+            match settle(cx.db, id, |e| {
                 // The adjudicator may have been replaced since the ruling was read.
                 if e.adjudicator != by {
                     return Err(refuse("bad_state", "the adjudicator changed"));
                 }
-                ruled(e, &r.value)
+                ruled(e, &r.value, cx.seal)
             }) {
-                Ok(settled) => Ok(after_settling(cx, settled).await),
-                // A ruling that cannot be carried out moves nothing.
-                Err(x) if x.error == "bad_request" || x.error == "bad_state" => {
-                    tracing::warn!(id, error = x.error, detail = ?x.detail, "ruling on the record not acted on");
-                    known()
+                Ok(settled) => return Ok(after_settling(cx, settled).await),
+                Err(x) if x.error == "bad_state" => return known(),
+                // A ruling that cannot be carried out moves nothing. The
+                // agreement says why, where both parties can see it, until a
+                // ruling that can be carried out replaces it. Meanwhile it
+                // counts as no ruling: the parties may name another
+                // adjudicator, below.
+                Err(x) if x.error.starts_with("ruling_") => {
+                    tracing::warn!(id, error = x.error, detail = ?x.detail, "ruling on the record not carried out");
+                    cx.db.with(|c| {
+                        c.execute("UPDATE agreements SET refused=?2 WHERE id=?1 AND state='disputed'", params![id, x.error])?;
+                        Ok(())
+                    })
+                    .map_err(internal)?;
+                    e = known()?;
                 }
-                Err(x) => Err(x),
-            };
+                Err(x) => return Err(x),
+            }
         }
 
         // No ruling. Once the adjudicator's window has run out on the
@@ -614,21 +666,35 @@ async fn after_settling(cx: &Ctx<'_>, (e, new): (Agreement, bool)) -> Agreement 
 }
 
 /// The payout a ruling asks for.
-fn ruled(e: &Agreement, ruling: &Value) -> Result<Settlement, Refusal> {
+///
+/// A sealed ruling (`v: 2`) says in public only who won. What to pay is in
+/// the copy sealed to this paymaster: it is opened, checked against the
+/// commitment on the record and against the public outcome, and a split
+/// must add up to the price held. A `v: 1` ruling, written in the clear
+/// before 2026-12-12, is read as it is. Every refusal is `ruling_…`, and
+/// moves nothing.
+fn ruled(e: &Agreement, entry: &Value, seal: &chain::seal::SealKey) -> Result<Settlement, Refusal> {
+    let opened;
+    let ruling = if chain::ruling::is_sealed(entry) {
+        opened = chain::ruling::open(entry, &e.id, chain::ruling::Copy::Paymaster, seal).map_err(|r| refuse(r.code, r.detail))?;
+        &opened
+    } else {
+        entry
+    };
+    let invalid = if chain::ruling::is_sealed(entry) { "ruling_does_not_add_up" } else { "ruling_invalid" };
     let outcome = ruling.get("outcome").and_then(|v| v.as_str()).unwrap_or("");
     let (to_payee, to_payer) = match outcome {
         "payee" => (e.price_minor, 0),
         "payer" => (0, e.price_minor),
         "split" => {
-            let s = ruling.get("split").ok_or_else(|| refuse("bad_request", "split missing"))?;
-            let a = money(s.get("payee").unwrap_or(&Value::Null), "split.payee")?;
-            let b = money(s.get("payer").unwrap_or(&Value::Null), "split.payer")?;
+            let amount = |k: &str| ruling.pointer(&format!("/split/{k}")).and_then(|v| money(v, k).ok()).ok_or_else(|| refuse(invalid, format!("split.{k} is not an amount")));
+            let (a, b) = (amount("payee")?, amount("payer")?);
             if a + b != e.price_minor {
-                return Err(refuse("bad_request", "split must sum to the price"));
+                return Err(refuse(invalid, "the split does not add up to the price held"));
             }
             (a, b)
         }
-        _ => return Err(refuse("bad_request", "outcome")),
+        _ => return Err(refuse("ruling_invalid", "outcome")),
     };
     // The adjudicator's fee comes out of what was committed by default. The
     // payer funded it at the commit, so "payer" is the same as "escrow";
@@ -680,7 +746,7 @@ async fn replace_adjudicator(cx: &Ctx<'_>, e: &Agreement, evidence: &[ObjectView
     }
     let changed = cx
         .db
-        .with(|c| Ok(c.execute("UPDATE agreements SET adjudicator=?2 WHERE id=?1 AND state='disputed' AND adjudicator=?3", params![e.id, a, e.adjudicator])?))
+        .with(|c| Ok(c.execute("UPDATE agreements SET adjudicator=?2, refused=NULL WHERE id=?1 AND state='disputed' AND adjudicator=?3", params![e.id, a, e.adjudicator])?))
         .map_err(internal)?;
     if changed == 1 {
         cx.publisher.adjudicator_replaced(&e.id, &e.adjudicator, &a).await;
@@ -727,7 +793,7 @@ fn settle(db: &Db, id: &str, decide: impl FnOnce(&Agreement) -> Result<Settlemen
         if let Some(r) = &e.contribution_recipient {
             pay_out(r, e.contribution_minor, "contribution")?;
         }
-        tx.execute("UPDATE agreements SET state='settled', settled_at=?2, outcome=?3, ruling=?4 WHERE id=?1", params![id, now, s.outcome, s.ruling])?;
+        tx.execute("UPDATE agreements SET state='settled', settled_at=?2, outcome=?3, ruling=?4, refused=NULL WHERE id=?1", params![id, now, s.outcome, s.ruling])?;
         Db::insert_receipt(
             &tx,
             &Receipt { id: format!("{reference}:settle"), kind: format!("escrow:{}", s.outcome), grantor: e.payer_account.clone(), grantee: e.payer.clone(), warrant_key: None, amount_minor: s.to_payee, currency: cur, payee: Some(e.payee_account.clone()), memo: Some(id.to_string()), at: now },

@@ -76,7 +76,8 @@ pub struct Agreement {
     /// with itself.
     pub proposer_grantor: Option<String>,
     pub acceptor_grantor: Option<String>,
-    /// The ruling payload (outcome, split, fee, considered, …) when ruled.
+    /// The public part of the ruling when ruled: `v`, `id`, `outcome`,
+    /// `considered` ([`public_ruling`]). Never its reasons or amounts.
     pub ruling: Option<Value>,
     pub evidence: Vec<Value>,
     pub references: Vec<Reference>,
@@ -1239,12 +1240,26 @@ fn derive(agreements: &[Obj], now: Option<i64>) -> Vec<Derived> {
             settled_outcome: settled.and_then(|s| s.json().get("outcome").and_then(|o| o.as_str()).map(String::from)),
             proposer_grantor: Some(norm(proposal.account())),
             acceptor_grantor: acceptance.map(|a| norm(a.account())),
-            ruling: ruling.map(|r| r.json()),
+            ruling: ruling.map(|r| public_ruling(&r.json())),
             evidence: evidence.iter().map(|o| json!({ "id": o.id, "block": o.block, "time": o.landed_at(), "kind": kind(o), "by": o.json().get("by"), "commitment": o.json().get("commitment") })).collect(),
             references,
         } });
     }
     out
+}
+
+/// What this index keeps and serves of a ruling entry: who won and what the
+/// adjudicator looked at. A `v: 2` ruling seals its reasons and amounts to
+/// the parties and the paymaster; a `v: 1` ruling has them in the clear on
+/// the record, and they are left there, not repeated here.
+pub fn public_ruling(entry: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for k in ["v", "id", "outcome", "considered"] {
+        if let Some(v) = entry.get(k) {
+            out.insert(k.into(), v.clone());
+        }
+    }
+    Value::Object(out)
 }
 
 #[cfg(test)]
@@ -2185,6 +2200,34 @@ mod tests {
         // `open` filters what a page read, so a page can come back short
         // (here the answered p_2 is dropped) with more behind it.
         assert_eq!(walk(0, true, 2), vec![vec!["p_5", "p_4"], vec!["p_3"], vec!["p_1"]]);
+    }
+
+    /// A ruling's reasons and amounts are served by nothing here, whether
+    /// the ruling sealed them (`v: 2`) or was written in the clear before
+    /// rulings were sealed (`v: 1`). Who won still is, and still counts.
+    #[test]
+    fn nothing_served_carries_a_rulings_reasons_or_amounts() {
+        let sealed = |id: &str| json!({ "v": 2, "id": id, "outcome": "split", "considered": { "through": at(16), "opened": ["sha256:c"] },
+            "sealed": { "scheme": "sealed-mlkem768-v1", "commitment": "sha256:feed", "parties": "SEALEDFORPARTIES", "paymaster": "SEALEDFORPAYMASTER", "paymaster_key": "sha256:beef" } });
+        let clear = |id: &str| json!({ "v": 1, "id": id, "outcome": "split", "split": { "payee": "31.00", "payer": "19.00" }, "fee": "payee",
+            "reasoning": "six of ten were shown", "late_party": "payee", "partial": true, "considered": { "through": at(16), "opened": [] } });
+        for (tag, make) in [("sealed", &sealed as &dyn Fn(&str) -> Value), ("clear", &clear)] {
+            let ix = Index::open(":memory:").unwrap();
+            let p = proposal(tag, 10);
+            let id = id_of(&p);
+            let objs = vec![p, acceptance(&id, 11), committed(&id, 12), evidence(&id, BOB, "ev_d", 13, "dispute"),
+                opened(&id, JUDGE, 14, 3600), entry(&id, JUDGE, "", "ruling", 16, make(&id)), settled(&id, 17, "ruled")];
+            ix.rebuild(&objs, &[], &[], None, &StateRoot { block: 20, state_root: "r".into(), time: NOW }).unwrap();
+            let a = ix.agreement(&id).unwrap().unwrap();
+            assert_eq!(a.ruling, Some(json!({ "v": make(&id)["v"], "id": id, "outcome": "split", "considered": make(&id)["considered"] })), "{tag}");
+            let stats = ix.stats().unwrap();
+            assert_eq!(stats["rulings"], json!({ "total": 1, "by_outcome": { "split": 1 } }), "{tag}");
+            let card = crate::reputation::scorecard(&ix, BOB, NOW).unwrap();
+            let served = [json!(a), json!(ix.agreements_by_party(BOB).unwrap()), json!(ix.agreements_by_party(ALICE).unwrap()), stats, card].map(|v| v.to_string()).join("\n");
+            for secret in ["31.00", "19.00", "six of ten", "reasoning", "split\":{", "late_party", "partial", "SEALEDFOR", "sealed"] {
+                assert!(!served.contains(secret), "{tag}: {secret} is served: {served}");
+            }
+        }
     }
 
     /// The served row, field for field: this is what clients read.

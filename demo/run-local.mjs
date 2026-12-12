@@ -28,7 +28,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { DeviceAgent } from "@browserid-ng/agent";
-import { Agreements, DaemonChain, writerPath, evidencePath, agreementId, presentationRecords, CHAIN_SCOPES } from "@browserid-ng/agreements";
+import { Agreements, DaemonChain, writerPath, evidencePath, agreementId, presentationRecords, CHAIN_SCOPES, sealingKeyId } from "@browserid-ng/agreements";
 import { StubDaemon } from "./lib/daemon.mjs";
 import { DemoAgent, verifyVia } from "./lib/agent.mjs";
 import { ReferenceManager } from "./lib/manager.mjs";
@@ -131,6 +131,7 @@ async function main() {
   const payDoc = await waitFor("the paymaster's well-known document", () => getJson(`${payOrigin}/.well-known/paymaster`));
   assert.deepEqual([payDoc.identity, payDoc.origin], [ESCROW, payOrigin], "the paymaster's document names its identity and origin");
   assert.equal(payDoc.conformance, "browserid-pay-paymaster-v2");
+  assert.ok(payDoc.sealing_key && payDoc.sealing_scheme === "sealed-mlkem768-v1", "the paymaster publishes the key rulings are sealed to");
   daemon.put(`/providers/paymasters/${ESCROW}/`, "listing", payDoc, ESCROW, "provider.v1");
   const payListing = daemon.get(`/providers/paymasters/${ESCROW}/`, "listing").value;
   assert.deepEqual([payListing.identity, payListing.origin], [ESCROW, payOrigin], "listing and document agree");
@@ -400,6 +401,20 @@ async function main() {
   assert.equal(rulingObj.creator, JUDGE, "ruling on the record, written by the judge");
   assert.equal(rulingObj.value.outcome, "split");
   assert.ok(Array.isArray(rulingObj.value.considered?.opened) && rulingObj.value.considered.through > 0, "the ruling says what the judge looked at");
+  // In public the ruling says the price was divided, not how or why: the
+  // reasons and the amounts are sealed to the two parties and the paymaster.
+  assert.deepEqual(Object.keys(rulingObj.value).sort(), ["considered", "id", "outcome", "sealed", "v"]);
+  assert.equal(rulingObj.value.v, 2);
+  assert.equal(rulingObj.value.sealed.paymaster_key, sealingKeyId(payListing.sealing_key), "the ruling names the paymaster key it sealed to");
+  for (const secret of ["Half the summaries", "30.00", "20.00"]) assert.ok(!JSON.stringify(rulingObj.value).includes(secret), `${secret} is not on the record in the clear`);
+  for (const party of [alice, bob]) {
+    const r = (await party.sdk.status(p2.id)).ruling;
+    assert.deepEqual([r.unsealed, r.outcome, r.split, r.fee], [true, "split", { payee: "30.00", payer: "20.00" }, "escrow"], "each party opens the ruling with the terms it holds");
+    assert.match(r.reasoning, /^Half the summaries were delivered/);
+  }
+  const onlooker = new Agreements({ agent: { email: "carol@example.com" }, chain, repo: REPO, index: indexOrigin });
+  const seen = (await onlooker.status(p2.id)).ruling;
+  assert.deepEqual(seen, { v: 2, id: p2.id, outcome: "split", considered: rulingObj.value.considered, commitment: rulingObj.value.sealed.commitment, unsealed: false, why: "not_a_party" }, "a non-party reads only the public part");
   // The judge told the paymaster to look; the paymaster settles from the ruling.
   const set2 = await entry(ESCROW, p2.id, "settled", bob.sdk);
   assert.deepEqual(set2.value, { v: 1, id: p2.id, outcome: "ruled" });
@@ -409,7 +424,19 @@ async function main() {
   assert.equal((await balance(alice)).balance, "113.00", "alice: 93 + 20 (payer share); adjudicator fee spent");
   const st2 = await alice.sdk.status(p2.id);
   assert.deepEqual([st2.stage, st2.outcome], ["settled", "ruled"]);
-  log(`ruled split 30/20: bob 90.00, alice 113.00, judge paid 5.00`);
+  // Nothing public says how the price was divided: not the judge's
+  // attestations, and not the indexer's row once it has read the ruling.
+  for (const who of [ALICE_AGENT, BOB_AGENT]) {
+    const att = daemon.get(`/u/${JUDGE}/attestations/${who}/`, "agreement:ruled").value.value;
+    assert.deepEqual(Object.keys(att).sort(), ["contract", "disputed_by", "outcome", "responded", "reveals_matched", "role"]);
+  }
+  const row = await waitFor("the indexer's row for the ruled agreement", async () => {
+    const a = await getJson(`${indexOrigin}/v1/agreements/${p2.id}`);
+    return a.results?.ruling ? a : null;
+  }, { tries: 60, ms: 500 });
+  assert.deepEqual(row.results.ruling, { v: 2, id: p2.id, outcome: "split", considered: rulingObj.value.considered }, "the indexer serves who won and nothing sealed");
+  for (const secret of ["Half the summaries", "30.00", "20.00"]) assert.ok(!JSON.stringify(row).includes(secret), `the indexer does not serve ${secret}`);
+  log(`ruled split 30/20, sealed: bob 90.00, alice 113.00, judge paid 5.00; the record and the indexer say only "split"`);
 
   // ---- reputation ----------------------------------------------------------------
   step("reputation — the indexer's signed scorecard for bob");
@@ -419,14 +446,14 @@ async function main() {
     const c = await getJson(`${indexOrigin}/v1/reputation?subject=${encodeURIComponent(BOB_AGENT)}`);
     return c.counts?.counted === 2 && c.inputs?.agreements?.some((i) => i.outcome?.startsWith("ruled")) ? c : null;
   }, { tries: 60, ms: 500 });
-  assert.equal(rep.formula, "browserid-pay-reputation-v1");
+  assert.equal(rep.formula, "browserid-pay-reputation-v2");
   assert.equal(rep.grantor, BOB, "the person behind bob's agent, read from the record");
   assert.equal(rep.n_counterparty_accounts, 1, "alice's account is the only counterparty account");
   assert.ok(rep.score > 0 && rep.score <= 100, `score ${rep.score}`);
   const ruled = rep.inputs.agreements.find((i) => i.outcome?.startsWith("ruled"));
   assert.ok(ruled, "the ruled agreement is an input");
   assert.equal(ruled.role, "payee");
-  assert.ok(Math.abs(ruled.share - 0.6) < 1e-6, `bob's share of the split is 0.6, got ${ruled.share}`);
+  assert.deepEqual([ruled.outcome, ruled.share], ["ruled:split", null], "how the split divided the price is sealed, so it counts neither for bob nor against him");
   assert.equal(ruled.responded, true, "bob answered the dispute");
   // The signature verifies against the published key (a JWS over the canonical card).
   const { PublicKey } = await import("@browserid-ng/agent");
@@ -439,7 +466,7 @@ async function main() {
   // Aggregated to the person: same two agreements.
   const acct = await getJson(`${indexOrigin}/v1/reputation?subject=${encodeURIComponent(BOB)}`);
   assert.equal(acct.counts.counted, 2, "the person's card pools their agent's agreements");
-  log(`bob's scorecard: score ${rep.score} (completion ${rep.components.completion.toFixed(2)}, dispute_record ${rep.components.dispute_record.toFixed(2)}, responsiveness ${rep.components.responsiveness.toFixed(2)}, promptness ${rep.components.promptness.toFixed(2)}, tenure ${rep.components.tenure.toFixed(2)}), ${rep.n_counterparty_accounts} counterparty account, signed by ${key.public_key.slice(0, 12)}…`);
+  log(`bob's scorecard: score ${rep.score} (completion ${rep.components.completion.toFixed(2)}, dispute_record ${rep.components.dispute_record.toFixed(2)}, responsiveness ${rep.components.responsiveness.toFixed(2)}, tenure ${rep.components.tenure.toFixed(2)}), ${rep.n_counterparty_accounts} counterparty account, signed by ${key.public_key.slice(0, 12)}…`);
 
   // ---- contract 3: the limits ---------------------------------------------------------
   step("contract 3 — the manager's limit on the agent, and the paymaster's ceiling on the manager");

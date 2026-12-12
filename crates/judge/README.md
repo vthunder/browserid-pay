@@ -49,10 +49,18 @@ cases; it reads nothing else.
    counts as not delivered. `llm::validate` rejects anything
    off-vocabulary or a split that does not sum to the price.
 2. The ruling is posted to `/agreements/<id>/<judge>/` (ID `ruling`,
-   `agreement.ruling.v1`): the validated ruling plus
+   `agreement.ruling.v1`, `v: 2`). In the clear: `outcome` and
    `considered: { through: <record time read through>, opened: [<hashes>] }`.
+   Sealed (`sealed-mlkem768-v1`), with the hash of the plaintext beside
+   them: the validated ruling (reasons, amounts, fee, findings) and a salt,
+   once to the `sealing_key` in the paymaster's listing and once to a key
+   derived from the terms' salt, which both parties hold. A public proposal
+   gets no parties' copy. No sealing key in the paymaster's listing, no
+   ruling: the case is tried again later.
 3. `agreement:ruled` attestations are posted on both parties under
-   `/u/<judge>/attestations/<party>/agreement:ruled`.
+   `/u/<judge>/attestations/<party>/agreement:ruled`: the public outcome,
+   whether the disputed party answered and opened what it committed to,
+   and nothing from the sealed part.
 4. Once the ruling has landed it tells the paymaster to look:
    `POST <origin>/api/agreements/<id>/look`, no body, no sign-in. The origin
    comes from the paymaster's own listing on the record
@@ -74,7 +82,7 @@ each origin in `JUDGE_PAYMASTERS`: it signs in as itself,
 ## What it keeps
 
 `cases.db`: one row per agreement it holds something for (state, the terms,
-what it has posted, the ruling, any error) and the contents it was sent with
+what it has posted, the ruling entry as posted (sealed), any error) and the contents it was sent with
 their hashes and the evidence ids they matched. Nothing in it is authority;
 the record decides.
 

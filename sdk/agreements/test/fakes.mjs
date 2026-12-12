@@ -10,6 +10,7 @@ import { KeyPair } from "@browserid-ng/agent";
 import {
   Agreements, MemoryChain, presentationRecords, CHAIN_SCOPES, agreementId, isAgreementId, writerPath, evidencePath, totalOf,
   commitment, combineParts, termsParts, termsCommitment, contentCommitment, generateSealingKey, open,
+  isSealedRuling, openRuling, rulingKey, sealRuling,
 } from "../index.mjs";
 
 export const REPO = "sbo+raw://avail:turing:506/";
@@ -18,6 +19,7 @@ export const PAYMASTER = "paymaster@dsp.fyi", JUDGE = "judge@dsp.fyi", MANAGER =
 const b64uJson = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const jwsLike = (claims) => `${b64uJson({ alg: "ML-DSA-44" })}.${b64uJson(claims)}.sig`;
 const minor = (s) => { const [a, b = ""] = String(s).split("."); return Number(a) * 100 + Number(b.padEnd(2, "0")); };
+const fmtMinor = (m) => (m / 100).toFixed(2);
 
 /** A four-part presentation in the fakes' own format: only the warrant says anything. */
 export function fakePresentation({ grantor, grantee, audience, scopes }) {
@@ -178,7 +180,7 @@ const personBehind = (entry) => entry.grantor || entry.author;
  * `POST /api/agreements/<id>/look`, `GET /api/agreements/<id>`.
  * `account(identity, { can_pay, can_be_paid })` stands in for `/admin/account`.
  */
-export async function fakePaymaster(chain, { identity = PAYMASTER, fee = "0.50", ruling_window_secs = 21600 } = {}) {
+export async function fakePaymaster(chain, { identity = PAYMASTER, fee = "0.50", ruling_window_secs = 21600, key = generateSealingKey() } = {}) {
   const accounts = new Map();   // identity -> { can_pay, can_be_paid }
   const agreements = new Map(); // id -> { state, outcome, dispute }
   const used = new Map();       // `${account}|${manager}` -> minor units committed
@@ -238,7 +240,7 @@ export async function fakePaymaster(chain, { identity = PAYMASTER, fee = "0.50",
     // 8
     if (!accounts.get(who.account)?.can_pay) return refuse(402, "payment_failed");
     used.set(key, (used.get(key) || 0) + total);
-    agreements.set(id, { state: "committed", outcome: null, dispute: null });
+    agreements.set(id, { state: "committed", outcome: null, dispute: null, price: minor(money.price.amount) });
     chain.put(writerPath(id, identity), "committed", { v: 1, id }, identity);
     return [200, { state: "committed" }];
   }
@@ -254,7 +256,18 @@ export async function fakePaymaster(chain, { identity = PAYMASTER, fee = "0.50",
     const ruling = dispute ? await a.by(a.adjudicator, "ruling") : null;
     const ruled = ruling && ruling.block > dispute.block ? ruling : null;
     if (ack && !(ruled && ruled.block < ack.block)) return settle("acknowledged");
-    if (ruled) return settle("ruled");
+    if (ruled) {
+      // A sealed ruling says in public only who won: what to pay is in the
+      // copy sealed to this paymaster. One it cannot carry out moves nothing,
+      // and the agreement says why.
+      try {
+        const r = isSealedRuling(ruled.payload) ? openRuling(ruled.payload, id, "paymaster", key.secretKey) : ruled.payload;
+        if (r.outcome === "split" && minor(r.split.payee) + minor(r.split.payer) !== e.price) throw Object.assign(new Error("the split does not add up"), { code: "ruling_does_not_add_up" });
+        e.paid = r.outcome === "split" ? r.split : r.outcome === "payee" ? { payee: fmtMinor(e.price), payer: "0.00" } : { payee: "0.00", payer: fmtMinor(e.price) };
+        delete e.refused;
+        return settle("ruled");
+      } catch (err) { e.refused = err.code || "ruling_invalid"; }
+    }
     if (dispute) {
       e.state = "disputed"; e.dispute = dispute.time;
       // Both parties naming the same replacement, past the ruling window.
@@ -296,15 +309,16 @@ export async function fakePaymaster(chain, { identity = PAYMASTER, fee = "0.50",
     if (method === "POST" && path === "/api/commit") return commit(body || {});
     if (method === "POST" && (m = /^\/api\/agreements\/([^/]+)\/look$/.exec(path))) {
       if (!agreements.has(m[1])) return refuse(404, "unknown_agreement");
-      return [200, { state: (await look(m[1])).state }];
+      const e = await look(m[1]);
+      return [200, { state: e.state, ...(e.refused ? { refused: e.refused } : {}) }];
     }
     if (method === "GET" && (m = /^\/api\/agreements\/([^/]+)$/.exec(path))) {
       const e = agreements.get(m[1]);
-      return e ? [200, { id: m[1], state: e.state, outcome: e.outcome }] : refuse(404, "unknown_agreement");
+      return e ? [200, { id: m[1], state: e.state, outcome: e.outcome, ...(e.refused ? { refused: e.refused } : {}) }] : refuse(404, "unknown_agreement");
     }
   });
-  listing = { v: 1, identity, origin: srv.origin, fee: { amount: fee, currency: "USD" }, currencies: ["USD"], ruling_window_secs, conformance: "browserid-pay-paymaster-v2" };
-  return { ...srv, identity, listing, account, accounts, agreements };
+  listing = { v: 1, identity, origin: srv.origin, fee: { amount: fee, currency: "USD" }, currencies: ["USD"], ruling_window_secs, sealing_key: key.publicKey, sealing_scheme: "sealed-mlkem768-v1", conformance: "browserid-pay-paymaster-v2" };
+  return { ...srv, identity, listing, account, accounts, agreements, key };
 }
 
 // ---- the adjudicator -----------------------------------------------------------
@@ -312,16 +326,19 @@ export async function fakePaymaster(chain, { identity = PAYMASTER, fee = "0.50",
 /**
  * `GET /.well-known/adjudicator`, `POST /api/material`, `POST /api/look`.
  * Opens and rules from the record as the real one does; the ruling itself is
- * canned (`ruling`). Set `rules = false` for an adjudicator that never rules.
+ * canned (`ruling`) and goes on the record sealed, as the real one's does.
+ * Set `rules = false` for an adjudicator that never rules; `spoil` (entry =>
+ * entry) changes the entry before it is written.
  */
 export async function fakeAdjudicator(chain, { identity = JUDGE, price = "5.00", response_window_secs = 300, key = generateSealingKey() } = {}) {
   const held = new Map(); // id -> { terms: bool, opened: Set of commitments whose content arrived }
   const self = {
     rules: true,
-    ruling: { outcome: "split", split: { payee: "30.00", payer: "20.00" }, fee: "escrow", reasoning: "Half was delivered." },
+    ruling: { outcome: "split", split: { payee: "30.00", payer: "20.00" }, fee: "escrow", reasoning: "Half was delivered.", late_party: "none", partial: true },
+    spoil: null,
   };
   let listing;
-  const mine = (id) => { if (!held.has(id)) held.set(id, { terms: false, opened: new Set() }); return held.get(id); };
+  const mine = (id) => { if (!held.has(id)) held.set(id, { terms: null, opened: new Set() }); return held.get(id); };
 
   async function look(id) {
     const a = isAgreementId(id) ? await readAgreement(chain, id) : null;
@@ -341,9 +358,15 @@ export async function fakeAdjudicator(chain, { identity = JUDGE, price = "5.00",
     const answered = a.kind("response").some((x) => x.payload.by === against);
     const now = await chain.now();
     if (!self.rules || !(answered || now > opened.time + opened.payload.window_secs)) return "open";
-    chain.put(at, "ruling", { v: 1, id, ...self.ruling, considered: { through: now, opened: [...h.opened] } }, identity);
-    // Tell the paymaster, found through its listing on the record.
+    // Sealed to the key in the paymaster's listing and, unless the proposal
+    // is public, to the key both parties derive from the terms.
     const pay = await chain.get(`/providers/paymasters/${a.p.paymaster}/`, "listing");
+    if (!pay?.payload?.sealing_key) return "open";
+    const plain = { v: 2, id, salt: randomBytes(32).toString("base64url"), ...self.ruling };
+    const partiesKey = a.p.mode === "public" ? undefined : rulingKey(id, h.terms)?.publicKey;
+    const entry = sealRuling(plain, { through: now, opened: [...h.opened] }, { partiesKey, paymasterKey: pay.payload.sealing_key });
+    chain.put(at, "ruling", self.spoil ? self.spoil(entry, { plain, partiesKey, paymasterKey: pay.payload.sealing_key }) : entry, identity);
+    // Tell the paymaster, found through its listing on the record.
     if (pay?.payload?.origin) await fetch(`${pay.payload.origin}/api/agreements/${id}/look`, { method: "POST" }).catch(() => {});
     return "ruled";
   }
@@ -362,7 +385,7 @@ export async function fakeAdjudicator(chain, { identity = JUDGE, price = "5.00",
       const h = mine(id);
       let matched = [];
       if (plain.terms !== undefined) {
-        if (a.p.mode !== "public" && termsCommitment(plain.terms) === a.p.commitment) { h.terms = true; matched = ["terms"]; }
+        if (a.p.mode !== "public" && termsCommitment(plain.terms) === a.p.commitment) { h.terms = plain.terms; matched = ["terms"]; }
       } else if (plain.content !== undefined) {
         const c = contentCommitment(plain.content);
         matched = a.evidence.filter((e) => ["delivery", "handoff"].includes(e.payload.kind) && e.payload.commitment === c).map((e) => e.id);
@@ -372,7 +395,7 @@ export async function fakeAdjudicator(chain, { identity = JUDGE, price = "5.00",
       return [200, { matched, state: await look(id) }];
     }
   });
-  listing = { v: 1, identity, origin: srv.origin, price: { amount: price, currency: "USD" }, sealing_key: key.publicKey, response_window_secs, conformance: "browserid-pay-adjudicator-v2" };
+  listing = { v: 1, identity, origin: srv.origin, price: { amount: price, currency: "USD" }, sealing_key: key.publicKey, sealing_scheme: "sealed-mlkem768-v1", response_window_secs, conformance: "browserid-pay-adjudicator-v2" };
   return Object.assign(self, srv, { identity, listing, key, held });
 }
 

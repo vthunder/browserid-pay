@@ -41,6 +41,9 @@ struct App {
     /// Reads agreements off the record: the record, not the caller, is what a
     /// commit is checked against and what a settlement is decided from.
     reader: Arc<dyn chain::ChainReader>,
+    /// The key rulings are sealed to for this paymaster; its public half is
+    /// in the listing.
+    seal: Arc<chain::seal::SealKey>,
 }
 
 impl App {
@@ -56,6 +59,7 @@ impl App {
             currency: &self.cfg.currency,
             fee_minor: fee_minor(&self.cfg),
             ruling_window_secs: self.cfg.ruling_window_secs,
+            seal: &self.seal,
         }
     }
 }
@@ -104,7 +108,12 @@ async fn main() -> anyhow::Result<()> {
         writer: writer.clone(),
         chain_audience: cfg.chain_audience.clone(),
     });
-    let app = App { cfg: Arc::new(cfg.clone()), db, verify: Arc::new(verify), publisher: publisher.clone(), identity: identity.clone(), reader: reader.clone(), deposits: Default::default() };
+    // The sealing key an adjudicator seals this paymaster's copy of a ruling
+    // to. One current key: replacing this file rotates it (the listing is
+    // posted again at the next start), and a ruling sealed to the old key
+    // and not yet settled is then refused, so rotate when none is waiting.
+    let seal = Arc::new(chain::seal::SealKey::load_or_create(&data.join("paymaster-seal-key.json"))?);
+    let app = App { cfg: Arc::new(cfg.clone()), db, verify: Arc::new(verify), publisher: publisher.clone(), identity: identity.clone(), reader: reader.clone(), deposits: Default::default(), seal: seal.clone() };
 
     // Load the identity, or provision it in the background (prints the approval
     // URL). In dev mode without a credential nothing is provisioned unless
@@ -166,7 +175,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         if let Some(me) = identity.email().await {
-            let want = publish::listing(&boot_cfg, &me);
+            let want = publish::listing(&boot_cfg, &me, &seal);
             if let Err(e) = chain::ensure_listing(&identity, reader.as_ref(), writer.as_ref(), &boot_cfg.chain_audience, "paymasters", &want).await {
                 tracing::error!("provider listing: {e:#}");
             }
@@ -326,6 +335,9 @@ async fn api_me(State(app): State<App>, headers: HeaderMap) -> Response {
                 "fees": { "paymaster": fm(e.paymaster_fee_minor), "adjudicator": fm(e.adjudicator_fee_minor) },
                 "contribution": { "amount": fm(e.contribution_minor), "recipient": e.contribution_recipient },
                 "currency": e.currency, "locked_at": e.committed_at, "settled_at": e.settled_at, "outcome": e.outcome,
+                // The ruling as this paymaster opened it: shown to the people
+                // behind the two parties and to nobody else.
+                "ruling": e.ruling_for_the_parties(), "ruling_refused": e.refused,
                 "money": money,
                 "links": { "index": format!("{}/v1/agreements/{}", app.cfg.index_origin.trim_end_matches('/'), e.id) },
             })
@@ -576,7 +588,7 @@ fn not_provisioned() -> Response {
 /// client that picked this paymaster by identity checks the two agree.
 async fn well_known(State(app): State<App>) -> Response {
     match app.identity.email().await {
-        Some(me) => Json(publish::listing(&app.cfg, &me)).into_response(),
+        Some(me) => Json(publish::listing(&app.cfg, &me, &app.seal)).into_response(),
         None => not_provisioned(),
     }
 }
@@ -673,7 +685,7 @@ async fn agreement_look(State(app): State<App>, axum::extract::Path(id): axum::e
     }
     let Some(me) = app.identity.email().await else { return not_provisioned() };
     match agreements::look(&app.ctx(&me), &id).await {
-        Ok(e) => Json(json!({ "state": e.state })).into_response(),
+        Ok(e) => Json(agreements::look_view(&e)).into_response(),
         Err(e) => refused(e),
     }
 }
@@ -742,6 +754,7 @@ mod tests {
             deposits: Default::default(),
             identity: Arc::new(chain::Identity::new(std::path::PathBuf::from("/nonexistent/identity.json"))),
             reader: Arc::new(FakeChain::default()),
+            seal: Arc::new(chain::seal::SealKey::from_secret([8u8; 64])),
         };
         (app, issuer)
     }
@@ -803,7 +816,9 @@ mod tests {
         assert_eq!(
             json_body(r).await,
             json!({ "v": 1, "identity": ME, "name": "Paymaster", "origin": ORIGIN, "fee": { "amount": "0.50", "currency": "USD" },
-                    "currencies": ["USD"], "ruling_window_secs": 21_600, "conformance": "browserid-pay-paymaster-v2" })
+                    "currencies": ["USD"], "ruling_window_secs": 21_600,
+                    "sealing_key": app.seal.public_b64(), "sealing_scheme": "sealed-mlkem768-v1",
+                    "conformance": "browserid-pay-paymaster-v2" })
         );
     }
 

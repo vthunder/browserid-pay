@@ -1,5 +1,11 @@
-//! The scorecard — `browserid-pay-reputation-v1`, one indexer's view
+//! The scorecard — `browserid-pay-reputation-v2`, one indexer's view
 //! (docs/plans/2026-09-16-reputation-design-draft.md, "The scorecard").
+//!
+//! v2 (2026-12-12): a ruling's reasons and amounts are sealed, so a ruling
+//! counts by its public outcome alone. `payee` or `payer` is a ruling for
+//! one side and against the other; `split` is neither. Nothing is read from
+//! a ruling's amounts or findings, and the v1 promptness component (late or
+//! partial findings) is gone.
 //!
 //! Everything here is computed from public, attributed objects; the card
 //! carries the references behind every number and is signed by this
@@ -19,7 +25,7 @@ use base64::Engine;
 use browserid_core::KeyPair;
 use serde_json::{json, Value};
 
-pub const FORMULA: &str = "browserid-pay-reputation-v1";
+pub const FORMULA: &str = "browserid-pay-reputation-v2";
 /// Tenure is the time since the subject's first proposal landed in the
 /// record, as a share of 90 days (in seconds).
 pub const SECS_90_DAYS: f64 = 7_776_000.0;
@@ -41,10 +47,10 @@ pub struct Input {
     pub counted: bool,
     pub why_not_counted: Option<&'static str>,
     pub outcome: Option<String>,
-    /// This side's share of the price on a ruling (0..1).
+    /// On a ruling for one side: 1 when it was this side, 0 when it was the
+    /// other. `None` on a `split` (how it was divided is not public) and
+    /// when there was no ruling.
     pub share: Option<f64>,
-    pub late: bool,
-    pub partial: bool,
     /// On a ruled dispute raised against this side: whether its `response`
     /// landed by `respond_by`. `None` when that question does not arise.
     pub responded: Option<bool>,
@@ -57,7 +63,6 @@ pub struct Components {
     pub completion: f64,
     pub dispute_record: f64,
     pub responsiveness: f64,
-    pub promptness: f64,
     pub tenure: f64,
 }
 
@@ -187,24 +192,18 @@ fn classify(a: &Agreement, subject: &str, ruled_att: Option<&Attestation>) -> Op
         None
     };
     // How it ended. The paymaster's `settled` entry says, once there is one;
-    // until then a ruling on the record stands as the outcome. On a ruling,
-    // this side's share comes from the ruling (split amounts), preferring the
-    // adjudicator's attestation `share` when present.
+    // until then a ruling on the record stands as the outcome. Only who won
+    // is read from a ruling: its amounts are sealed, so a `split` is neither
+    // for this side nor against it.
     let ruling = a.ruling.as_ref().filter(|_| a.settled_outcome.as_deref().map_or(true, |o| o == "ruled"));
     let (outcome, share) = match (ruling, a.settled_outcome.as_deref()) {
         (Some(r), _) => {
-            let att_share = ruled_att.and_then(|t| t.value.get("share")).and_then(|s| s.as_str()).and_then(|s| s.parse::<f64>().ok());
-            let payee_share = match r.get("outcome").and_then(|o| o.as_str()) {
-                Some("payee") => 1.0,
-                Some("payer") => 0.0,
-                _ => {
-                    let m = |k: &str| r["split"][k].as_str().and_then(|s| s.replace('.', "").parse::<f64>().ok()).unwrap_or(0.0);
-                    let (p, q) = (m("payee"), m("payer"));
-                    if p + q > 0.0 { p / (p + q) } else { 0.5 }
-                }
+            let won = r.get("outcome").and_then(|o| o.as_str());
+            let mine = match won {
+                Some(side @ ("payee" | "payer")) => Some(if side == role { 1.0 } else { 0.0 }),
+                _ => None,
             };
-            let mine = att_share.unwrap_or(if role == "payee" { payee_share } else { 1.0 - payee_share });
-            (Some(format!("ruled:{}", r.get("outcome").and_then(|o| o.as_str()).unwrap_or("?"))), Some(mine))
+            (Some(format!("ruled:{}", won.unwrap_or("?"))), mine)
         }
         // `acknowledged` or `abandoned`.
         (None, Some(o)) => (Some(o.to_string()), None),
@@ -222,8 +221,6 @@ fn classify(a: &Agreement, subject: &str, ruled_att: Option<&Attestation>) -> Op
         why_not_counted: why_not,
         outcome,
         share,
-        late: flag("late").unwrap_or(false),
-        partial: flag("partial").unwrap_or(false),
         responded: ruling.and_then(|_| responded(a, me)),
         reveals_matched: flag("reveals_matched"),
         references: a.references.clone(),
@@ -294,11 +291,6 @@ pub fn scorecard(index: &Index, subject: &str, now: Option<i64>) -> Result<Value
     // ruled disputes say.
     let misses = counted.iter().filter(|i| i.responded == Some(false) || i.reveals_matched == Some(false)).count() as i32;
     let responsiveness = 0.5f64.powi(misses);
-    // Promptness (draft "The scorecard"): each late or partial finding
-    // against me in a ruling costs 0.1, floor 0. Multiplies the headline.
-    let late = counted.iter().filter(|i| i.late).count() as f64;
-    let late_findings = counted.iter().filter(|i| i.late || i.partial).count() as f64;
-    let promptness = (1.0 - 0.1 * late_findings).max(0.0);
     let tenure = match (first_time, now) {
         (Some(first), Some(now)) => ((now - first).max(0) as f64 / SECS_90_DAYS).min(1.0),
         _ => 0.0,
@@ -313,16 +305,16 @@ pub fn scorecard(index: &Index, subject: &str, now: Option<i64>) -> Result<Value
         s.len()
     };
     let breadth = 0.5 + 0.5 * ((1.0 + n_accounts as f64).log2() / 4.0).min(1.0);
-    let score = 100.0 * completion * dispute_record * (0.7 + 0.3 * responsiveness) * breadth * promptness;
+    let score = 100.0 * completion * dispute_record * (0.7 + 0.3 * responsiveness) * breadth;
     let grantor = inputs.iter().find_map(|i| i.my_grantor.clone());
     let att_refs: Vec<Value> = ruled_atts.iter().map(|t| json!(t.reference)).collect();
     Ok(json!({
         "subject": subject,
         "grantor": grantor,
         "score": (score * 10.0).round() / 10.0,
-        "components": Components { completion, dispute_record, responsiveness, promptness, tenure },
+        "components": Components { completion, dispute_record, responsiveness, tenure },
         "n_counterparty_accounts": n_accounts,
-        "counts": { "counted": counted.len(), "settled_ok": settled_ok, "ruled_mostly_for": ruled_mostly_for, "rulings_against": rulings_against, "late": late, "response_misses": misses },
+        "counts": { "counted": counted.len(), "settled_ok": settled_ok, "ruled_mostly_for": ruled_mostly_for, "rulings_against": rulings_against, "response_misses": misses },
         "inputs": { "agreements": inputs, "attestations": att_refs },
         "formula": FORMULA,
         "view": "one indexer's subjective view; recompute from the references. Accounts are not people and nothing here is sybil-proof.",
@@ -431,32 +423,50 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_ruling_hurts_and_the_judge_flags_are_read() {
-        let ruling = json!({ "outcome": "split", "split": { "payee": "10.00", "payer": "40.00" }, "late_party": "payee", "partial": true });
+    fn a_lost_ruling_hurts_and_only_who_won_is_read() {
+        let ruling = json!({ "v": 2, "outcome": "payer", "sealed": { "commitment": "sha256:c" } });
         let (id, objs) = contract("r", 10, "a1@x", "bob+agent@y", "acct-a@x", "acct-b@y", Some(ruling));
-        let att = obj("/u/judge@d/attestations/bob+agent@y/", "agreement:ruled", 20, "attestation.v1", json!({ "subject": "bob+agent@y", "type": "agreement:ruled", "value": { "contract": id, "role": "payee", "share": "0.2000", "late": true, "partial": true }, "issued_at": 1 }));
+        // An attestation from before rulings were sealed may still carry a
+        // share and findings; none of it is read.
+        let att = obj("/u/judge@d/attestations/bob+agent@y/", "agreement:ruled", 20, "attestation.v1", json!({ "subject": "bob+agent@y", "type": "agreement:ruled", "value": { "contract": id, "role": "payee", "share": "0.9000", "late": true, "partial": true }, "issued_at": 1 }));
         // bob never answered the dispute.
         let ix = build(objs, vec![att]);
         let card = scorecard(&ix, "bob+agent@y", NOW).unwrap();
         let i = &card["inputs"]["agreements"][0];
         assert_eq!(i["counted"], true);
         assert_eq!(i["state"], "settled");
-        assert_eq!(i["outcome"], "ruled:split");
-        assert_eq!(i["share"], 0.2);
-        assert_eq!(i["late"], true);
+        assert_eq!(i["outcome"], "ruled:payer");
+        assert_eq!(i["share"], 0.0);
+        assert!(i.get("late").is_none() && i.get("partial").is_none());
         assert_eq!(i["responded"], false);
         assert_eq!(card["counts"]["rulings_against"], 1.0);
         assert_eq!(card["components"]["dispute_record"], 0.0);
-        assert_eq!(card["components"]["promptness"], 0.9);
+        assert!(card["components"].get("promptness").is_none());
         assert_eq!(card["components"]["responsiveness"], 0.5);
         assert_eq!(card["score"], 0.0);
-        // The payer side of the same ruling: share 0.8, mostly for. It raised
-        // the dispute, so nobody was waiting on an answer from it.
+        assert_eq!(card["formula"], "browserid-pay-reputation-v2");
+        // The payer side of the same ruling: it won. It raised the dispute,
+        // so nobody was waiting on an answer from it.
         let card_a = scorecard(&ix, "a1@x", NOW).unwrap();
         assert_eq!(card_a["counts"]["ruled_mostly_for"], 1.0);
         assert_eq!(card_a["inputs"]["agreements"][0]["responded"], Value::Null);
         assert_eq!(card_a["components"]["responsiveness"], 1.0);
         assert!(card_a["score"].as_f64().unwrap() > 20.0);
+    }
+
+    /// How a split divided the price is sealed, so a split counts neither
+    /// for a side nor against it.
+    #[test]
+    fn a_split_is_neither_for_nor_against() {
+        let (_, objs) = contract("r", 10, "a1@x", "bob@y", "acct-a@x", "acct-b@y", Some(json!({ "v": 2, "outcome": "split" })));
+        let ix = build(objs, vec![]);
+        for who in ["a1@x", "bob@y"] {
+            let card = scorecard(&ix, who, NOW).unwrap();
+            let i = &card["inputs"]["agreements"][0];
+            assert_eq!((&i["outcome"], &i["share"]), (&json!("ruled:split"), &Value::Null), "{who}");
+            assert_eq!((card["counts"]["ruled_mostly_for"].as_f64(), card["counts"]["rulings_against"].as_f64()), (Some(0.0), Some(0.0)), "{who}");
+            assert_eq!(card["components"]["dispute_record"], 1.0, "{who}");
+        }
     }
 
     /// Responsiveness is read off the record: the case opens at block 14

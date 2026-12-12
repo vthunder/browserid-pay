@@ -99,6 +99,17 @@ disputed, `dispute` gives `disputed_by`, `respond_by` (the adjudicator's
 adjudicator the agreement currently names: the proposal's, or the one in the
 paymaster's `adjudicator` entry after a replacement.
 
+**A ruling's reasons and amounts are sealed.** On the record a ruling says
+who won (`outcome`: `payee` | `payer` | `split`) and what was looked at
+(`considered`). `status(id).ruling` gives that to anyone. A party that holds
+the terms also gets the sealed part, opened and checked against the
+commitment on the record: `unsealed: true` with `reasoning`, `split` (the
+amounts), `fee`, `late_party`, `partial`. Anyone else gets `unsealed: false`
+and `why` (`not_a_party`, `no_terms`, `public_proposal`, or the check that
+failed). `openRuling`, `rulingKey`, `publicRuling` and `sealRuling` are the
+pieces (`src/ruling.mjs`). A paymaster that refuses a ruling says so in
+`look(id).result.refused`.
+
 Where things go: each writer has its own place, `/agreements/<id>/<writer>/`
 (`writerPath(id, writer)`), and the record lets only that writer create there.
 The proposal and acceptance sit under their party, evidence under

@@ -159,8 +159,9 @@ pub fn provision_spec(cfg: &Config) -> ProvisionSpec {
 /// The paymaster's listing: what it posts at
 /// `/providers/paymasters/<identity>/listing` and serves at
 /// `/.well-known/paymaster`. A client uses the paymaster only when the two
-/// agree on `identity` and `origin`.
-pub fn listing(cfg: &Config, me: &str) -> Value {
+/// agree on `identity` and `origin`. `sealing_key` is the one current key an
+/// adjudicator seals this paymaster's copy of a ruling to.
+pub fn listing(cfg: &Config, me: &str, seal: &chain::seal::SealKey) -> Value {
     json!({
         "v": 1,
         "identity": me,
@@ -169,6 +170,8 @@ pub fn listing(cfg: &Config, me: &str) -> Value {
         "fee": { "amount": cfg.fee, "currency": cfg.currency },
         "currencies": [cfg.currency],
         "ruling_window_secs": cfg.ruling_window_secs,
+        "sealing_key": seal.public_b64(),
+        "sealing_scheme": chain::seal::SCHEME,
         "conformance": "browserid-pay-paymaster-v2",
     })
 }

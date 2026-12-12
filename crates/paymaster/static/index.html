@@ -516,7 +516,9 @@ function agreementHtml(a) {
   const terms = `price ${money(a.price)} · adjudicator ${esc(split(a.adjudicator).local)}${a.outcome === 'acknowledged' ? ' (not needed)' : ''}` +
     (a.contribution && n(a.contribution.amount) > 0 ? ` · contribution ${money(a.contribution.amount)} to ${esc(a.contribution.recipient || '')}` : '');
   const record = chain.get(a.id);
-  const ruled = (record && record.ruling) || null;
+  // Reasons and amounts are sealed on the public record: they come from this
+  // paymaster's own opened copy, for the people behind the two parties.
+  const ruled = a.ruling || (record && record.ruling) || null;
   return `<div class="agr-card ${esc(a.state)}" id="agr-${esc(a.id)}" data-open="${esc(a.id)}">
     <div class="agr-head">
       <span style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
@@ -599,7 +601,7 @@ function timelineEvents(a, e, kase) {
     evs.push({ side: sideOf(ev.by), who: nick(ev.by), words, block: ev.block, sub });
   }
   if (e.ruling_block && e.ruling) {
-    const r = e.ruling, s = r.split || {};
+    const r = e.ruling, s = (a.ruling && a.ruling.split) || r.split || {};
     const detail = r.outcome === 'split' && s.payee != null
       ? ` — ${money(s.payee)} to ${nick(payee)}, ${money(s.payer)} back to ${nick(payer)}`
       : r.outcome === 'payee' ? ` — the price to ${nick(payee)}`
@@ -627,7 +629,7 @@ function timelinePanel(a) {
   const payerId = a.role === 'payee' ? a.their_agent : a.my_agent;
   const payeeId = a.role === 'payee' ? a.my_agent : a.their_agent;
   const evs = timelineEvents(a, e, kase);
-  const ruled = (e && e.ruling) || null;
+  const ruled = (e && e.ruling) ? { ...e.ruling, ...(a.ruling || {}) } : null;
   const body = !e ? '<div class="loading">Reading the public record…</div>'
     : !evs.length ? '<div class="loading">No public record for this agreement yet.</div>'
     : evs.map(ev => {
@@ -688,7 +690,7 @@ function timelinePanel(a) {
 const expanded = new Set();
 const long = t => String(t || '').length > 260;
 
-const COMP_LABEL = { completion:'completion', dispute_record:'dispute record', responsiveness:'responsiveness', promptness:'promptness', tenure:'tenure' };
+const COMP_LABEL = { completion:'completion', dispute_record:'dispute record', responsiveness:'responsiveness', tenure:'tenure' };
 function compNote(key, card) {
   const c = card.counts || {};
   const counted = c.counted || 0;
@@ -700,7 +702,6 @@ function compNote(key, card) {
                       : 'no agreements yet — a fresh identity starts at 0.50';
     case 'dispute_record': return c.rulings_against ? `${c.rulings_against} ruling${c.rulings_against === 1 ? '' : 's'} against` : 'no rulings against';
     case 'responsiveness': return c.response_misses ? `${c.response_misses} dispute${c.response_misses === 1 ? '' : 's'} not answered in the window` : 'no disputes to answer yet';
-    case 'promptness': return c.late ? `${c.late} late or partial finding${c.late === 1 ? '' : 's'}` : 'no late or partial findings';
     case 'tenure': return 'share of a 90-day history on chain';
     default: return '';
   }

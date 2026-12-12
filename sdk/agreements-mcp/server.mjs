@@ -422,7 +422,7 @@ server.registerTool("next_step", {
 
 server.registerTool("agreement_status", {
   title: "Agreement status",
-  description: "Where an agreement stands, read from the record: stage (proposed / binding / active = money committed / delivered / acknowledged / disputed / ruled / settled), the entries behind it (`committed` and `settled` by the paymaster, `opened` and `ruling` by the adjudicator), and while disputed: who disputed, respond_by (UNIX seconds on the record's clock) and whether you must respond. Only `settled` is final; `outcome` then says how (acknowledged / ruled / abandoned).",
+  description: "Where an agreement stands, read from the record: stage (proposed / binding / active = money committed / delivered / acknowledged / disputed / ruled / settled), the entries behind it (`committed` and `settled` by the paymaster, `opened` and `ruling` by the adjudicator; a ruling's reasons and amounts are sealed to the two parties and the paymaster, so `ruling` carries `reasoning` and `split` only for a party that holds the terms (`unsealed: true`), and otherwise just who won), and while disputed: who disputed, respond_by (UNIX seconds on the record's clock) and whether you must respond. Only `settled` is final; `outcome` then says how (acknowledged / ruled / abandoned).",
   inputSchema: { id: z.string() },
 }, ({ id }) => run((a) => a.status(id)));
 
