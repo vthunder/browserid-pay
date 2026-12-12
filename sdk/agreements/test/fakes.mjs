@@ -401,43 +401,100 @@ export async function fakeAdjudicator(chain, { identity = JUDGE, price = "5.00",
 
 // ---- the manager ---------------------------------------------------------------
 
+/** The paymaster's refusal codes as a manager passes them on (agreement-v1, "The manager's route"). */
+const FROM_PAYMASTER = { no_grant: "no_ceiling", wrong_paymaster: "unsupported_paymaster", payee_not_set_up: "counterparty_not_set_up", record_unavailable: "paymaster_unavailable", not_provisioned: "paymaster_unavailable" };
+
 /**
- * `POST /api/commit { presentation, agreement, terms }`: the agent signed in
- * as itself. Applies that agent's limits, then asks the paymaster under the
- * person's grant and passes the answer back. `connect` and `connectAgent`
- * stand in for the manager's own setup screens. `reputation(subject, indexer)`
- * answers a score; the default asks the indexer the limit names.
+ * agreement-v1, "The manager's route": `POST /api/agents/check`,
+ * `POST /api/commit` and `POST /api/requests/poll`, each with the agent
+ * signed in as itself. Applies that agent's limits (`paused`, `single_deal`
+ * against the price, `min_reputation`); over `single_deal`, or over the
+ * paymaster's ceiling, it asks the person: `answer(id, "allow" | "decline" |
+ * "expire")` stands in for the person's answer. `connect` and `connectAgent`
+ * stand in for the manager's own setup screens. `reputation(subject,
+ * indexer)` answers a score; the default asks the indexer the limit names.
  */
 export async function fakeManager(chain, { identity = MANAGER, paymaster, reputation } = {}) {
   const people = new Map(); // person -> the grant presentation they gave this manager
   const agents = new Map(); // agent -> { person, limits }
+  const requests = new Map(); // id -> { agent, agreement, terms, kind, state, result }
+  const committed = new Set(); // `${agent}|${agreement}`
   const score = reputation || (async (subject, indexer) => (await (await fetch(`${indexer}/v1/reputation?subject=${encodeURIComponent(subject)}`)).json()).score);
-  const srv = await listen(async ({ method, path, body }) => {
-    if (!(method === "POST" && path === "/api/commit")) return;
-    const v = await fakeVerify(body?.presentation || "", srv.origin);
-    const a = v.ok ? agents.get(v.grantee || v.email) : null;
-    if (!a) return refuse(403, "unknown_agent");
-    const { limits, person } = a;
-    if (limits.paused) return refuse(403, "paused");
-    const ag = isAgreementId(body.agreement) ? await readAgreement(chain, body.agreement) : null;
-    const money = ag?.p.mode === "public" ? termsParts(ag.p.terms).money : body.terms?.money;
-    if (limits.max_per_deal && (!money || totalOf(money) > minor(limits.max_per_deal))) return refuse(403, "over_agent_limit");
-    if (limits.min_reputation) {
-      const other = ag?.parties.find((w) => w !== (v.grantee || v.email));
-      const s = other ? await score(other, limits.min_reputation.indexer).catch(() => null) : null;
-      if (!(Number(s) >= limits.min_reputation.score)) return refuse(403, "reputation_below_minimum");
-    }
+  const no = (status, error, fix = "agent") => [status, { ok: false, error, detail: error, fix }];
+  const asked = (r) => [200, { ok: false, asked: r.id, error: r.kind, detail: `asked the person: ${r.kind}`, poll: `${srv.origin}/api/requests/poll`, interval: 0, expires_at: Math.floor(Date.now() / 1000) + 86400 }];
+  const ask = (agent, agreement, terms, kind) => {
+    const open = [...requests.values()].find((r) => r.agent === agent && r.agreement === agreement && r.state === "open");
+    if (open) return open;
+    const r = { id: requests.size + 1, agent, agreement, terms, kind, state: "open", result: null };
+    requests.set(r.id, r);
+    return r;
+  };
+
+  // The agent signed in as itself: no `pay:` scope, its own grant or `login`, never a chain.
+  const signedIn = async (presentation) => {
+    const v = await fakeVerify(presentation || "", srv.origin);
+    const scopes = (v.scopes || []).map((x) => (typeof x === "string" ? x : x.scope));
+    if (!v.ok || v.manager || scopes.some((x) => x.startsWith("pay:")) || (v.email !== v.grantee && !scopes.includes("login"))) return null;
+    return v.grantee;
+  };
+
+  async function toPaymaster(person, agreement, terms) {
     const r = await fetch(`${paymaster}/api/commit`, { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ presentation: people.get(person), agreement: body.agreement, terms: body.terms }) });
-    return [r.status, await r.json().catch(() => ({}))];
+      body: JSON.stringify({ presentation: people.get(person), agreement, terms }) });
+    const j = await r.json().catch(() => ({}));
+    return r.ok ? [200, { ok: true, state: "committed", repeat: false }] : [r.status, { ok: false, error: FROM_PAYMASTER[j.error] || j.error, detail: j.detail, fix: "later" }];
+  }
+
+  const srv = await listen(async ({ method, path, body }) => {
+    if (method !== "POST" || !["/api/agents/check", "/api/commit", "/api/requests/poll"].includes(path)) return;
+    const who = await signedIn(body?.presentation);
+    if (!who) return no(401, "not_signed_in");
+    const a = agents.get(who);
+    if (!a) return no(404, "unknown_agent");
+    if (path === "/api/requests/poll") {
+      const r = requests.get(body.id);
+      if (!r || r.agent !== who) return no(404, "unknown_request");
+      return [200, r.state === "open" ? { status: "open", expires_at: 0, interval: 0 } : r.state === "allowed" ? { status: "allowed", commit: r.result } : { status: r.state, detail: "No money moved." }];
+    }
+    const { limits, person } = a;
+    const check = path === "/api/agents/check";
+    const refuse = (status, error, fix) => (check ? [200, no(status, error, fix)[1]] : no(status, error, fix));
+    if (limits.paused) return refuse(403, "paused", "owner");
+    const money = check ? body.deal : body.terms?.money;
+    const ag = check ? null : (isAgreementId(body.agreement) ? await readAgreement(chain, body.agreement) : null);
+    const allowed = [...requests.values()].some((r) => r.agent === who && r.agreement === (check ? null : body.agreement) && r.state === "allowed");
+    if (!check && committed.has(`${who}|${body.agreement}`)) return [200, { ok: true, state: "committed", repeat: true }];
+    if (limits.min_reputation) {
+      const other = check ? body.deal?.counterparty : ag?.parties.find((w) => w !== who);
+      const s = other ? await score(other, limits.min_reputation.indexer).catch(() => null) : null;
+      if (!(Number(s) >= limits.min_reputation.score)) return refuse(403, "reputation_below_minimum", "owner");
+    }
+    if (!allowed && limits.single_deal && minor(money?.price?.amount ?? "0") > minor(limits.single_deal)) {
+      return asked(ask(who, check ? null : body.agreement, check ? null : body.terms, "over_limit"));
+    }
+    if (check) return [200, { ok: true, deal: { currency: money.price.currency, total: fmtMinor(totalOf(money)) } }];
+    const [status, out] = await toPaymaster(person, body.agreement, body.terms);
+    if (out.error === "over_ceiling") return asked(ask(who, body.agreement, body.terms, "over_ceiling"));
+    if (out.ok) committed.add(`${who}|${body.agreement}`);
+    return [status, out];
   });
   return {
-    ...srv, identity, agents,
+    ...srv, identity, agents, requests,
     /** A person gives this manager their grant at the paymaster: `pay:setup` and `pay:commit` up to `cap`. */
     connect(person, cap = { amount: "1000.00", currency: "USD", window: "P1M" }) {
       people.set(person, fakePresentation({ grantor: person, grantee: identity, audience: paymaster, scopes: ["pay:setup", { scope: "pay:commit", cap }] }));
     },
     connectAgent(agent, person, limits = {}) { agents.set(agent, { person, limits }); },
+    /** The person answers a request. Allowing one made at commit commits the deal there and then. */
+    async answer(id, answer) {
+      const r = requests.get(id);
+      if (answer !== "allow") { r.state = answer === "decline" ? "declined" : "expired"; return; }
+      r.state = "allowed";
+      if (!r.agreement) return;
+      const [, out] = await toPaymaster(agents.get(r.agent).person, r.agreement, r.terms);
+      if (out.ok) committed.add(`${r.agent}|${r.agreement}`);
+      r.result = out;
+    },
   };
 }
 

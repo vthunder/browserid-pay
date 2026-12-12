@@ -9,7 +9,7 @@ MCP server for [`@browserid-ng/agreements`](../agreements). Add to an MCP host:
 
 Uses the identity file `@browserid-ng/wallet` provisions
 (`~/.browserid-wallet/identity.json`, or `AGREEMENTS_IDENTITY`); provision one
-there first. Tools: `propose`, `accept`, `commit`, `deliver`, `settle`,
+there first. Tools: `propose`, `accept`, `check`, `commit`, `deliver`, `settle`,
 `dispute`, `agreement_status`, `discover`. When a tool needs a warrant the
 human has not approved, the result starts with `APPROVE_URL:` — show it.
 

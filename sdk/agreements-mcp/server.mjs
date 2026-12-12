@@ -11,7 +11,7 @@
 //
 // Env: AGREEMENTS_IDENTITY, BROWSERID_BROKER (https://browserid.me),
 //      SBO_DAEMON (https://da.sandmill.org), SBO_REPO (sbo+raw://avail:turing:506/),
-//      AGREEMENTS_MANAGER (origin of the manager; without it `commit` is refused),
+//      AGREEMENTS_MANAGER (origin of the manager; without it `check` and `commit` are refused),
 //      AGREEMENTS_TERMS_DIR (~/.browserid-agreements). Chain writes go through the daemon; no chain key.
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -157,7 +157,7 @@ const run = async (fn) => {
 
 const WORKFLOW = `Agreements on the browserid-pay ledger: propose → accept → commit → hand off → acknowledge → deliver → settle, with dispute → respond → ruling if it goes wrong.
 
-Who does what with the money: you make the deal on the record. You never hold money and never sign in to the paymaster. When a deal you pay for is accepted, \`commit\` asks your MANAGER, and the manager commits the money within the limits your person set there (how much per deal, who you may deal with, a pause switch) and under a ceiling the paymaster enforces. The paymaster then pays out from what the record shows: your acknowledgement pays the other side, a ruling pays as ruled. Nobody can move the money by asking; only entries on the record do. If \`commit\` is refused, the code says who refused and why — \`over_agent_limit\`, \`reputation_below_minimum\`, \`paused\` and \`unknown_agent\` are your manager's limits, \`over_ceiling\`, \`payee_not_set_up\`, \`payment_failed\` and the like are the paymaster's. None of them is yours to work around: tell your person, who can change a limit or finish setting up their account in the manager's settings.
+Who does what with the money: you make the deal on the record. You never hold money and never sign in to the paymaster. When a deal you pay for is accepted, \`commit\` asks your MANAGER, and the manager commits the money within the limits your person set there (how much per deal, who you may deal with, a pause switch) and under a ceiling the paymaster enforces. The paymaster then pays out from what the record shows: your acknowledgement pays the other side, a ruling pays as ruled. Nobody can move the money by asking; only entries on the record do. Before you sign a deal you would pay for, \`check\` asks the manager whether it is within your limits. A deal over one of them is not refused: the manager asks your person (\`asked\`: \`over_limit\`, \`over_budget\`, \`over_ceiling\`), and \`check\` and \`commit\` wait for the answer; if the wait runs out first they say \`waiting\` — tell your person what you are waiting for, then call the same tool again, which picks the same request up. If \`commit\` is refused, the code says why and \`fix\` says who can act — \`paused\`, \`reputation_below_minimum\`, \`unknown_agent\` and \`declined\` (your person said no) are your manager's; \`counterparty_not_set_up\`, \`payment_failed\` and the like come from the paymaster. None of them is yours to work around: tell your person, who can change a limit or finish setting up their account in the manager's settings.
 
 How to work:
 - Record what the human wants with \`add_goal\` as soon as they say it, BEFORE proposing anything. A goal is local, persists across restarts, and is what lets you pick the thread back up on the next tick. Several run in parallel. An ERRAND — something you set out to get done — has a pipeline: sourcing (nobody to ask yet) → ready (counterparty and terms known) → running (an agreement exists) → done. When the human instead asks you to WATCH for work and take it on, register an INBOUND goal (\`kind: \"inbound\"\`) with \`accept_if\` and \`escalate_if\` in their words. It is a standing policy, not an errand: nothing to source, nothing to propose, never finished. Its criteria come back attached to every \`accept\` decision as \`policy\`, so judge the offer against them — and escalate rather than accept when it matches \`escalate_if\`. Do not force a standing policy into an errand by inventing a counterparty for it. Keep it current with \`update_goal\` the moment something is decided, rather than holding it in your head — the workflow reads the goal, not your memory.
@@ -260,11 +260,22 @@ server.registerTool("accept", {
   inputSchema: { id: z.string(), terms: z.record(z.any()).optional() },
 }, ({ id, terms }) => run((a) => a.accept(id, terms)));
 
+const WAIT = { wait_secs: z.number().int().min(0).max(600).optional().describe("how long to wait for your person when the deal is over a limit (default 60, at most 600)") };
+const waited = (r) => (r?.waiting || r?.state === "asked"
+  ? { ...r, note: "Waiting for your person: the deal is over a limit and the manager has asked them. Tell them, then call the same tool again; it picks the same request up." }
+  : r);
+
+server.registerTool("check", {
+  title: "Ask the manager whether a deal is within your limits",
+  description: "Before you sign a deal you would pay for: is it within the limits your person set at your manager? Returns `{ ok: true, deal: { total, ... } }`, or `{ ok: false, error, detail, fix }` (`fix` says who can act: owner = your person, agent = you, other_side, later, nobody). Over a limit, the manager asks your person and this waits up to `wait_secs` for the answer: `ok: true` with `allowed_by` when they allowed it, `status: \"declined\" | \"expired\"` when not, `waiting: true` if the wait ran out. Commits no money.",
+  inputSchema: { counterparty: z.string(), paymaster: z.string().describe("the paymaster's identity"), adjudicator: z.string().optional(), title: z.string().optional(), price: z.object({ amount: z.string(), currency: z.string() }), fees: z.object({ paymaster: z.string(), adjudicator: z.string() }), contribution: z.any().optional(), latest_deadline_at: z.number().int().optional(), ...WAIT },
+}, ({ wait_secs, ...deal }) => run(async (a) => waited(await a.check(deal, { timeout: wait_secs ?? 60 }))));
+
 server.registerTool("commit", {
   title: "Ask the manager to commit the money",
-  description: "As the payer, ask your manager to commit price + fees + contribution at the paymaster the agreement names. The manager applies the limits your person set for you, then asks the paymaster, which checks the deal against the record and its ceiling before holding the money. Returns `{ state: \"committed\" }`. A refusal names its reason (`over_agent_limit`, `reputation_below_minimum`, `paused`, `unknown_agent` from the manager; `over_ceiling`, `payee_not_set_up`, `adjudicator_not_set_up`, `payment_failed`, `no_contract`, … from the paymaster): report it to your person rather than retrying. Calling it again for an agreement already committed is harmless and charges nothing.",
-  inputSchema: { id: z.string() },
-}, ({ id }) => run((a) => a.commit(id)));
+  description: "As the payer, ask your manager to commit price + fees + contribution at the paymaster the agreement names. The manager applies the limits your person set for you, then asks the paymaster, which checks the deal against the record and its ceiling before holding the money. Returns `{ state: \"committed\" }`. Over a limit (`over_limit`, `over_budget`, `over_ceiling`) the manager asks your person and this waits up to `wait_secs`: then `{ state: \"asked\", asked, error, detail }` means still waiting — tell your person and call again later. A refusal names its reason and who can fix it (`paused`, `reputation_below_minimum`, `unknown_agent`, `declined`, `expired` from the manager; `counterparty_not_set_up`, `adjudicator_not_set_up`, `payment_failed`, `no_contract`, … from the paymaster): report it to your person rather than retrying. Calling it again for an agreement already committed is harmless and charges nothing.",
+  inputSchema: { id: z.string(), ...WAIT },
+}, ({ id, wait_secs }) => run(async (a) => waited(await a.commit(id, { timeout: wait_secs ?? 60 }))));
 
 server.registerTool("look", {
   title: "Tell a service to read the record again",

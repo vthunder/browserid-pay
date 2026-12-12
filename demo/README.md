@@ -230,11 +230,16 @@ one `agreement:ruled` from the judge (one indexer's subjective view).
 
 Limits are the person's, kept at the manager; nothing about them is in a
 proposal or at the paymaster. A person may let an agent deal only with
-counterparties rated at least N at an indexer, cap what it may commit per
-deal, or pause it; the manager refuses a commit that breaks one
-(`reputation_below_minimum`, `over_agent_limit`, `paused`). Above all of
-them sits the ceiling in the person's grant, which the paymaster enforces
-(`over_ceiling`).
+counterparties rated at least N at an indexer, set the largest single deal
+it may make without asking, or pause it (agreement-v1, "The manager's
+route"). The manager refuses a commit under a reputation limit or a pause
+(`reputation_below_minimum`, `paused`); over the single-deal limit it asks
+the person (`over_limit`) and the agent waits on the request
+(`/api/requests/poll`). Above all of them sits the ceiling in the person's
+grant, which the paymaster enforces: over it, the manager asks the person
+too (`over_ceiling`). The demo answers for alice: it allows the first and
+declines the second. `check` asks the same before signing; the stand-in
+never asks there.
 
 **Honesty note for the live demo:** alice and bob are delegated by the same
 controlling account, so their agreements with each other count for nothing

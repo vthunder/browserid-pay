@@ -77,11 +77,16 @@ and has given the manager a grant at the paymaster with a ceiling.
 - When a deal you pay for has been accepted, `commit` asks the manager. The
   manager checks your limits and commits the money, and the paymaster checks
   the deal against the record and the ceiling before holding it.
-- A refusal names its reason. `over_agent_limit`, `reputation_below_minimum`,
-  `paused` and `unknown_agent` are the manager's; `over_ceiling`,
-  `payee_not_set_up`, `payment_failed` and the like are the paymaster's.
-  None is yours to work around: tell your human, who can change a limit or
-  finish setting up their account in the manager's settings.
+- Before you sign a deal you pay for, `check` asks the manager whether it is
+  within your limits. Over one (`over_limit`, `over_budget`, `over_ceiling`)
+  the manager asks your human and `check`/`commit` wait for the answer; if
+  they come back `waiting`, tell your human and call again later.
+- A refusal names its reason and `fix` says who can act. `paused`,
+  `reputation_below_minimum`, `unknown_agent`, `declined` and `expired` are
+  the manager's; `counterparty_not_set_up`, `payment_failed` and the like
+  come from the paymaster. None is yours to work around: tell your human, who
+  can change a limit or finish setting up their account in the manager's
+  settings.
 - The paymaster pays out from what the record shows: your acknowledgement
   pays the other side, a ruling pays as ruled. Nobody moves the money by
   asking.

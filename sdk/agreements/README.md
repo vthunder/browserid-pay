@@ -35,7 +35,11 @@ send(bob, p.id, p.terms);                           // p.id = "agr_" + base64url
 await bob.accept(p.id, termsFromAlice);
 
 // 3. commit — the payer asks its manager, which asks the paymaster under the person's grant.
-await me.commit(p.id);                              // { state: "committed" }, or an AgreementError whose code says who refused
+//    (Before signing, `me.check(deal)` asks the manager whether the deal is within my limits.)
+//    Over a limit, the manager asks my person; commit polls until they answer.
+await me.commit(p.id, { onAsked: (a) => tell(a.detail), timeout: 600 });
+                                                    // { state: "committed" }, or { state: "asked", asked } when the wait
+                                                    // ran out, or an AgreementError whose code says who refused
 
 // 4. deliver — bob writes a delivery commitment (the content goes off the record).
 await bob.deliver(p.id, { content: summaries, note: "done" });
@@ -55,9 +59,12 @@ await me.look(p.id);     // tell the service that owes the next entry to read th
 database; scopes `action:post`, `path:/agreements/**`, `path:/u/<me>/**`,
 `path:/communities/**`). The first write raises a consent request at the
 broker and hands the approve URL to `onApproveUrl`. Nothing is asked at the
-paymaster or the adjudicator. For `commit` the agent signs in to the manager
-as itself: the SDK asks the host for that through `obtainWarrants` with
-`{ audience: <manager>, scopes: ["login"], self: true }`.
+paymaster or the adjudicator. For `check` and `commit` the agent signs in to
+the manager as itself (agreement-v1, "The manager's route"): the SDK asks the
+host for that through `obtainWarrants` with
+`{ audience: <manager>, scopes: ["login"], self: true }`, unless the host
+already added the sign-in its manager handed it (Dulybound's `sign_in`,
+`agent.addGrant(grant)`); `renewGrant(<manager>)` keeps that one fresh.
 
 **Managed agents.** An agent whose manager connected it holds no warrant of
 its own for the record. It holds what the manager handed it, five objects
@@ -153,7 +160,7 @@ them), `goalStore`, `windows`, `http`.
 ## MCP
 
 [`../agreements-mcp`](../agreements-mcp) wraps this in an MCP server with
-tools `propose`, `accept`, `commit`, `deliver`, `settle`, `dispute`,
+tools `propose`, `accept`, `check`, `commit`, `deliver`, `settle`, `dispute`,
 `respond`, `look`, `agreement_status`, `discover` and more
 (`AGREEMENTS_MANAGER` names the manager). Separate package so this one stays
 free of the MCP SDK.

@@ -473,15 +473,25 @@ async function main() {
   // Alice tells the manager: my agent may deal only with agents rated at
   // least N at this indexer. That is the manager's own data; the paymaster
   // never hears of it.
+  // And: a deal priced over 40.00 is put to her first.
   const threshold = Math.max(1, Math.floor(rep.score) - 5);
-  manager.connectAgent(ALICE_AGENT, ALICE, { min_reputation: { indexer: indexOrigin, score: threshold } });
+  manager.connectAgent(ALICE_AGENT, ALICE, { min_reputation: { indexer: indexOrigin, score: threshold }, single_deal: "40.00" });
   const p3 = await alice.sdk.propose(TERMS, { acceptor: BOB_AGENT });
   assert.equal(p3.proposal.min_reputation, undefined, "the limit is not in the proposal");
+  // Before accepting, the agent may ask its manager whether the deal is within its limits.
+  const preflight = await alice.sdk.check({ counterparty: BOB_AGENT, paymaster: ESCROW, price: TERMS.price, fees: p3.terms.fees });
+  assert.equal(preflight.ok, true, JSON.stringify(preflight));
   await bob.sdk.accept(p3.id, p3.terms);
-  assert.deepEqual(await alice.sdk.commit(p3.id), { state: "committed" });
+  // Over the single-deal limit: the manager asks alice, the agent waits on
+  // the request, alice allows it (the demo answers for her) and the manager
+  // commits it then and there.
+  const asked3 = [];
+  const c3 = await alice.sdk.commit(p3.id, { timeout: 30, onAsked: async (a) => { asked3.push(a); await manager.answer(a.asked, "allow"); } });
+  assert.deepEqual(asked3.map((a) => a.error), ["over_limit"], "asked once, over the single-deal limit");
+  assert.deepEqual(c3, { state: "committed", asked: asked3[0].asked });
   await entry(ESCROW, p3.id, "committed", alice.sdk);
   assert.equal((await balance(alice)).balance, "57.00", "113 − 56");
-  log(`committed ${p3.id} under "only agents rated ≥ ${threshold}": bob is rated ${rep.score}`);
+  log(`committed ${p3.id} under "only agents rated ≥ ${threshold}": bob is rated ${rep.score}; over the 40.00 single-deal limit, asked alice (request ${asked3[0].asked}) and she allowed it`);
 
   // A limit bob does not meet: the manager refuses and the paymaster is never asked.
   manager.connectAgent(ALICE_AGENT, ALICE, { min_reputation: { indexer: indexOrigin, score: 99 } });
@@ -493,12 +503,16 @@ async function main() {
 
   // With that limit lifted the manager passes it on, and the paymaster refuses:
   // three commits have used 168.00 of alice's 200.00 ceiling, and 56.00 more does not fit.
+  // The manager asks alice for more room; she declines.
   manager.connectAgent(ALICE_AGENT, ALICE);
   assert.equal(await used(), 168);
-  await assert.rejects(alice.sdk.commit(p4.id), (e) => e.code === "over_ceiling", "the paymaster refuses: over the ceiling in alice's grant");
+  const asked4 = [];
+  await assert.rejects(alice.sdk.commit(p4.id, { timeout: 30, onAsked: async (a) => { asked4.push(a); await manager.answer(a.asked, "decline"); } }),
+    (e) => e.code === "declined", "over the ceiling in alice's grant: she is asked, and declines");
+  assert.deepEqual(asked4.map((a) => a.error), ["over_ceiling"]);
   assert.equal(daemon.get(writerPath(p4.id, ESCROW), "committed"), null, "nothing was committed");
   assert.equal((await balance(alice)).balance, "57.00", "and nothing was charged");
-  log(`refused ${p4.id} by the paymaster: over_ceiling (168.00 of 200.00 used)`);
+  log(`${p4.id} over the paymaster's ceiling (168.00 of 200.00 used): asked alice, she declined`);
 
   // ---- contract 4: cutting an agent off -----------------------------------------------
   step("contract 4 — bob cuts his agent off, and its next write is refused");
@@ -525,7 +539,7 @@ async function main() {
   await assert.rejects(manager.registerAgent(SPARE, "ag.spare"), /agent_revoked/, "a retired registration is final");
   log(`bob revoked ${BOB_AGENT}: its acceptance of ${p5.id} was refused; alice's agent is untouched`);
 
-  console.log("\nOK — settled by acknowledgement; settled by ruling; the limits: one commit allowed under the manager's reputation limit, one refused by it, one refused by the paymaster's ceiling; and an agent cut off by its person, its next write refused.");
+  console.log("\nOK — settled by acknowledgement; settled by ruling; the limits: one commit over the single-deal limit, put to the person and allowed, one refused under the reputation limit, one over the paymaster's ceiling, put to the person and declined; and an agent cut off by its person, its next write refused.");
 }
 
 main()

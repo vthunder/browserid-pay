@@ -50,10 +50,13 @@ agent records) and keeps their limits.
 acceptor's agent writes `acceptance`. Binding from then. The terms travel
 between the two agents off the record.
 
-**3. Committing.** The paying agent → its manager `POST /api/commit`, signed
-in as itself. The manager applies that agent's limits, then → paymaster
-`POST /api/commit` under the person's grant. The paymaster checks the deal
-against the record, takes the money, and writes `committed`.
+**3. Committing.** The paying agent may ask its manager first
+(`POST /api/agents/check`, before it signs). Once the deal is binding:
+agent → manager `POST /api/commit`, signed in as itself. The manager applies
+that agent's limits (over one, it asks the person and the agent polls for
+the answer), then → paymaster `POST /api/commit` under the person's grant.
+The paymaster checks the deal against the record, takes the money, and
+writes `committed`.
 
 **4. Settling by acknowledgement.** The payee's agent writes a `delivery`.
 The payer's agent writes an `acknowledgement`, then tells the paymaster to
@@ -481,20 +484,64 @@ signing in there as itself (`/api/accounts/setup`, `payout=on`).
 
 ## The manager's route
 
-`POST <manager>/api/commit { presentation, agreement, terms: { money, rest_hash } }`
-— `presentation` is the agent signed in as itself for the manager's origin.
-The manager checks the agent is one it has connected for a person, applies
-that agent's limits, then calls the paymaster's `/api/commit` with the
-person's grant and passes the answer back. Its own refusals:
-`unknown_agent`, `paused`, `over_agent_limit`, `reputation_below_minimum`
-(the other party's scorecard at the indexer the limit names).
+Every body carries `presentation`: the agent signed in as itself for the
+manager's origin (four objects; see "Signed in as itself"). The agent is
+the acting identity of that presentation, never one a body names. A managed
+agent's seven objects are refused here: they carry its person's authority,
+not the agent's own. Errors are `{ ok: false, error, detail, fix }`; `fix`
+is who can act: `owner` | `agent` | `other_side` | `later` | `nobody`.
+
+| Call | Body | Answer |
+|---|---|---|
+| `POST <manager>/api/agents/check` | `{ presentation, deal: { counterparty, paymaster, adjudicator?, title?, price, fees, contribution?, latest_deadline_at? } }` | always `200`: `{ ok: true, deal: { currency, price, paymaster_fee, adjudicator_fee, contribution, total }, allowed_by? }` \| asked \| an error |
+| `POST <manager>/api/commit` | `{ presentation, agreement, terms: { money, rest_hash } }` | `200 { ok: true, state: "committed", repeat }` \| `200` asked \| `4xx/5xx` an error |
+| `POST <manager>/api/requests/poll` | `{ presentation, id }` | `{ status: "open", expires_at, interval }` \| `{ status: "allowed", commit }` \| `{ status: "declined" \| "expired", detail }` |
+
+`check` is optional, before signing; `deal` takes the money members as the
+terms carry them. Amounts are decimal strings. **Asked**: the deal is over a
+limit, so the manager has asked the person:
+`{ ok: false, asked: <request id>, error: <kind>, detail, poll, interval, expires_at }`,
+`kind` one of `over_limit` (the price, over the agent's largest single
+deal), `over_budget` (the total, over what is left of its budget this month),
+`over_ceiling` (over what the paymaster says is left; it comes first). The
+agent polls every `interval` seconds until `allowed`, `declined` or
+`expired` (a day). On `allowed` it calls again: `commit` is then
+`{ ok: true, … }` (`repeat: true` when the person's answer committed it),
+`check` has `allowed_by`. `poll.commit` is what committing came to for a
+request made at commit, `null` for one made at `check`. Asked again for the
+same deal, the manager answers with the same request.
+
+| `error` | Status | `fix` | When |
+|---|---|---|---|
+| `not_signed_in` | 401 | agent | no presentation, or not the agent signed in as itself for this origin |
+| `unknown_agent` | 404 | agent | no agent of that identity is connected here |
+| `unknown_request` | 404 | agent | poll: the caller has no request of that id |
+| `paused`, `cut_off`, `removed` | 403 | owner, nobody, nobody | the agent's standing |
+| `not_allowed` | 403 | owner | the person withdrew managing agents |
+| `no_ceiling` | 403 | owner | the manager holds no usable grant at the paymaster (paymaster `no_grant`) |
+| `bad_request` | 400 | agent | malformed body |
+| `unsupported_paymaster` | 400 | agent | not a paymaster this manager uses (paymaster `wrong_paymaster`) |
+| `unsupported_currency`, `fee_too_low`, `terms_mismatch` | 400 | agent | as the paymaster has them |
+| `paymaster_not_set_up` | 403 | owner | `check`: the person's account cannot pay (selling: cannot be paid) |
+| `reputation_below_minimum` | 403 | owner | the other side's score at the indexer, below the agent's minimum |
+| `over_limit` | 403 | owner | `check`, selling: a job over the agent's largest |
+| `not_your_agent` | 403 | agent | not the paying side, or a selling agent committing |
+| `no_contract` | 409 | agent | not binding on the record yet |
+| `counterparty_not_set_up`, `adjudicator_not_set_up`, `recipient_not_set_up` | 409 | other_side | paymaster `payee_not_set_up`, …: cannot be paid |
+| `payment_failed` | 402 | owner | the charge failed |
+| `record_unavailable`, `paymaster_unavailable`, `paymaster_unreachable` | 503 | later | the record, or the paymaster, cannot be read or does not answer |
+| `paymaster_error` | 502 | later | any other paymaster refusal |
+
+`check` answers each of these with `200` and the same body, except
+`not_signed_in` and `unknown_agent`. The paymaster's `over_ceiling` reaches
+the agent only as asked.
 
 ## Who may call what
 
 | Call | Caller | Authority |
 |---|---|---|
 | write `proposal` / `acceptance` / evidence | a party's agent | its agent record under its person's grant to the manager (or a record-write grant straight from its person) |
-| manager `POST /api/commit` | the paying agent | signed in as itself; must be connected there |
+| manager `POST /api/agents/check`, `/api/commit`, `/api/requests/poll` | the agent (commit: the paying agent) | signed in as itself, four objects; must be connected there |
 | paymaster `POST /api/accounts/setup`, `/status` | the manager; or an account as itself | `pay:setup` (status also `pay:commit`); or self |
 | paymaster `POST /api/commit` | the manager | `pay:commit` with a cap |
 | paymaster `POST /api/agreements/<id>/look`, `GET /api/agreements/<id>` | anyone | none: it acts on the record |

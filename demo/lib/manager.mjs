@@ -31,18 +31,24 @@
 //   the form itself);
 // - a scorecard is read from the indexer and its signature is not checked.
 //
-// HTTP: `POST /api/commit { presentation, agreement, terms: { money, rest_hash } }`
-// → the paymaster's answer, or `403 { error, detail }` with `unknown_agent`,
-// `paused`, `over_agent_limit` or `reputation_below_minimum`.
+// HTTP: agreement-v1, "The manager's route": `POST /api/agents/check`,
+// `POST /api/commit` and `POST /api/requests/poll`, with that section's
+// answers and refusal names. Over the agent's `single_deal`, or over the
+// paymaster's ceiling, it asks the person: `answer(id, "allow" | "decline")`
+// stands in for the person's answer (a real manager has a page for it).
+// `check` here never asks; it answers what commit would.
 // `POST /api/grants { presentation }` → `{ grants: [{ audience, grant }] }`:
 // the calling agent's managed grants, each with a fresh agent record (a
-// record lasts a day). Both take the agent signed in as itself. `GET /healthz`.
+// record lasts a day). All take the agent signed in as itself. `GET /healthz`.
 import { createServer } from "node:http";
 import { DeviceAgent, AgentManager, MANAGE_AGENTS } from "@browserid-ng/agent";
 import { presentationRecords, agreementId, isAgreementId, writerPath, termsParts, totalOf } from "@browserid-ng/agreements";
 
 const minor = (s) => { const [a, b = ""] = String(s).split("."); return Number(a) * 100 + Number(b.padEnd(2, "0")); };
 const trim = (u) => String(u).replace(/\/+$/, "");
+const fmt = (m) => `${Math.floor(m / 100)}.${String(m % 100).padStart(2, "0")}`;
+/** An error in agreement-v1's manager's route: `[status, { ok: false, error, detail, fix }]`. */
+const no = (status, error, fix, detail) => [status, { ok: false, error, detail, fix }];
 
 async function postJson(url, body) {
   const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -75,6 +81,8 @@ export class ReferenceManager {
     this.records = new AgentManager({ authCert: c.agent_device_cert, authKey: c.device_key, configCert: c.config_cert, configKey: c.config_key });
     this.people = new Map(); // person -> Map(paymaster origin -> DeviceAgent holding that person's grant)
     this.agents = new Map(); // agent identity -> { person, limits, holder?, registrations? }
+    this.requests = new Map(); // id -> { agent, agreement, terms, kind, state, commit, expires_at }
+    this.onAsked = null; // (request) => void: the demo answering for the person
     this.server = null;
     this.origin = null;
   }
@@ -128,7 +136,7 @@ export class ReferenceManager {
 
   /**
    * Connect one of a person's agents, with its limits:
-   * `{ max_per_deal?: "25.00", min_reputation?: { indexer, score }, paused?: true }`.
+   * `{ single_deal?: "25.00" (the largest price without asking), min_reputation?: { indexer, score }, paused?: true }`.
    * Calling it again replaces the limits and keeps the registration.
    */
   connectAgent(agent, person, limits = {}) {
@@ -182,10 +190,18 @@ export class ReferenceManager {
     delete known.registrations;
   }
 
-  /** The agent a sign-in to this manager is from (signed in as itself), or null. */
+  /**
+   * The agent a sign-in to this manager is from, or null: signed in as
+   * itself (agreement-v1), so no `pay:` scope, its own grant or `login`, and
+   * never a managed agent's chain.
+   */
   async #signedIn(presentation) {
     const v = await this.verify(presentation || "", this.origin).catch(() => null);
-    return v?.ok ? (v.grantee || v.email) : null;
+    if (!v?.ok || v.manager) return null;
+    const scopes = (v.scopes || []).map((x) => (typeof x === "string" ? x : x?.scope));
+    if (scopes.some((x) => String(x).startsWith("pay:"))) return null;
+    const grantee = v.grantee || v.email;
+    return grantee === v.email || scopes.includes("login") ? grantee : null;
   }
 
   /** The presentation of `person`'s grant for the paymaster at `origin`, or null when there is none. */
@@ -242,45 +258,129 @@ export class ReferenceManager {
     return null;
   }
 
-  /** Returns `[status, body]`. */
+  // The paymaster's refusal codes, as agreement-v1's manager's route names them.
+  static FROM_PAYMASTER = {
+    no_grant: ["no_ceiling", 403, "owner"], wrong_paymaster: ["unsupported_paymaster", 400, "agent"],
+    payee_not_set_up: ["counterparty_not_set_up", 409, "other_side"], adjudicator_not_set_up: ["adjudicator_not_set_up", 409, "other_side"],
+    recipient_not_set_up: ["recipient_not_set_up", 409, "other_side"], payment_failed: ["payment_failed", 402, "owner"],
+    record_unavailable: ["paymaster_unavailable", 503, "later"], not_your_agent: ["not_your_agent", 403, "agent"],
+    no_contract: ["no_contract", 409, "agent"], unsupported_currency: ["unsupported_currency", 400, "agent"],
+    fee_too_low: ["fee_too_low", 400, "agent"], terms_mismatch: ["terms_mismatch", 400, "agent"], bad_request: ["bad_request", 400, "agent"],
+  };
+
+  /** Ask the paymaster under the person's grant: `[status, body]` in the manager's route's shape. */
+  async #toPaymaster(person, p, agreement, terms) {
+    let pay;
+    try { pay = await this.paymaster(p.paymaster); } catch (e) { return no(400, "unsupported_paymaster", "agent", e.message); }
+    const grant = await this.#grant(person, pay.origin);
+    if (!grant) return no(403, "no_ceiling", "owner", `${person} has given no grant for ${pay.origin}`);
+    const r = await postJson(`${pay.origin}/api/commit`, { presentation: grant, agreement, terms }).catch(() => null);
+    if (!r) return no(503, "paymaster_unreachable", "later", `${pay.origin} did not answer`);
+    if (r.ok) return [200, { ok: true, state: "committed", repeat: false }];
+    if (r.body?.error === "over_ceiling") return [409, { ok: false, error: "over_ceiling", detail: r.body.detail }];
+    const [error, status, fix] = ReferenceManager.FROM_PAYMASTER[r.body?.error] || ["paymaster_error", 502, "later"];
+    return no(status, error, fix, r.body?.detail || r.body?.error || `paymaster answered ${r.status}`);
+  }
+
+  /** Put a deal to the person: the open request for it, or a new one. */
+  #ask(agent, agreement, terms, kind, detail) {
+    let r = [...this.requests.values()].find((x) => x.agent === agent && x.agreement === agreement && x.state === "open");
+    if (!r) {
+      r = { id: this.requests.size + 1, agent, agreement, terms, kind, detail, state: "open", commit: null, expires_at: Math.floor(Date.now() / 1000) + 86400 };
+      this.requests.set(r.id, r);
+      queueMicrotask(() => this.onAsked?.(r));
+    }
+    return [200, { ok: false, asked: r.id, error: r.kind, detail: r.detail, poll: `${this.origin}/api/requests/poll`, interval: 1, expires_at: r.expires_at }];
+  }
+
+  /**
+   * The person's answer to a request. Allowing one commits the deal at the
+   * paymaster there and then, past the limit that raised it; `poll` says
+   * what that came to.
+   */
+  async answer(id, answer) {
+    const r = this.requests.get(id);
+    if (!r || r.state !== "open") throw new Error(`no open request ${id}`);
+    if (answer !== "allow") { r.state = "declined"; return r; }
+    const known = this.agents.get(r.agent);
+    const p = await this.#proposal(r.agreement).catch(() => null);
+    const [, body] = p ? await this.#toPaymaster(known.person, p, r.agreement, r.terms) : no(409, "no_contract", "agent", "no such proposal on the record");
+    Object.assign(r, { state: "allowed", commit: body.error === "over_ceiling" ? { ok: false, error: "over_ceiling", detail: body.detail, fix: "owner" } : body });
+    return r;
+  }
+
+  /** The agent's limits, applied to the deal: null, or the refusal or the ask. */
+  async #limits(who, known, p, agreement, terms, money) {
+    const { limits } = known;
+    if (limits.paused) return no(403, "paused", "owner", `${who} is paused`);
+    if (limits.min_reputation) {
+      const { indexer, score: min } = limits.min_reputation;
+      // At commit, the other party on the record; at check, the deal's counterparty.
+      const other = p ? [p.parties.proposer, p.parties.acceptor].find((x) => x !== who) : agreement ? null : money?.counterparty;
+      const card = other
+        ? await fetch(`${trim(indexer)}/v1/reputation?subject=${encodeURIComponent(other)}`).then((r) => (r.ok ? r.json() : null)).catch(() => null)
+        : null;
+      if (!(Number(card?.score) >= min)) {
+        return no(403, "reputation_below_minimum", "owner", card ? `${other} is rated ${card.score} at ${indexer}; ${who} needs ${min}` : `no scorecard for the other party at ${indexer}`);
+      }
+    }
+    const allowed = [...this.requests.values()].some((r) => r.agent === who && r.agreement === agreement && r.state === "allowed");
+    if (limits.single_deal != null && !allowed) {
+      const price = money?.price?.amount;
+      if (price == null || minor(price) > minor(limits.single_deal)) {
+        return agreement ? this.#ask(who, agreement, terms, "over_limit", `${price} is over ${who}'s largest single deal, ${limits.single_deal}: its person has been asked`) : null;
+      }
+    }
+    return null;
+  }
+
+  /** `POST /api/agents/check`: before signing. Here it never asks; always 200 once the caller is known. */
+  async check({ presentation, deal } = {}) {
+    const who = await this.#signedIn(presentation);
+    if (!who) return no(401, "not_signed_in", "agent", "sign in to this manager as the agent itself");
+    const known = this.agents.get(who);
+    if (!known) return no(404, "unknown_agent", "agent", `${who} is not connected here`);
+    if (!deal?.price?.amount) return [200, no(400, "bad_request", "agent", "deal.price is missing")[1]];
+    const refused = await this.#limits(who, known, null, null, null, deal);
+    if (refused) return [200, refused[1]];
+    let total = null;
+    try { total = totalOf({ ...deal, contribution: deal.contribution || { percentage: 0 } }); } catch {}
+    return [200, { ok: true, deal: { currency: deal.price.currency, price: deal.price.amount, paymaster_fee: deal.fees?.paymaster, adjudicator_fee: deal.fees?.adjudicator, total: total == null ? null : fmt(total) } }];
+  }
+
+  /** `POST /api/commit`: returns `[status, body]`. */
   async commit({ presentation, agreement, terms } = {}) {
-    const refuse = (error, detail) => [403, { error, detail }];
     // The agent signed in as itself: the acting identity is what counts.
     const who = await this.#signedIn(presentation);
-    const known = who ? this.agents.get(who) : null;
-    if (!known) return refuse("unknown_agent", who ? `${who} is not connected here` : "the sign-in did not verify for this manager");
-    const { person, limits } = known;
-    if (limits.paused) return refuse("paused", `${who} is paused`);
+    if (!who) return no(401, "not_signed_in", "agent", "sign in to this manager as the agent itself");
+    const known = this.agents.get(who);
+    if (!known) return no(404, "unknown_agent", "agent", `${who} is not connected here`);
+    // Allowed by the person: what that came to.
+    const done = [...this.requests.values()].find((r) => r.agent === who && r.agreement === agreement && r.state === "allowed" && r.commit?.ok);
+    if (done) return [200, { ok: true, state: "committed", repeat: true }];
 
     // The agreement is read from the record. Whether it is a deal at all is
     // the paymaster's to check; here it gives the other party and the paymaster.
     const p = await this.#proposal(agreement).catch(() => null);
     const money = p?.mode === "public" ? termsParts(p.terms).money : terms?.money;
-    if (limits.max_per_deal != null) {
-      let total = null;
-      try { total = totalOf(money); } catch {}
-      if (total == null || total > minor(limits.max_per_deal)) {
-        return refuse("over_agent_limit", `${who} may commit at most ${limits.max_per_deal} per deal`);
-      }
-    }
-    if (limits.min_reputation) {
-      const { indexer, score: min } = limits.min_reputation;
-      const other = p ? [p.parties.proposer, p.parties.acceptor].find((x) => x !== who) : null;
-      const card = other
-        ? await fetch(`${trim(indexer)}/v1/reputation?subject=${encodeURIComponent(other)}`).then((r) => (r.ok ? r.json() : null)).catch(() => null)
-        : null;
-      const score = Number(card?.score);
-      if (!(score >= min)) {
-        return refuse("reputation_below_minimum", card ? `${other} is rated ${card.score} at ${indexer}; ${who} needs ${min}` : `no scorecard for the other party at ${indexer}`);
-      }
-    }
-    if (!p) return [409, { error: "no_contract", detail: "no such proposal on the record" }];
-    let pay;
-    try { pay = await this.paymaster(p.paymaster); } catch (e) { return [409, { error: "wrong_paymaster", detail: e.message }]; }
-    const grant = await this.#grant(person, pay.origin);
-    if (!grant) return refuse("no_grant", `${person} has given no grant for ${pay.origin}`);
-    const r = await postJson(`${pay.origin}/api/commit`, { presentation: grant, agreement, terms });
-    return [r.status, r.body];
+    const refused = await this.#limits(who, known, p, agreement, terms, money);
+    if (refused) return refused;
+    if (!p) return no(409, "no_contract", "agent", "no such proposal on the record");
+    const out = await this.#toPaymaster(known.person, p, agreement, terms);
+    if (out[1].error === "over_ceiling") return this.#ask(who, agreement, terms, "over_ceiling", `over what is left of ${known.person}'s ceiling at the paymaster: its person has been asked`);
+    return out;
+  }
+
+  /** `POST /api/requests/poll`: the caller's own requests only. */
+  async poll({ presentation, id } = {}) {
+    const who = await this.#signedIn(presentation);
+    if (!who) return no(401, "not_signed_in", "agent", "sign in to this manager as the agent itself");
+    if (!this.agents.has(who)) return no(404, "unknown_agent", "agent", `${who} is not connected here`);
+    const r = this.requests.get(id);
+    if (!r || r.agent !== who) return no(404, "unknown_request", "agent", "this agent has no request of that number");
+    if (r.state === "open") return [200, { status: "open", expires_at: r.expires_at, interval: 1 }];
+    if (r.state === "allowed") return [200, { status: "allowed", commit: r.commit }];
+    return [200, { status: r.state, detail: "No money moved." }];
   }
 
   async listen(port = 0) {
@@ -288,17 +388,19 @@ export class ReferenceManager {
       const json = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
       const u = new URL(req.url, "http://x");
       if (req.method === "GET" && u.pathname === "/healthz") return json(200, { ok: true });
-      if (req.method === "POST" && (u.pathname === "/api/commit" || u.pathname === "/api/grants")) {
+      const routes = { "/api/commit": "commit", "/api/agents/check": "check", "/api/requests/poll": "poll" };
+      if (req.method === "POST" && (routes[u.pathname] || u.pathname === "/api/grants")) {
         const chunks = [];
         for await (const c of req) chunks.push(c);
         let body;
-        try { body = JSON.parse(Buffer.concat(chunks).toString()); } catch { return json(400, { error: "bad_request", detail: "body is not JSON" }); }
+        try { body = JSON.parse(Buffer.concat(chunks).toString()); } catch { return json(...no(400, "bad_request", "agent", "body is not JSON")); }
         try {
-          if (u.pathname === "/api/commit") return json(...(await this.commit(body)));
+          if (routes[u.pathname]) return json(...(await this[routes[u.pathname]](body)));
           const who = await this.#signedIn(body.presentation);
-          if (!who || !this.agents.has(who)) return json(403, { error: "unknown_agent", detail: who ? `${who} is not connected here` : "the sign-in did not verify for this manager" });
+          if (!who) return json(...no(401, "not_signed_in", "agent", "sign in to this manager as the agent itself"));
+          if (!this.agents.has(who)) return json(...no(404, "unknown_agent", "agent", `${who} is not connected here`));
           return json(200, { grants: this.grantsFor(who) });
-        } catch (e) { return json(502, { error: "manager_failed", detail: String(e?.message || e) }); }
+        } catch (e) { return json(...no(502, "paymaster_error", "later", String(e?.message || e))); }
       }
       json(404, { error: "no_route" });
     });

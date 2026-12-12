@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { writerPath } from "../index.mjs";
-import { fakeWorld, fakeManager, PAYMASTER, JUDGE } from "./fakes.mjs";
+import { fakeWorld, fakeManager, fakePresentation, fakeManagedGrant, PAYMASTER, JUDGE, MANAGER } from "./fakes.mjs";
 
 const TERMS = {
   title: "Summarize 10 papers",
@@ -43,18 +43,19 @@ test("the manager applies the limits a person set for the agent", async () => {
 
     limit({ paused: true });
     await assert.rejects(w.alice.sdk.commit(p.id), refusedWith("paused"));
-    limit({ max_per_deal: "55.99" }); // the deal is 56.00 with fees and contribution
-    await assert.rejects(w.alice.sdk.commit(p.id), refusedWith("over_agent_limit"));
-    limit({ max_per_deal: "56.00", min_reputation: { indexer: "http://index.test", score: 41 } });
+    limit({ single_deal: "49.99" }); // the price is 50.00: the person is asked
+    const waiting = await w.alice.sdk.commit(p.id, { timeout: 0 });
+    assert.deepEqual([waiting.state, waiting.error], ["asked", "over_limit"]);
+    limit({ single_deal: "50.00", min_reputation: { indexer: "http://index.test", score: 41 } });
     await assert.rejects(w.alice.sdk.commit(p.id), refusedWith("reputation_below_minimum"));
     assert.equal(w.paymaster.calls.filter((c) => c.path === "/api/commit").length, 0, "a refusal by the manager never reaches the paymaster");
 
-    limit({ max_per_deal: "56.00", min_reputation: { indexer: "http://index.test", score: 40 } });
+    limit({ single_deal: "50.00", min_reputation: { indexer: "http://index.test", score: 40 } });
     assert.deepEqual(await w.alice.sdk.commit(p.id), { state: "committed" });
   } finally { await rated.close(); await w.close(); }
 });
 
-test("the paymaster's own refusals come back through the manager with its code", async () => {
+test("the paymaster's own refusals come back through the manager with the manager's code", async () => {
   const w = await fakeWorld();
   try {
     // The ceiling in the person's grant: 60.00 covers one 56.00 deal, not two.
@@ -62,7 +63,8 @@ test("the paymaster's own refusals come back through the manager with its code",
     const p1 = await agreed(w);
     await w.alice.sdk.commit(p1.id);
     const p2 = await agreed(w, w.alice, w.bob, { ...TERMS, title: "second" });
-    await assert.rejects(w.alice.sdk.commit(p2.id), refusedWith("over_ceiling"));
+    // Over the ceiling the manager asks the person; she declines.
+    await assert.rejects(w.alice.sdk.commit(p2.id, { onAsked: (a) => { assert.equal(a.error, "over_ceiling"); return w.manager.answer(a.asked, "decline"); } }), refusedWith("declined"));
     assert.equal((await w.alice.sdk.status(p2.id)).stage, "binding", "nothing was committed");
 
     // The other side cannot be paid here.
@@ -70,7 +72,7 @@ test("the paymaster's own refusals come back through the manager with its code",
     w.paymaster.account("ca@people.test", { can_be_paid: false });
     w.manager.connect("al@people.test");
     const p3 = await agreed(w, w.alice, carol);
-    await assert.rejects(w.alice.sdk.commit(p3.id), refusedWith("payee_not_set_up"));
+    await assert.rejects(w.alice.sdk.commit(p3.id), refusedWith("counterparty_not_set_up"));
 
     // Somebody else's agent: dave's manager grant is dave's, the proposal was written for al.
     const dave = w.mk("dave@z.test", "da@people.test");
@@ -87,6 +89,80 @@ test("the paymaster's own refusals come back through the manager with its code",
     // An adjudicator with no account here.
     w.paymaster.account(JUDGE, { can_be_paid: false });
     await assert.rejects(w.alice.sdk.commit(p4.id), refusedWith("adjudicator_not_set_up"));
+  } finally { await w.close(); }
+});
+
+test("over a limit the agent waits for its person: allowed, declined, expired, or still waiting", async () => {
+  const w = await fakeWorld();
+  try {
+    w.manager.connectAgent("alice@x.test", "al@people.test", { single_deal: "40.00" });
+    const told = [];
+    const onAsked = (answer) => (a) => { told.push(a); return answer && w.manager.answer(a.asked, answer); };
+
+    // Allowed: the person's answer commits it, and the agent's next call sees that.
+    const p1 = await agreed(w);
+    assert.deepEqual(await w.alice.sdk.commit(p1.id, { onAsked: onAsked("allow") }), { state: "committed", asked: 1 });
+    assert.deepEqual(told.map((a) => [a.asked, a.error, a.ok]), [[1, "over_limit", false]], "told once, with the request");
+    assert.match(told[0].poll, /\/api\/requests\/poll$/);
+    assert.equal(w.paymaster.calls.filter((c) => c.path === "/api/commit").length, 1, "committed once");
+    assert.equal((await w.alice.sdk.status(p1.id)).stage, "active");
+    assert.ok(w.manager.calls.some((c) => c.path === "/api/requests/poll" && c.body.id === 1 && c.body.presentation), "polled, signed in");
+
+    // Declined, and never answered.
+    const p2 = await agreed(w, w.alice, w.bob, { ...TERMS, title: "second" });
+    await assert.rejects(w.alice.sdk.commit(p2.id, { onAsked: onAsked("decline") }), refusedWith("declined"));
+    const p3 = await agreed(w, w.alice, w.bob, { ...TERMS, title: "third" });
+    await assert.rejects(w.alice.sdk.commit(p3.id, { onAsked: onAsked("expire") }), refusedWith("expired"));
+
+    // The wait ends first: the same request is picked up by the next call.
+    const p4 = await agreed(w, w.alice, w.bob, { ...TERMS, title: "fourth" });
+    const first = await w.alice.sdk.commit(p4.id, { timeout: 0, onAsked: onAsked(null) });
+    assert.deepEqual([first.state, first.error], ["asked", "over_limit"]);
+    const again = await w.alice.sdk.commit(p4.id, { timeout: 0 });
+    assert.equal(again.asked, first.asked, "asked again: the same request");
+    await w.manager.answer(first.asked, "allow");
+    assert.deepEqual(await w.alice.sdk.commit(p4.id), { state: "committed" }, "already committed by the person's answer");
+  } finally { await w.close(); }
+});
+
+test("check: the pre-flight, inside the limits, asked, then allowed or declined", async () => {
+  const w = await fakeWorld();
+  try {
+    w.manager.connectAgent("alice@x.test", "al@people.test", { single_deal: "40.00" });
+    const deal = (amount) => ({ counterparty: "bob@y.test", paymaster: PAYMASTER, price: { amount, currency: "USD" }, fees: { paymaster: "0.50", adjudicator: "5.00" } });
+    assert.deepEqual(await w.alice.sdk.check(deal("30.00")), { ok: true, deal: { currency: "USD", total: "35.50" } });
+    const asked = await w.alice.sdk.check(deal("50.00"), { timeout: 0 });
+    assert.deepEqual([asked.ok, asked.error, asked.waiting, typeof asked.asked], [false, "over_limit", true, "number"]);
+    const allowed = await w.alice.sdk.check(deal("50.00"), { onAsked: (a) => w.manager.answer(a.asked, "allow") });
+    assert.equal(allowed.ok, true);
+    w.manager.connectAgent("alice@x.test", "al@people.test", { single_deal: "40.00" });
+    w.manager.requests.clear();
+    const declined = await w.alice.sdk.check(deal("50.00"), { onAsked: (a) => w.manager.answer(a.asked, "decline") });
+    assert.deepEqual([declined.ok, declined.status], [false, "declined"]);
+    w.manager.connectAgent("alice@x.test", "al@people.test", { paused: true });
+    assert.deepEqual([(await w.alice.sdk.check(deal("1.00"))).ok, (await w.alice.sdk.check(deal("1.00"))).error], [false, "paused"]);
+    assert.equal(w.paymaster.calls.filter((c) => c.path === "/api/commit").length, 0, "a check commits nothing");
+  } finally { await w.close(); }
+});
+
+test("only the agent signed in as itself is heard by the manager", async () => {
+  const w = await fakeWorld();
+  try {
+    const post = (path, presentation, body = {}) => fetch(`${w.manager.origin}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ presentation, ...body }) }).then(async (r) => [r.status, (await r.json()).error]);
+    const deal = { deal: { counterparty: "bob@y.test", price: { amount: "1.00", currency: "USD" }, fees: { paymaster: "0.50", adjudicator: "5.00" } } };
+    const audience = w.manager.origin;
+    // Its own grant, or `login`: heard.
+    assert.deepEqual(await post("/api/agents/check", fakePresentation({ grantor: "alice@x.test", grantee: "alice@x.test", audience, scopes: [] }), deal), [200, undefined]);
+    assert.deepEqual(await post("/api/agents/check", fakePresentation({ grantor: MANAGER, grantee: "alice@x.test", audience, scopes: ["login"] }), deal), [200, undefined]);
+    // Its person's grant without `login`, a `pay:` scope, a managed agent's chain: not.
+    assert.deepEqual(await post("/api/agents/check", fakePresentation({ grantor: "al@people.test", grantee: "alice@x.test", audience, scopes: ["action:post"] }), deal), [401, "not_signed_in"]);
+    assert.deepEqual(await post("/api/agents/check", fakePresentation({ grantor: "alice@x.test", grantee: "alice@x.test", audience, scopes: ["pay:commit"] }), deal), [401, "not_signed_in"]);
+    const chain = `${fakePresentation({ grantor: "x", grantee: "x", audience, scopes: [] }).split("~").slice(0, 2).join("~")}~${fakeManagedGrant({ owner: "al@people.test", manager: MANAGER, agent: "alice@x.test", audience, scopes: ["login"] })}`;
+    assert.deepEqual(await post("/api/agents/check", chain, deal), [401, "not_signed_in"]);
+    // The agent is the one signed in: bob cannot poll alice's request.
+    w.manager.connectAgent("alice@x.test", "al@people.test", { single_deal: "0.50" });
+    const { asked } = await w.alice.sdk.check({ ...deal.deal, paymaster: PAYMASTER }, { timeout: 0 });
+    assert.deepEqual(await post("/api/requests/poll", fakePresentation({ grantor: "bob@y.test", grantee: "bob@y.test", audience, scopes: [] }), { id: asked, identity: "alice@x.test" }), [404, "unknown_request"]);
   } finally { await w.close(); }
 });
 

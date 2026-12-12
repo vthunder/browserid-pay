@@ -33,10 +33,12 @@ export interface GrantRequest { audience: string; scopes: ScopeEntry[]; self?: b
 export interface AgreementsOptions {
   agent: any; // DeviceAgent from @browserid-ng/agent
   chain?: Chain; repo?: string;
-  /** Origin of the manager that commits money for this agent's person. Needed by `commit`. */
+  /** Origin of the manager that commits money for this agent's person. Needed by `check` and `commit`. */
   manager?: string;
+  /** How the agent waits between polls of a request to its person (default: a timer). */
+  sleep?: (ms: number) => Promise<void>;
   obtainWarrants?: (grants: GrantRequest[]) => Promise<void>;
-  /** For a managed agent: a fresh five-object grant from its manager for `audience`, asked for when the held agent record is about to run out. */
+  /** A fresh grant from the manager for `audience`, asked for when the held one is about to run out: a managed agent's five objects, or for the manager's own origin the agent's sign-in there (`warrant~config_cert`). */
   renewGrant?: (audience: string) => Promise<string | null | undefined>;
   obtainWarrant?: (audience: string, scopes: ScopeEntry[], grant?: GrantRequest) => Promise<void>;
   extraGrants?: GrantRequest[];
@@ -53,6 +55,13 @@ export interface AgreementsOptions {
 }
 
 export class AgreementError extends Error { code: string }
+
+/** A deal the manager has put to the agent's person (agreement-v1, "The manager's route"). */
+export interface Asked { ok: false; asked: number; error: "over_limit" | "over_budget" | "over_ceiling"; detail: string; poll: string; interval: number; expires_at: number }
+/** The deal a `check` is about: the money members as the terms carry them. */
+export interface Deal { counterparty: string; paymaster: string; adjudicator?: string; title?: string; price: { amount: string; currency: string }; fees: { paymaster: string; adjudicator: string }; contribution?: { percentage?: number; amount?: string; fn?: string }; latest_deadline_at?: number }
+/** How long to wait for the person, in seconds (default: until the request runs out), and who to tell that it is waiting. */
+export interface WaitOptions { timeout?: number; onAsked?: (asked: Asked) => void | Promise<void> }
 
 /** A best-effort call that failed. */
 export interface Soft { error: string; detail: string }
@@ -88,8 +97,14 @@ export class Agreements {
   /** Names the paymaster and the adjudicator by identity, after checking each listing against its well-known document. The id is derived from the proposal. A failure carries `e.resume` (`{ salt, expires_at?, default_deadline_at? }`); pass its members back to retry the SAME proposal. */
   propose(terms: Terms, o: { acceptor: string; payer?: string; adjudicator?: string; paymaster?: string; contribution?: any; expires_at?: number; mode?: "commitment" | "public"; salt?: string; default_deadline_at?: number; goal?: string }): Promise<{ id: string; terms: FullTerms; salt: string; commitment: string; proposal: any; submission: string }>;
   accept(id: string, terms?: FullTerms): Promise<{ id: string; acceptance: any; submission: string }>;
-  /** Payer only: `POST <manager>/api/commit`, signed in as itself. A refusal's code is `e.code`. */
-  commit(id: string): Promise<{ state: "committed" }>;
+  /** Before signing: `POST <manager>/api/agents/check`, signed in as itself. A deal over a limit is put to the person and waited for, as in `commit`. */
+  check(deal: Deal, o?: WaitOptions): Promise<
+    | { ok: true; deal: { currency: string; price: string; paymaster_fee: string; adjudicator_fee: string; contribution: string; total: string }; allowed_by?: number }
+    | { ok: false; error: string; detail: string; fix?: string }
+    | (Asked & { waiting: true })
+    | { ok: false; asked: number; error: string; status: "declined" | "expired"; detail?: string }>;
+  /** Payer only: `POST <manager>/api/commit`, signed in as itself; over a limit, waits for the person (`POST <manager>/api/requests/poll`). `state: "asked"` when `timeout` ended the wait: call again to pick it up. A refusal's code is `e.code` (`declined`, `expired` when the person said no or never answered). */
+  commit(id: string, o?: WaitOptions): Promise<{ state: "committed"; asked?: number } | { state: "asked"; asked: number; error: string; detail: string; expires_at: number }>;
   deliver(id: string, o?: { content?: any; commitment?: string; note?: string; public?: boolean; obligation?: number }): Promise<any>;
   /** Accepting writes the acknowledgement, then tells the paymaster to look (`look`). */
   settle(id: string, o?: { note?: string; ok?: boolean; reason?: "not_received" | "not_met" }): Promise<any>;

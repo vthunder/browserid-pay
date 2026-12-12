@@ -121,9 +121,10 @@ export class AgreementError extends Error {
 /**
  * @param {object} o
  * @param {DeviceAgent} o.agent     from @browserid-ng/agent (email, deviceCert, addGrant, assertionFor, assertionWithAccessKey). A MANAGED agent is one that already holds the grants its manager handed it (`agent.addManagedGrant(bundle)` for the record, and for the relay if it messages): it then writes on a chain of seven objects, is never asked to obtain a grant for those audiences, and everything else is the same.
- * @param {function} [o.renewGrant] async (audience) => bundle | null — for a managed agent: a fresh five-object grant from its manager for `audience`. An agent record lasts a day; this is called when the held one is about to run out.
+ * @param {function} [o.renewGrant] async (audience) => grant | null — a fresh grant from its manager for `audience`, when the held one is about to run out: for a managed agent the five objects of a managed grant (an agent record lasts a day), and for the manager's own origin the agent's sign-in there (`warrant~config_cert`).
  * @param {object} [o.chain]        { get, list, now, submit } — default DaemonChain
- * @param {string} [o.manager]      origin of the manager that commits money for this agent's person (needed by `commit`)
+ * @param {string} [o.manager]      origin of the manager that commits money for this agent's person (needed by `check` and `commit`)
+ * @param {function} [o.sleep]      async (ms) => void — how the agent waits between polls of a request (default: a timer)
  * @param {function} [o.obtainWarrants] async (grants: [{audience, scopes, self?}]) => void — file ONE consent request for all of them (default: requestWarrants at the broker + onApproveUrl). `self: true` marks a sign-in as the agent itself, not a grant from its person.
  * @param {function} [o.obtainWarrant] single-grant variant (mapped over the bundle when given instead)
  * @param {function} [o.onApproveUrl]
@@ -158,6 +159,7 @@ export class Agreements {
     this.obtainWarrants = o.obtainWarrants
       || (o.obtainWarrant ? async (grants) => { for (const g of grants) await o.obtainWarrant(g.audience, g.scopes, g); } : (grants) => defaultObtainWarrants(this, grants));
     this.renewGrant = o.renewGrant || null;
+    this.sleep = o.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.overrides = { paymaster: o.paymaster, adjudicator: o.adjudicator, contribution: o.contribution };
     this.terms = o.termsStore || new Map(); // id -> { terms, salt, proposal, deliveries?, handoffs? }
     // What this agent is TRYING to do, independent of any agreement. Local and
@@ -281,11 +283,15 @@ export class Agreements {
 
   /**
    * My presentation for `origin`, signed in as myself: the acting identity is
-   * this agent's own, with nobody's grant behind it.
+   * this agent's own, with nobody's grant behind it. A sign-in a manager
+   * handed me is kept fresh through `renewGrant`, as managed grants are.
    */
   async #asMyself(origin) {
     if (!this.agent.warrantedAudiences().includes(origin)) {
       await this.obtainWarrants([{ audience: origin, scopes: ["login"], self: true }]);
+    } else if (this.renewGrant && (this.agent.grantExpiry?.(origin) ?? Infinity) - nowS() < MANAGED_RENEW_MARGIN_SECS) {
+      const fresh = await this.renewGrant(origin);
+      if (fresh) addStoredGrant(this.agent, fresh);
     }
     return this.agent.assertionFor(origin);
   }
@@ -508,7 +514,65 @@ export class Agreements {
     return { id, acceptance, submission };
   }
 
-  // ---- commit (payer) ----------------------------------------------------------
+  // ---- the manager: check, commit, and the person's answer ---------------------
+  //
+  // agreement-v1, "The manager's route". Every call carries my presentation
+  // for the manager's origin, signed in as myself. A deal over one of my
+  // limits is not refused: the manager asks my person and answers `asked`;
+  // I poll the request until it is allowed, declined or expires, then ask
+  // again.
+
+  #needManager() {
+    if (!this.manager) throw new AgreementError("no_manager", "no manager is configured, and only a manager can commit money");
+  }
+
+  async #toManager(route, body) {
+    return this.#call("POST", `${this.manager}${route}`, { presentation: await this.#asMyself(this.manager), ...body });
+  }
+
+  /**
+   * Call `ask` until its answer is not `asked`, waiting on each request in
+   * between (`POST /api/requests/poll`). `onAsked(asked)` is told once per
+   * request, so the agent can tell its person what it is waiting for.
+   * Returns the last answer, or `{ asked, waiting: true, ... }` when `timeout`
+   * (seconds) runs out first, or `{ asked, status: "declined" | "expired",
+   * detail }` when the person said no or never answered.
+   */
+  async #untilAnswered(ask, { timeout, onAsked } = {}) {
+    const until = timeout == null ? Infinity : Date.now() + timeout * 1000;
+    const told = new Set();
+    for (;;) {
+      const a = await ask();
+      if (a?.asked == null) return a;
+      if (!told.has(a.asked)) { told.add(a.asked); await onAsked?.(a); }
+      for (let interval = a.interval;;) {
+        const left = until - Date.now();
+        if (left <= 0) return { ...a, waiting: true };
+        await this.sleep(Math.min(Math.max(0, Number(interval ?? 5)) * 1000, left));
+        const r = await this.#toManager("/api/requests/poll", { id: a.asked });
+        if (r.status === "allowed") break;
+        if (r.status !== "open") return { asked: a.asked, error: a.error, status: r.status, detail: r.detail };
+        interval = r.interval ?? interval;
+      }
+    }
+  }
+
+  /**
+   * Ask my manager before I sign: may I make this deal? `deal` is
+   * `{ counterparty, paymaster, adjudicator?, title?, price, fees,
+   * contribution?, latest_deadline_at? }` (the money members as the terms
+   * carry them). Answers `{ ok: true, deal, allowed_by? }` or `{ ok: false,
+   * error, detail, fix }`. A deal over a limit is put to my person and waited
+   * for, as in `commit`; if they decline, or the wait ends, the answer is
+   * `{ ok: false, asked, status: "declined" | "expired", ... }` or
+   * `{ ok: false, asked, waiting: true, ... }`.
+   * @param {object} [o] `{ timeout?: seconds, onAsked?: (asked) => void }`
+   */
+  async check(deal, o = {}) {
+    this.#needManager();
+    const a = await this.#untilAnswered(() => this.#toManager("/api/agents/check", { deal }), o);
+    return a.ok === false || a.ok === true ? a : { ok: false, ...a };
+  }
 
   /**
    * Ask my manager to commit the money: price + fees + contribution. The
@@ -516,17 +580,32 @@ export class Agreements {
    * under my person's grant; the paymaster checks the deal against the record
    * and writes `committed`. I sign in to the manager as myself and hand it
    * the money part of the terms and the hash of the rest, never the rest.
-   * A refusal carries the manager's or the paymaster's code as `e.code`.
+   *
+   * Over one of my limits, the manager asks my person (`asked`). I tell the
+   * caller through `onAsked`, poll the request, and on `allowed` ask again.
+   * Returns `{ state: "committed" }` (with `asked` when my person was asked),
+   * or `{ state: "asked", asked, error, detail, expires_at }` when `timeout`
+   * (seconds) ends the wait first: calling `commit` again picks the same
+   * request up. A refusal, a decline (`declined`) and a request that ran out
+   * (`expired`) throw, with the code as `e.code`.
+   * @param {object} [o] `{ timeout?: seconds, onAsked?: (asked) => void }`
    */
-  async commit(id) {
+  async commit(id, o = {}) {
     const st = this.terms.get(id);
     if (!st?.terms || !st.proposal) throw new AgreementError("unknown_agreement", "propose/accept it first");
     const p = st.proposal;
     if (p.roles.payer !== this.email) throw new AgreementError("not_payer");
-    if (!this.manager) throw new AgreementError("no_manager", "no manager is configured, and only a manager can commit money");
+    this.#needManager();
     const { money, rest } = termsParts(st.terms);
-    const presentation = await this.#asMyself(this.manager);
-    return this.#call("POST", `${this.manager}/api/commit`, { presentation, agreement: id, terms: { money, rest_hash: commitment(rest) } });
+    const terms = { money, rest_hash: commitment(rest) };
+    let asked;
+    const a = await this.#untilAnswered(() => this.#toManager("/api/commit", { agreement: id, terms }), {
+      ...o, onAsked: (x) => { asked = x.asked; return o.onAsked?.(x); },
+    });
+    if (a.waiting) return { state: "asked", asked: a.asked, error: a.error, detail: a.detail, expires_at: a.expires_at };
+    if (a.status) throw new AgreementError(a.status, a.detail || `request ${a.asked} ${a.status}`);
+    if (a.ok === false) throw new AgreementError(a.error || "refused", a.detail);
+    return asked == null ? { state: a.state } : { state: a.state, asked };
   }
 
   // ---- deliver / settle / dispute ----------------------------------------------
