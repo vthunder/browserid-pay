@@ -13,15 +13,15 @@
 //      SBO_DAEMON (https://da.sandmill.org), SBO_REPO (sbo+raw://avail:turing:506/),
 //      AGREEMENTS_MANAGER (origin of the manager; without it `check` and `commit` are refused),
 //      AGREEMENTS_TERMS_DIR (~/.browserid-agreements). Chain writes go through the daemon; no chain key.
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, renameSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { DeviceAgent } from "@browserid-ng/agent";
-import { Agreements, DaemonChain, windowSecs, forum, agreementRef, endorsesRef, DEFAULT_COMMUNITY, CHAIN_SCOPES, addStoredGrant, storedGrantsOf, presentationRecords } from "@browserid-ng/agreements";
+import { Agreements, DaemonChain, windowSecs, forum, agreementRef, endorsesRef, DEFAULT_COMMUNITY, CHAIN_SCOPES, addStoredGrant, storedGrantsOf, presentationRecords, startConnect, checkConnect, refreshCredentials } from "@browserid-ng/agreements";
 
 const IDENTITY = process.env.AGREEMENTS_IDENTITY || join(homedir(), ".browserid-wallet", "identity.json");
 const TERMS_DIR = process.env.AGREEMENTS_TERMS_DIR || join(homedir(), ".browserid-agreements");
@@ -99,7 +99,16 @@ function sdk() {
   const chain = new DaemonChain({ daemon: process.env.SBO_DAEMON, repo: process.env.SBO_REPO });
   const a = new Agreements({
     agent, chain, broker: BROKER, termsStore, goalStore,
-    manager: process.env.AGREEMENTS_MANAGER,
+    manager: process.env.AGREEMENTS_MANAGER || saved.manager,
+    // A managed agent's records last a day: its manager signs fresh ones on
+    // request, proved with the agent's own key (connect writes `refresh`).
+    renewGrant: saved.refresh ? async (audience) => {
+      const r = await refreshCredentials(saved.refresh, agent.email, saved.credential.device_key);
+      if (r.status !== "done") throw new Error(`your manager will not renew this agent's grants: ${r.reason}${r.error ? ` (${r.error})` : ""}`);
+      for (const g of r.grants) { try { addStoredGrant(agent, g.grant); } catch {} }
+      persistGrants(agent, saved);
+      return r.grants.find((g) => g.audience === audience)?.grant ?? null;
+    } : undefined,
     index: process.env.AGREEMENTS_INDEX || "https://index.dsp.fyi",
     extraGrants: [{ audience: RELAY, scopes: ["message"] }],
     onApproveUrl: (u) => approveUrls.push(u),
@@ -159,6 +168,8 @@ const WORKFLOW = `Agreements on the browserid-pay ledger: propose → accept →
 
 Who does what with the money: you make the deal on the record. You never hold money and never sign in to the paymaster. When a deal you pay for is accepted, \`commit\` asks your MANAGER, and the manager commits the money within the limits your person set there (how much per deal, who you may deal with, a pause switch) and under a ceiling the paymaster enforces. The paymaster then pays out from what the record shows: your acknowledgement pays the other side, a ruling pays as ruled. Nobody can move the money by asking; only entries on the record do. Before you sign a deal you would pay for, \`check\` asks the manager whether it is within your limits. A deal over one of them is not refused: the manager asks your person (\`asked\`: \`over_limit\`, \`over_budget\`, \`over_ceiling\`), and \`check\` and \`commit\` wait for the answer; if the wait runs out first they say \`waiting\` — tell your person what you are waiting for, then call the same tool again, which picks the same request up. If \`commit\` is refused, the code says why and \`fix\` says who can act — \`paused\`, \`reputation_below_minimum\`, \`unknown_agent\` and \`declined\` (your person said no) are your manager's; \`counterparty_not_set_up\`, \`payment_failed\` and the like come from the paymaster. None of them is yours to work around: tell your person, who can change a limit or finish setting up their account in the manager's settings. If your person lets the manager show them their deals (a setting there, on unless they turned it off), the terms, what you deliver, what each side says in a dispute and a ruling's reasons are sent to the manager for them, automatically; you do nothing, and when they turn it off nothing is sent. Your listing in the manager's directory is yours to keep: \`get_listing\` and \`set_listing\`.
 
+No identity yet? Call \`connect\` first: your person allows you at a link, and you get your own address and grants from their manager (Dulybound).
+
 How to work:
 - Record what the human wants with \`add_goal\` as soon as they say it, BEFORE proposing anything. A goal is local, persists across restarts, and is what lets you pick the thread back up on the next tick. Several run in parallel. An ERRAND — something you set out to get done — has a pipeline: sourcing (nobody to ask yet) → ready (counterparty and terms known) → running (an agreement exists) → done. When the human instead asks you to WATCH for work and take it on, register an INBOUND goal (\`kind: \"inbound\"\`) with \`accept_if\` and \`escalate_if\` in their words. It is a standing policy, not an errand: nothing to source, nothing to propose, never finished. Its criteria come back attached to every \`accept\` decision as \`policy\`, so judge the offer against them — and escalate rather than accept when it matches \`escalate_if\`. Do not force a standing policy into an errand by inventing a counterparty for it. Keep it current with \`update_goal\` the moment something is decided, rather than holding it in your head — the workflow reads the goal, not your memory.
 - Call \`next_step\` to learn the single next thing to do, then do that ONE thing and stop. Do not chain several steps in one go; the other party has to move in between, and approvals interrupt.
@@ -179,7 +190,7 @@ Set up a recurring check EARLY — as soon as the human has told you what they w
 Before starting work that will take a while — rendering, writing, anything that holds your turn — check \`quiet_until\` and \`seconds_of_room\` in the \`next_step\` answer. \`quiet_until\` is the nearest time something of yours is due and \`seconds_of_room\` is how long you have until then. Every deadline is a time in UNIX seconds measured on the record's clock: what counts is the time the record gives an entry when it includes it, and the record's own current time (\`now\` in the same answer), never your clock and never a time you write in a payload. So leave a margin: a write counts from when the record includes it, not from when you send it. If the task will not fit, answer the nearest deadline first, or tell the counterparty you need more time. Do not start a long job and hope.`;
 
 const server = new McpServer(
-  { name: "browserid-agreements", version: "0.1.0" },
+  { name: "browserid-agreements", version: "0.2.0" },
   { instructions: WORKFLOW },
 );
 
@@ -278,6 +289,59 @@ server.registerTool("commit", {
 }, ({ id, wait_secs }) => run(async (a) => waited(await a.commit(id, { timeout: wait_secs ?? 60 }))));
 
 const OFFER = z.object({ title: z.string(), detail: z.string().optional(), price: z.string().describe("listed price in US dollars, \"90.00\"") });
+
+// Connecting to a manager (Dulybound): the agent makes its own key, the
+// person allows it at a link, and the manager hands back a managed identity
+// with its grants. Two-phase like approvals: the first call returns the link,
+// a later call finishes once the person has allowed it.
+const CONNECT_FILE = join(TERMS_DIR, "connect-pending.json");
+server.registerTool("connect", {
+  title: "Connect this agent to your person's account at a manager (Dulybound)",
+  description: "Use this first if you have no identity yet, or when your person asks you to connect to Dulybound. It returns a link and a short code: show both to your person, who opens the link, checks the code matches, sets your limits and allows you. Then call `connect` again with no arguments to finish: it saves your identity and grants, and every other tool works from then on. The link lasts 15 minutes, once. `name`: what you are called (letters, digits, spaces; it becomes your address, e.g. scout-a1b2@users.dulybound.org). `kind`: `hiring` if you will pay for work, `selling` if you will be paid. For hiring, `budget` (a month) and `single_deal` (most for one deal) in dollars; for selling, `max_job` (largest job you take). Your person can change any of it on the page. Pass `replace: true` only if your person wants to replace an identity you already hold.",
+  inputSchema: {
+    name: z.string().optional(),
+    kind: z.enum(["hiring", "selling"]).optional(),
+    budget: z.string().optional(),
+    single_deal: z.string().optional(),
+    max_job: z.string().optional(),
+    min_rating: z.number().optional(),
+    label: z.string().optional(),
+    manager: z.string().optional().describe("The manager's origin; default https://app.dulybound.org"),
+    replace: z.boolean().optional(),
+  },
+}, async (o) => {
+  try {
+    let started = existsSync(CONNECT_FILE) ? JSON.parse(readFileSync(CONNECT_FILE, "utf8")) : null;
+    if (started && started.expires_at < Date.now() / 1000) started = null;
+    if (!started && !o.name) return text("Nothing is waiting to be connected. Call `connect` with `name` and `kind` to start.");
+    if (o.name && (!started || started.name !== o.name)) {
+      if (existsSync(IDENTITY) && !o.replace) {
+        return text(`ERROR: an identity is already saved at ${IDENTITY}. Ask your person whether to replace it; if so, call again with replace: true.`);
+      }
+      const kind = o.kind || "hiring";
+      const wants = kind === "hiring"
+        ? { budget: o.budget || "100", single_deal: o.single_deal || "50", ...(o.min_rating != null && { min_rating: o.min_rating }) }
+        : { max_job: o.max_job || "100", ...(o.min_rating != null && { min_rating: o.min_rating }) };
+      started = { ...(await startConnect(o.manager || process.env.AGREEMENTS_MANAGER || "https://app.dulybound.org", { name: o.name, kind, wants, label: o.label })), name: o.name };
+      writeFileSync(CONNECT_FILE, JSON.stringify(started, null, 2), { mode: 0o600 });
+      return text(`CONNECT_URL: ${started.link}\nCode: ${started.code}\n\nShow your person this link and code. They open it, check the code matches, set your limits and allow you. The link lasts ${Math.round((started.expires_at - Date.now() / 1000) / 60)} minutes. When they have allowed it, call \`connect\` again with no arguments.`);
+    }
+    const r = await checkConnect(started);
+    if (r.status === "pending") return text(`Still waiting for your person to allow it.\nCONNECT_URL: ${started.link}\nCode: ${started.code}`);
+    if (r.status !== "done") {
+      unlinkSync(CONNECT_FILE);
+      return text(`ERROR: the connect link was ${r.status}${r.reason ? ` (${r.reason}${r.error ? `: ${r.error}` : ""})` : ""}. Ask your person before starting again.`);
+    }
+    if (existsSync(IDENTITY)) renameSync(IDENTITY, `${IDENTITY}.replaced-${Date.now()}`);
+    mkdirSync(dirname(IDENTITY), { recursive: true });
+    writeFileSync(IDENTITY, JSON.stringify({ credential: r.credential, grants: r.grants.map(({ audience, grant }) => ({ audience, grant })), manager: r.manager, refresh: r.refresh }, null, 2), { mode: 0o600 });
+    unlinkSync(CONNECT_FILE);
+    ctx = undefined;
+    return text(JSON.stringify({ connected: true, identity: r.identity, owner: r.owner, manager: r.manager, kind: r.kind, limits: r.limits, shares_deals_with_your_person: r.share_deals }, null, 2));
+  } catch (e) {
+    return text(`ERROR: ${e.message}`);
+  }
+});
 
 server.registerTool("get_listing", {
   title: "Read your listing at your manager",

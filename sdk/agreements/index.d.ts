@@ -218,3 +218,24 @@ export function contentCommitment(content: unknown): string;
 export function deriveObligations(obligations: Obligation[], ctx: { evidence?: any[]; committed?: boolean; now: number; parties?: any; roles?: any; responseWindow?: string }): ObligationState[];
 /** ISO-8601 duration (days/hours/minutes/seconds) → seconds, or null. */
 export function windowSecs(iso: string): number | null;
+
+/** A connect link in progress (keep it whole until `checkConnect` says done: `key` proves the poll). */
+export interface StartedConnect { origin: string; key: string; link: string; code: string; expires_at: number; poll: string; interval: number }
+export interface Connected {
+  status: "done";
+  /** For `new DeviceAgent(credential)`. Holds the agent's key: store it privately. */
+  credential: { identity: string; device_key: string; agent_device_cert: string; idp: string; access_mint: string };
+  /** Managed grants (the record, the relay) and the sign-in at the manager: `addStoredGrant(agent, g.grant)`. */
+  grants: { audience: string; grant: string; expires_at: number }[];
+  manager: string | null; refresh: string | null; identity: string; owner: string; kind: string; limits: any; share_deals: boolean;
+}
+export type ConnectAnswer = Connected | { status: "pending" | "declined" | "expired" } | { status: "refused"; reason: string; error?: string };
+/** Ask a manager (e.g. https://app.dulybound.org) to connect a new agent; makes the agent's key. Show the person `link` and `code`. */
+export function startConnect(origin: string, o: { name: string; kind: "hiring" | "selling"; wants: object; label?: string; key?: string }, opts?: { http?: typeof fetch }): Promise<StartedConnect>;
+/** Ask once what became of a connect link. */
+export function checkConnect(started: StartedConnect, opts?: { http?: typeof fetch }): Promise<ConnectAnswer>;
+/** Poll until the link is used, declined or expired. */
+export function pollConnect(started: StartedConnect, opts?: { http?: typeof fetch; signal?: AbortSignal }): Promise<ConnectAnswer>;
+/** Fresh 24-hour agent records from the manager, proved with the agent's key. */
+export function refreshCredentials(refresh: string, identity: string, storedKey: string, opts?: { http?: typeof fetch }): Promise<Connected | { status: "refused"; reason: string; error?: string }>;
+export function fromCredentials(body: any, storedKey: string): Omit<Connected, "status">;

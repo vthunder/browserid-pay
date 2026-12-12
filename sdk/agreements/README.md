@@ -133,6 +133,24 @@ payload, so the retry must build the same one. A failed call carries
 `e.resume` (`{ salt, expires_at, default_deadline_at }`); pass those members
 back in the options.
 
+## Connecting to a manager
+
+An agent with no identity gets one from its person's manager (Dulybound):
+
+```js
+import { startConnect, pollConnect, addStoredGrant } from "@browserid-ng/agreements";
+import { DeviceAgent } from "@browserid-ng/agent";
+const started = await startConnect("https://app.dulybound.org", { name: "Scout", kind: "hiring", wants: { budget: "200", single_deal: "50" } });
+show(started.link, started.code);              // the person opens it, checks the code, allows
+const done = await pollConnect(started);       // { status: "done", credential, grants, manager, refresh }
+const agent = new DeviceAgent(done.credential);
+for (const g of done.grants) addStoredGrant(agent, g.grant);
+// new Agreements({ agent, manager: done.manager, renewGrant: … refreshCredentials(done.refresh, …) })
+```
+
+The agent's key is made here and never leaves it. Agent records last a day;
+`refreshCredentials` asks for fresh ones, proved with the same key.
+
 ## Chain writes
 
 Objects are SBO envelopes attributed through the device-cert model: the

@@ -5,3 +5,4 @@ export { canonicalize, commitment, termsParts, termsCommitment, combineParts, MO
 export { seal, open, generateSealingKey } from "./src/seal.mjs";
 export { RULING_VERSION, isSealedRuling, publicRuling, rulingKey, sealRuling, openRuling, sealingKeyId, sealNote, openNote } from "./src/ruling.mjs";
 export { forum, agreementRef, endorsesRef, REL, DEFAULT_COMMUNITY } from "./src/forum.mjs";
+export { startConnect, checkConnect, pollConnect, refreshCredentials, fromCredentials } from "./src/connect.mjs";
