@@ -116,6 +116,16 @@ export class Agreements {
   /** Tell the service that owes this agreement its next entry to read the record again. Safe to repeat. */
   look(id: string): Promise<{ id: string; stage: Stage; asked: "paymaster" | "adjudicator" | null; why?: string; result?: any | Soft }>;
   status(id: string): Promise<Status>;
+  /**
+   * Send my manager what I know of agreement `id` (`terms`, `deliveries`,
+   * `statements`, `ruling`) if my person lets it see their deals; asked once
+   * per deal, never asks a person, never throws. The SDK calls it itself.
+   */
+  shareWithManager(id: string, what: any, once?: string): Promise<{ shared: boolean; repeat?: boolean; why?: string }>;
+  /** My listing in my manager's directory. */
+  getListing(): Promise<{ listing: Listing | null; page: string }>;
+  /** Replace my listing in my manager's directory. */
+  setListing(listing: Listing): Promise<{ listing: Listing; page: string }>;
   obligations(id: string): Promise<ObligationState[]>;
   nextStep(): Promise<{ action: string; agreement?: string; goal?: string; why: string; then?: string; [k: string]: any }>;
   post(path: string, id: string, payload: any, schema?: string): Promise<{ submission: string; path: string; id: string }>;
@@ -184,6 +194,14 @@ export function sealRuling(plain: RulingPlaintext, considered: any, keys: { part
 /** Open and check one copy; throws with `code` `ruling_unreadable` | `ruling_commitment_mismatch` | `ruling_contradiction`. */
 export function openRuling(entry: any, id: string, copy: "parties" | "paymaster", secretKey: string): RulingPlaintext;
 export function sealingKeyId(publicKeyB64: string): string;
+/** Seal a note on a private agreement's evidence to the parties' key (agreement-v1, "Evidence"). */
+export function sealNote(id: string, terms: any, note: string): { sealed: { scheme: string; commitment: string; parties: string }; plain: { note: string; salt: string } };
+/** Open a sealed note with the terms; throws with `code` `terms_unknown` | `note_unreadable` | `note_commitment_mismatch`. */
+export function openNote(id: string, terms: any, sealed: { scheme: string; commitment: string; parties: string }): { note: string; salt: string };
+
+/** One thing a listing offers (prices in USD). */
+export interface ListingOffer { title: string; detail?: string; price?: string }
+export interface Listing { summary?: string; kind?: string; offers?: ListingOffer[]; terms?: string[]; listed?: boolean }
 export function seal(plaintext: string | Buffer, recipientPublicKeyB64: string): string;
 export function open(sealed: string, recipientSecretKeyB64: string): Buffer;
 export function generateSealingKey(): { publicKey: string; secretKey: string };

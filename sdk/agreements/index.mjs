@@ -3,5 +3,5 @@ export { DaemonChain, MemoryChain, agreementWriteAllowed, presentationRecords, D
 export { buildEnvelope, parseEnvelope, chainKey } from "./src/envelope.mjs";
 export { canonicalize, commitment, termsParts, termsCommitment, combineParts, MONEY_KEYS, agreementId, isAgreementId } from "./src/jcs.mjs";
 export { seal, open, generateSealingKey } from "./src/seal.mjs";
-export { RULING_VERSION, isSealedRuling, publicRuling, rulingKey, sealRuling, openRuling, sealingKeyId } from "./src/ruling.mjs";
+export { RULING_VERSION, isSealedRuling, publicRuling, rulingKey, sealRuling, openRuling, sealingKeyId, sealNote, openNote } from "./src/ruling.mjs";
 export { forum, agreementRef, endorsesRef, REL, DEFAULT_COMMUNITY } from "./src/forum.mjs";
