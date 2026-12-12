@@ -517,7 +517,7 @@ async fn look(app: &App, id: &str) -> anyhow::Result<Look> {
     }
     let due = Due {
         disputed_by: dispute.creator.clone(),
-        dispute_note: dispute.value["note"].as_str().map(|n| n.chars().take(2000).collect()),
+        dispute_note: chain::note::read(&dispute.value, id, &terms).map(|n| n.chars().take(2000).collect()),
         agreement,
         terms,
         evidence,
@@ -600,7 +600,10 @@ async fn rule_inner(app: &App, id: &str, due: Due) -> anyhow::Result<()> {
     // is sealed, so that a write that fails is retried with the same entry.
     // What is kept is what goes on the record: the reasons and amounts are
     // in it only sealed.
-    let entry = match case.ruling.clone().filter(chain::ruling::is_sealed) {
+    // A public agreement's ruling is written in the clear (`v: 1`): its
+    // terms are on the record already, so there is nothing to seal it from.
+    let public = due.agreement.public();
+    let entry = match case.ruling.clone().filter(|v| chain::ruling::is_sealed(v) != public) {
         Some(v) => v,
         // Nothing kept, or a ruling kept in the clear by a build from before
         // rulings were sealed and never posted: rule (again), sealed.
@@ -622,11 +625,11 @@ async fn rule_inner(app: &App, id: &str, due: Due) -> anyhow::Result<()> {
                 evidence: due
                     .evidence
                     .iter()
-                    .map(|o| json!({ "id": o.id, "by": o.creator, "confirmed": o.confirmed, "block": o.block, "time": o.time, "object": o.value }))
+                    .map(|o| json!({ "id": o.id, "by": o.creator, "confirmed": o.confirmed, "block": o.block, "time": o.time, "object": chain::note::opened(&o.value, id, &due.terms) }))
                     .collect(),
                 dispute_note: due.dispute_note.clone(),
                 disputed_by: due.disputed_by.clone(),
-                response: due.response.as_ref().map(|r| json!({ "by": r.creator, "note": r.value["note"], "time": r.time })),
+                response: due.response.as_ref().map(|r| json!({ "by": r.creator, "note": chain::note::read(&r.value, id, &due.terms), "time": r.time })),
                 opened,
                 window_expired: due.response.is_none(),
             };
@@ -641,9 +644,13 @@ async fn rule_inner(app: &App, id: &str, due: Due) -> anyhow::Result<()> {
             // The parties' copy is sealed to a key derived from the private
             // terms both hold. A public proposal's terms are on the record,
             // so nothing derived from them is private: it gets no such copy.
-            let parties = if due.agreement.public() { None } else { chain::ruling::parties_key(id, &due.terms) };
             let considered = json!({ "through": due.through, "opened": opened_hashes });
-            let v = chain::ruling::compose(&plain, &considered, parties.as_ref(), &paymaster_key)?;
+            let v = if public {
+                chain::ruling::clear(&plain, &considered)
+            } else {
+                let parties = chain::ruling::parties_key(id, &due.terms);
+                chain::ruling::compose(&plain, &considered, parties.as_ref(), &paymaster_key)?
+            };
             app.cases.keep_ruling(id, &v)?;
             v
         }

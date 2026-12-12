@@ -1226,6 +1226,7 @@ fn derive(agreements: &[Obj], now: Option<i64>) -> Vec<Derived> {
         let references: Vec<Reference> = counted.iter().map(|o| Reference::from(*o)).collect();
         let latest = counted.iter().copied().max_by_key(|o| o.block).unwrap_or(proposal);
         let seen: Vec<Seen> = counted.iter().map(|o| Seen::of(norm(&o.creator), o.grantor.as_deref(), o)).collect();
+        let public = p.get("mode").and_then(|m| m.as_str()) == Some("public");
         out.push(Derived { last_block: latest.block, last_time: latest.landed_at(), seen, agreement: Agreement {
             id: id.to_string(),
             state: state.into(),
@@ -1255,9 +1256,11 @@ fn derive(agreements: &[Obj], now: Option<i64>) -> Vec<Derived> {
             settled_outcome: settled.and_then(|s| s.json().get("outcome").and_then(|o| o.as_str()).map(String::from)),
             proposer_grantor: Some(norm(proposal.account())),
             acceptor_grantor: acceptance.map(|a| norm(a.account())),
-            ruling: ruling.map(|r| public_ruling(&r.json())),
+            // A public agreement's ruling is written in the clear and served
+            // whole; a sealed one only by its public part.
+            ruling: ruling.map(|r| if public && !is_sealed_ruling(&r.json()) { r.json() } else { public_ruling(&r.json()) }),
             ruling_commitment: ruling.and_then(|r| r.json().pointer("/sealed/commitment").and_then(|c| c.as_str()).map(String::from)),
-            evidence: evidence.iter().map(|o| json!({ "id": o.id, "block": o.block, "time": o.landed_at(), "kind": kind(o), "by": o.json().get("by"), "commitment": o.json().get("commitment") })).collect(),
+            evidence: evidence.iter().map(|o| evidence_row(o.id.as_str(), o.block, o.landed_at(), &kind(o), &o.json(), public)).collect(),
             references,
         } });
     }
@@ -1276,6 +1279,26 @@ pub fn public_ruling(entry: &Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// A ruling entry with sealed reasons (`v >= 2` or a `sealed` member), as
+/// `chain::ruling::is_sealed` reads it.
+fn is_sealed_ruling(entry: &Value) -> bool {
+    entry.get("sealed").is_some() || entry.get("v").and_then(|v| v.as_u64()).is_some_and(|v| v >= 2)
+}
+
+/// One evidence entry as an agreement row serves it: who, when, what kind,
+/// the delivery's `commitment`; a note in the clear only on a public
+/// agreement, and a sealed note's commitment (never its box), so what a
+/// party shows its manager can be checked against the record.
+fn evidence_row(id: &str, block: u64, time: Option<i64>, kind: &str, v: &Value, public: bool) -> Value {
+    let mut row = json!({ "id": id, "block": block, "time": time, "kind": kind, "by": v.get("by"), "commitment": v.get("commitment") });
+    if let Some(c) = v.pointer("/note_sealed/commitment").and_then(|c| c.as_str()) {
+        row["note_commitment"] = json!(c);
+    } else if let Some(n) = v.get("note").and_then(|n| n.as_str()).filter(|_| public) {
+        row["note"] = json!(n);
+    }
+    row
 }
 
 #[cfg(test)]

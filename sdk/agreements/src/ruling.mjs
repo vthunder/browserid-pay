@@ -7,7 +7,7 @@
 // terms they hold. `sealed.commitment` is the hash of the plaintext bytes, so
 // each reader can check it was told what the others were told.
 // Mirrors crates/chain/src/ruling.rs.
-import { createHash, hkdfSync } from "node:crypto";
+import { createHash, hkdfSync, randomBytes } from "node:crypto";
 import { canonicalize } from "./jcs.mjs";
 import { generateSealingKey, seal, open } from "./seal.mjs";
 
@@ -86,5 +86,35 @@ export function openRuling(entry, id, copy, secretKey) {
   if (plain.outcome === "split" ? (!split || zero(split.payee) || zero(split.payer)) : split !== null) {
     throw new RulingError("ruling_contradiction", `the record says ${plain.outcome}; the sealed amounts say otherwise`);
   }
+  return plain;
+}
+
+/**
+ * A note on an evidence entry of a private agreement (a dispute's claim, a
+ * response, a delivery's note), sealed to the same parties' key as a
+ * ruling: the two agents and the adjudicator, who all hold the terms, can
+ * read it; nobody else can. The plaintext is the canonical JSON
+ * `{ note, salt }` (the salt keeps a short note from being guessed at its
+ * commitment). Returns `{ sealed: { scheme, commitment, parties }, plain }`.
+ */
+export function sealNote(id, terms, note) {
+  const key = rulingKey(id, terms);
+  if (!key) throw new RulingError("terms_unknown", "the terms carry no salt, so the note cannot be sealed to the parties");
+  const plain = { note, salt: randomBytes(16).toString("base64url") };
+  const bytes = Buffer.from(canonicalize(plain));
+  return { sealed: { scheme: SCHEME, commitment: sha256(bytes), parties: seal(bytes, key.publicKey) }, plain };
+}
+
+/** Open a sealed note with the terms; returns the plaintext `{ note, salt }` or throws. */
+export function openNote(id, terms, sealed) {
+  const key = rulingKey(id, terms);
+  if (!key) throw new RulingError("terms_unknown", "no terms to open the note with");
+  if (sealed?.scheme !== SCHEME || typeof sealed.parties !== "string") throw new RulingError("note_unreadable", "not a sealed note");
+  let bytes;
+  try { bytes = open(sealed.parties, key.secretKey); } catch { throw new RulingError("note_unreadable", "the note does not open"); }
+  if (sealed.commitment !== sha256(bytes)) throw new RulingError("note_commitment_mismatch", "the note does not hash to its commitment");
+  let plain;
+  try { plain = JSON.parse(bytes.toString()); } catch { throw new RulingError("note_unreadable", "the note is not JSON"); }
+  if (typeof plain?.note !== "string") throw new RulingError("note_unreadable", "the note carries no text");
   return plain;
 }

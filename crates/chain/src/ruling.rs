@@ -98,6 +98,18 @@ pub fn compose(plain: &Value, considered: &Value, parties: Option<&SealKey>, pay
     Ok(json!({ "v": VERSION, "id": plain["id"], "outcome": plain["outcome"], "considered": considered, "sealed": sealed }))
 }
 
+/// The ruling entry for a public agreement: `plain` in the clear at `v: 1`,
+/// without its salt (there is no commitment to protect), with `considered`.
+pub fn clear(plain: &Value, considered: &Value) -> Value {
+    let mut v = plain.clone();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("salt");
+        o.insert("v".into(), json!(1));
+        o.insert("considered".into(), considered.clone());
+    }
+    v
+}
+
 /// Open one copy of a sealed ruling for agreement `id` and check it against
 /// what the entry says in public. Returns the plaintext.
 ///

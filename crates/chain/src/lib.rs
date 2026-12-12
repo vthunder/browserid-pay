@@ -8,6 +8,7 @@ pub mod agreement;
 pub mod daemon;
 pub mod identity;
 pub mod listing;
+pub mod note;
 pub mod provision;
 pub mod ruling;
 pub mod seal;

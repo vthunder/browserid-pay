@@ -786,7 +786,7 @@ async fn no_ruling_until_the_paymaster_lists_a_sealing_key() {
 /// derived from them is nobody's secret. Its ruling is sealed to the
 /// paymaster only.
 #[tokio::test]
-async fn a_public_proposals_ruling_has_no_parties_copy() {
+async fn a_public_proposals_ruling_is_in_the_clear() {
     let chain = FakeChain::new();
     let d = deal_with(|p| {
         p["mode"] = json!("public");
@@ -800,10 +800,12 @@ async fn a_public_proposals_ruling_has_no_parties_copy() {
     assert_eq!(state(&app, &d.id).await, "open");
     chain.set_time(chain.judges(&d, "opened").unwrap().time.unwrap() + WINDOW + 1);
     tick(&app).await;
+    // Its terms are on the record, so there is nothing to seal the reasons
+    // from: everyone reads them, the paymaster included.
     let entry = chain.judges(&d, "ruling").expect("ruled").value;
-    assert!(entry["sealed"].get("parties").is_none());
-    assert_eq!(opened_by_a_party(&d, &entry).unwrap_err().code, "ruling_unreadable");
-    assert_eq!(chain::ruling::open(&entry, &d.id, chain::ruling::Copy::Paymaster, &paymaster_seal()).unwrap()["reasoning"], "nothing shown delivered");
+    assert!(!chain::ruling::is_sealed(&entry) && entry.get("salt").is_none(), "{entry}");
+    assert_eq!((entry["v"].clone(), entry["outcome"].clone(), entry["reasoning"].clone()), (json!(1), json!("payer"), json!("nothing shown delivered")));
+    assert!(entry["considered"]["through"].is_i64());
 }
 
 /// After the ruling the adjudicator tells the paymaster to look, at the
@@ -951,4 +953,36 @@ async fn the_routes_as_served() {
     for gone in ["/api/cases?party=a@x.test".to_string(), format!("/api/cases/{}", d.id)] {
         assert_eq!(http.get(format!("{origin}{gone}")).send().await.unwrap().status(), 404, "{gone}");
     }
+}
+
+/// On a private agreement a party's note is sealed to the parties' key; the
+/// adjudicator holds the terms, so it opens the claim and the response and
+/// the model reads them, not the boxes.
+#[tokio::test]
+async fn sealed_notes_reach_the_model_opened() {
+    use sha2::Digest;
+    let sealed = |d: &Deal, note: &str| {
+        let bytes = chain::terms::canonical(&json!({ "note": note, "salt": "c2FsdA" }));
+        let key = chain::ruling::parties_key(&d.id, &terms()).unwrap();
+        json!({ "note_sealed": {
+            "scheme": chain::seal::SCHEME,
+            "commitment": format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes.as_bytes()))),
+            "parties": chain::seal::seal_to(&key.public_b64(), bytes.as_bytes()).unwrap(),
+        } })
+    };
+    let chain = FakeChain::new();
+    let d = deal();
+    chain.put_agreement(&d);
+    chain.put_committed(&d);
+    chain.put_evidence(&d, "ev_dispute", A, "dispute", sealed(&d, "only half arrived"));
+    let (app, ruler) = app(chain.clone(), payer_wins());
+    let (status, v) = send(&app, &d.id, json!({ "terms": terms() })).await;
+    assert_eq!((status, v["state"].as_str()), (StatusCode::OK, Some("open")), "{v}");
+    chain.put_evidence(&d, "ev_r", B, "response", sealed(&d, "all of it arrived"));
+    tick(&app).await;
+    let seen = ruler.seen();
+    assert_eq!(seen[0]["dispute"]["note"], json!("only half arrived"), "{}", seen[0]);
+    assert_eq!(seen[0]["response"]["note"], json!("all of it arrived"));
+    let text = seen[0].to_string();
+    assert!(!text.contains("note_sealed") && text.contains("only half arrived"));
 }

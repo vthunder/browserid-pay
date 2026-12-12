@@ -445,14 +445,14 @@ export async function fakeManager(chain, { identity = MANAGER, paymaster, reputa
     return r.ok ? [200, { ok: true, state: "committed", repeat: false }] : [r.status, { ok: false, error: FROM_PAYMASTER[j.error] || j.error, detail: j.detail, fix: "later" }];
   }
 
-  const sharing = { share: false, shared: [] }; // the person's setting, and what agents sent
+  const sharing = { share: false, shared: [], asked: 0 }; // the person's setting, and what agents sent
   const srv = await listen(async ({ method, path, body }) => {
     if (method !== "POST" || !["/api/agents/check", "/api/commit", "/api/requests/poll", "/api/deals/sharing", "/api/deals/share"].includes(path)) return;
     const who = await signedIn(body?.presentation);
     if (!who) return no(401, "not_signed_in");
     const a = agents.get(who);
     if (!a) return no(404, "unknown_agent");
-    if (path === "/api/deals/sharing") return [200, { ok: true, share: sharing.share }];
+    if (path === "/api/deals/sharing") { sharing.asked++; return [200, { ok: true, share: sharing.share }]; }
     if (path === "/api/deals/share") {
       if (!sharing.share) return no(403, "sharing_off", "owner");
       const { presentation, ...shared } = body;

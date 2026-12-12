@@ -392,7 +392,9 @@ async function main() {
   assert.equal((await bob.sdk.nextStep()).action, "respond");
   assert.equal(daemon.get(writerPath(p2.id, JUDGE), "ruling"), null, "no ruling before bob's response");
   const resp = await bob.sdk.respond(p2.id, { note: "here are the five I delivered", reveal: true });
-  assert.deepEqual(resp.evidence, { v: 1, id: p2.id, kind: "response", by: BOB_AGENT, note: "here are the five I delivered" });
+  assert.equal(resp.evidence.note_sealed?.scheme, "sealed-mlkem768-v1", "bob's note is sealed to the parties");
+  assert.ok(!JSON.stringify(daemon.get(evidencePath(p2.id, BOB_AGENT), resp.evidence_id)).includes("five I delivered"), "the record does not carry it");
+  assert.equal((await alice.sdk.status(p2.id)).dispute.answer, "here are the five I delivered", "alice reads it");
   assert.equal(daemon.get(evidencePath(p2.id, BOB_AGENT), resp.evidence_id).value.kind, "response", "response on the record");
   assert.deepEqual(resp.material.map((m) => [m.evidence_id, m.matched]), [[d2.evidence_id, [d2.evidence_id]]], "the judge matched the opened delivery to its commitment");
   log(`bob responded and opened ${d2.evidence_id}: matched`);

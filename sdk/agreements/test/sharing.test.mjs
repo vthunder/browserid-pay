@@ -69,3 +69,29 @@ test("a person who turns sharing off is heard at once", async () => {
     assert.deepEqual(await w.alice.sdk.shareWithManager(p.id, { terms: p.terms }), { shared: false, why: "not_shared" });
   } finally { await w.close(); }
 });
+
+test("the setting is asked once per deal, and both sides of a dispute go to the manager", async () => {
+  const w = await fakeWorld();
+  try {
+    w.manager.sharing.share = true;
+    await signedIn(w);
+    const p = await w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test" });
+    await w.bob.sdk.accept(p.id, p.terms);
+    await w.bob.sdk.deliver(p.id, { content: "five summaries" });
+    const asked = () => w.manager.sharing.asked;
+    const before = asked();
+    await w.alice.sdk.dispute(p.id, { note: "only five of ten" });
+    await w.bob.sdk.deliver(p.id, { content: "five more", note: "the rest" });
+    assert.equal(asked(), before, "no new question for a deal each side has asked about");
+    const statements = w.manager.sharing.shared.filter((s) => s.statements).map((s) => [s.agent, s.statements[0].plain.note]);
+    assert.deepEqual(statements, [["alice@x.test", "only five of ten"], ["bob@y.test", "the rest"]]);
+    // Bob reads Alice's claim, and shares it too (his person may see it even if hers does not).
+    const st = await w.bob.sdk.status(p.id);
+    assert.equal(st.dispute.claim, "only five of ten");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(w.manager.sharing.shared.some((s) => s.agent === "bob@y.test" && s.statements?.[0].plain.note === "only five of ten"));
+    // A new deal is asked about afresh.
+    await w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test" }).then((q) => w.alice.sdk.shareWithManager(q.id, { terms: q.terms }));
+    assert.ok(asked() > before);
+  } finally { await w.close(); }
+});

@@ -8,7 +8,7 @@ import { randomBytes, createHash } from "node:crypto";
 import { canonicalize, commitment, sha256hex, termsParts, termsCommitment, agreementId, isAgreementId } from "./jcs.mjs";
 import { buildEnvelope, chainKey } from "./envelope.mjs";
 import { seal } from "./seal.mjs";
-import { isSealedRuling, publicRuling, rulingKey, openRuling } from "./ruling.mjs";
+import { isSealedRuling, publicRuling, rulingKey, openRuling, sealNote, openNote } from "./ruling.mjs";
 import { scopeEntryEq } from "@browserid-ng/agent";
 import { DaemonChain, DEFAULTS, presentationRecords } from "./chain.mjs";
 
@@ -141,7 +141,7 @@ export class Agreements {
   #looked = new Map();
   // Whether my person lets the manager see their deals, as the manager last
   // said, and when it said so. And what has been shared, so nothing is sent twice.
-  #shareSetting = null;
+  #shareSetting = new Map();
   #shared = new Set();
 
   constructor(o) {
@@ -624,34 +624,35 @@ export class Agreements {
   // off, nothing is sent. Sharing never stops a deal: a failure here is
   // returned, never thrown.
 
-  async #sharing() {
+  async #sharing(id) {
     // Only with a sign-in at the manager I already hold (a manager hands one
     // over when it connects me): asking about sharing never asks my person.
     if (!this.manager || !this.agent.warrantedAudiences().includes(this.manager)) return false;
-    const now = Date.now();
-    if (this.#shareSetting && now - this.#shareSetting.at < 10 * 60 * 1000) return this.#shareSetting.share;
+    // Asked once per deal: what the manager said holds for the rest of it,
+    // unless a send is refused because my person turned sharing off.
+    if (this.#shareSetting.has(id)) return this.#shareSetting.get(id);
     let share = false;
     try { share = (await this.#toManager("/api/deals/sharing", {}))?.share === true; } catch { share = false; }
-    this.#shareSetting = { share, at: now };
+    this.#shareSetting.set(id, share);
     return share;
   }
 
   /**
    * Send my manager `what` about agreement `id` (`{ terms }`, `{ deliveries:
-   * [{ evidence, content }] }` or `{ ruling }`) if my person lets it see their
+   * [{ evidence, content }] }`, `{ statements: [{ evidence, plain }] }` or `{ ruling }`) if my person lets it see their
    * deals. `once` names the thing, so it is sent once. Returns `{ shared }`.
    */
   async shareWithManager(id, what, once) {
     if (once && this.#shared.has(`${id}:${once}`)) return { shared: true, repeat: true };
     try {
-      if (!(await this.#sharing())) return { shared: false, why: "not_shared" };
+      if (!(await this.#sharing(id))) return { shared: false, why: "not_shared" };
       const r = await this.#toManager("/api/deals/share", { agreement: id, ...what });
       if (r?.ok !== true) return { shared: false, why: r?.error || "refused" };
       if (once) this.#shared.add(`${id}:${once}`);
       return { shared: true };
     } catch (e) {
       // `sharing_off`: my person turned it off since the manager last said.
-      if (e.code === "sharing_off") this.#shareSetting = { share: false, at: Date.now() };
+      if (e.code === "sharing_off") this.#shareSetting.set(id, false);
       return { shared: false, why: e.code || "unreachable" };
     }
   }
@@ -687,9 +688,24 @@ export class Agreements {
     // adjudicator treated it as fact (browserid-pay-e1ou). The time that
     // counts is the one the record gives this object when it includes it, and
     // no party controls that.
-    const ev = { v: 1, id, kind, by: this.email, ...extra };
+    // A note on a private agreement is sealed to the parties (and the
+    // adjudicator, who holds the terms too): the other side always reads
+    // what is claimed, the public never does. On a public one it is clear.
+    let plain = null;
+    if (typeof extra.note === "string" && extra.note) {
+      const st = this.terms.get(id) || {};
+      const p = st.proposal || (await this.#proposal(id));
+      if (p?.mode !== "public") {
+        if (!st.terms) throw new AgreementError("terms_unknown", "this agent does not hold the terms, so it cannot seal the note to the parties; write it without a note");
+        const { sealed, plain: opened } = sealNote(id, st.terms, extra.note);
+        plain = opened;
+        extra = { ...extra, note: undefined, note_sealed: sealed };
+      }
+    }
+    const ev = JSON.parse(JSON.stringify({ v: 1, id, kind, by: this.email, ...extra }));
     const eid = "ev_" + randomBytes(8).toString("base64url");
     const { submission } = await this.post(evidencePath(id, this.email), eid, ev, "agreement.evidence.v1");
+    if (plain) await this.shareWithManager(id, { statements: [{ evidence: eid, plain }] }, `statement:${eid}`);
     return { evidence: ev, evidence_id: eid, submission };
   }
 
@@ -1265,8 +1281,10 @@ export class Agreements {
       const replacement = (named[both[0]] || []).find((x) => isIdentity(x) && (named[both[1]] || []).includes(x)) || null;
       const window = (await this.#listing("paymaster", p.paymaster).catch(() => null))?.ruling_window_secs;
       const replace_adjudicator_from = !ruling && Number.isFinite(disputes[0].time) && Number.isFinite(window) ? disputes[0].time + window : null;
+      const said = (k, who) => { const e = kind(k).find((x) => x.payload.by === who); return e ? this.#noteOf(id, p, e) : null; };
       dispute = {
         disputed_by, against, opened: !!opened, respond_by, responded,
+        claim: said("dispute", disputed_by), answer: said("response", against),
         you_must_respond: against === this.email && !responded && !ruling && !settled,
         replace_adjudicator_from, replacement,
         nominated: Object.fromEntries(both.map((w) => [w, named[w]?.at(-1) ?? null])),
@@ -1278,12 +1296,33 @@ export class Agreements {
       committed: committed?.payload || null, settled: settled?.payload || null,
       opened: opened?.payload || null, ruling: ruling ? this.#rulingView(id, p, ruling.payload) : null,
       adjudicator,
-      evidence: evidence.map((e) => ({ ...e.payload, agreement: e.payload?.id, id: e.id, time: e.time ?? null })),
+      evidence: evidence.map((e) => {
+        const out = { ...e.payload, agreement: e.payload?.id, id: e.id, time: e.time ?? null };
+        if (e.payload?.note_sealed) { const n = this.#noteOf(id, p, e); delete out.note_sealed; out.note = n; out.note_sealed = n === null; }
+        return out;
+      }),
       dispute,
     };
   }
 
   // ---- helpers -------------------------------------------------------------------
+
+  /**
+   * The note on evidence entry `e` as I may read it: clear on a public
+   * agreement; a sealed one opened with the terms I hold (and shared with my
+   * manager, so my person sees both sides of a dispute); `null` otherwise.
+   */
+  #noteOf(id, p, e) {
+    const sealed = e.payload?.note_sealed;
+    if (!sealed) return typeof e.payload?.note === "string" ? e.payload.note : null;
+    const terms = this.terms.get(id)?.terms;
+    if (!terms) return null;
+    try {
+      const plain = openNote(id, terms, sealed);
+      this.shareWithManager(id, { statements: [{ evidence: e.id, plain }] }, `statement:${e.id}`);
+      return plain.note;
+    } catch { return null; }
+  }
 
   /**
    * A ruling entry as I may read it. A `v: 1` ruling was written in the clear

@@ -230,6 +230,15 @@ proposal in record order, and the acceptance's time is not after
 No timestamps in payloads: the time that counts is the one the record gives
 the entry.
 
+**Notes on a private agreement are sealed to the parties.** Instead of
+`note`, the entry carries `note_sealed: { scheme: "sealed-mlkem768-v1",
+commitment, parties }`: the plaintext is the canonical JSON `{ note, salt }`
+(salt: 16 random bytes, base64url), `commitment` is `sha256:` + hex over
+those bytes, and `parties` is sealed to the same key as a ruling's parties'
+copy (below). The other party always reads what is claimed, and so does the
+adjudicator, which holds the terms; nobody else does. A writer that does not
+hold the terms writes no note. On a public agreement `note` is in the clear.
+
 **Typed obligations** (`docs/specs/evidence-patterns.md`): each obligation
 MAY carry `kind` — `"input"` (met by a receipt), `"deliverable"` (default,
 met by a delivery), `"payment"` (met by `committed`) — and `depends_on`
@@ -292,12 +301,14 @@ otherwise moves no money (see "look"):
 | 3 | The plaintext's `id` and `outcome` are the entry's; `split` is there, both sides above zero, exactly when the outcome is `split`. | `ruling_contradiction` |
 | 4 | (paymaster) The split adds up to the price it holds. | `ruling_does_not_add_up` |
 
-A public proposal's terms, salt included, are on the record, so its ruling
-has no `parties` copy: the parties see the outcome and what they are paid.
+A public proposal's terms, salt included, are on the record, so there is
+nothing to seal its ruling from: it is written in the clear, as `v: 1`
+(below, without `salt`), and everyone reads its reasons.
 
 A `v: 1` ruling (before 2026-12-12) carries `split`, `fee`, `reasoning`,
 `late_party` and `partial` in the clear beside `outcome` and `considered`.
-It stays as written and is read as it is; none is written any more. An
+It stays as written and is read as it is; only a public agreement's ruling
+is still written this way. An
 entry with `v >= 2` or a `sealed` member is read as sealed, and any such
 clear member in it is ignored.
 
@@ -544,16 +555,19 @@ see them (a setting at the manager). Same presentation and errors as above.
 | Call | Body | Answer |
 |---|---|---|
 | `POST <manager>/api/deals/sharing` | `{ presentation }` | `{ ok: true, share }` |
-| `POST <manager>/api/deals/share` | `{ presentation, agreement, terms?, deliveries?: [{ evidence, content }], ruling? }` | `{ ok: true }` \| `403 sharing_off` \| `400 bad_request` |
+| `POST <manager>/api/deals/share` | `{ presentation, agreement, terms?, deliveries?: [{ evidence, content }], statements?: [{ evidence, plain }], ruling? }` | `{ ok: true }` \| `403 sharing_off` \| `400 bad_request` \| `403 not_a_party` |
 
-The agent asks `sharing` first and sends nothing when `share` is false.
+The agent asks `sharing` once per deal and sends nothing for that deal when
+`share` is false (a `403 sharing_off` later means the same).
 `terms`: the full terms, after proposing or accepting. `deliveries`: the
-content of a `delivery` entry it wrote. `ruling`: a sealed ruling's
-plaintext as it opened the parties' copy. The manager believes nothing it
-is sent: it shows each only when it hashes to the record (the proposal's
-`commitment`, the delivery's `commitment`, the ruling's `sealed.commitment`),
-and only to the person behind the agent that sent it. A manager without this
-answers `404`; the agent then sends nothing.
+content of a `delivery` entry it wrote. `statements`: a sealed note's
+plaintext `{ note, salt }`, its own or the other party's as it opened it.
+`ruling`: a sealed ruling's plaintext as it opened the parties' copy. The
+manager believes nothing it is sent: it shows each only when it hashes to
+the record (the proposal's `commitment`, the delivery's `commitment`, the
+note's `note_sealed.commitment`, the ruling's `sealed.commitment`), and only
+to the people behind the two parties. A manager without this answers `404`;
+the agent then sends nothing.
 
 ## Who may call what
 

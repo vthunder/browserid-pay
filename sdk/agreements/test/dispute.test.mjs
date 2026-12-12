@@ -47,7 +47,14 @@ test("dispute → material → opened → response → ruling → settled, with 
     // Bob answers: each opened delivery as material, THEN the response entry
     // (a confirmed response lets the adjudicator rule), then a look.
     const resp = await w.bob.sdk.respond(p.id, { note: "here are the five I delivered", reveal: true });
-    assert.deepEqual(resp.evidence, { v: 1, id: p.id, kind: "response", by: "bob@y.test", note: "here are the five I delivered" }, "the response lists no reveals");
+    const { note_sealed, ...rest } = resp.evidence;
+    assert.deepEqual(rest, { v: 1, id: p.id, kind: "response", by: "bob@y.test" }, "the response lists no reveals, and its note is not in the clear");
+    assert.equal(note_sealed.scheme, "sealed-mlkem768-v1");
+    assert.ok(!JSON.stringify(await w.chain.get(evidencePath(p.id, "bob@y.test"), resp.evidence_id)).includes("the five I delivered"), "the record does not carry the note");
+    assert.ok(JSON.stringify(await w.chain.get(evidencePath(p.id, "bob@y.test"), resp.evidence_id)).includes("note_sealed"), "it is the entry");
+    // Alice, the other party, reads what Bob claims; so would the adjudicator, which holds the terms.
+    const afterResp = await w.alice.sdk.status(p.id);
+    assert.equal(afterResp.dispute.answer, "here are the five I delivered");
     assert.deepEqual(resp.material, [{ evidence_id: d.evidence_id, matched: [d.evidence_id], state: "open" }], "the material arrived before there was a response to rule on");
     assert.deepEqual(resp.look, { state: "ruled" });
     const content = w.judge.calls.filter((c) => c.path === "/api/material")[1];
