@@ -10,7 +10,7 @@
   "engines": { "node": ">=24.7" },
   "scripts": { "test": "node --test" },
   "dependencies": {
-    "@browserid-ng/agent": "file:../../../browserid-ng/sdk/agent",
+    "@browserid-ng/agent": "^2.1.0",
     "@browserid-ng/verify": "^0.3.1"
   },
   "license": "MPL-2.0",
