@@ -2,6 +2,10 @@
 // (mints access certs, builds presentations, signs envelopes) holding a
 // credential the demo IdP issued. The person's consent card is replaced by
 // `demo-idp`'s `/demo/grant`, which signs the warrant as the grantor.
+//
+// The agent is a MANAGED agent: its person grants the manager, not the agent
+// (`grantToManager`), and the agent holds what the manager hands it
+// (`connectTo`): five objects per audience, presented as seven.
 import { DeviceAgent } from "@browserid-ng/agent";
 
 async function postJson(url, body) {
@@ -14,10 +18,9 @@ async function postJson(url, body) {
 export class DemoAgent {
   /**
    * An agent acting for a person: the agent identity is `<local>+agent@<domain>`
-   * (a distinct grantee) and the person is the grantor of its record-write
-   * grant, so the record says whose agent wrote each entry. The agent holds
-   * nothing at the paymaster: the person's account is reached through the
-   * manager.
+   * and the person is the grantor at the root of the chain it writes on, so
+   * the record says whose agent wrote each entry. The agent holds nothing at
+   * the paymaster: the person's account is reached through the manager.
    * @param {string} idp demo-idp origin; @param {string} human the human's identity
    */
   static async create(idp, human) {
@@ -59,16 +62,45 @@ export class DemoAgent {
   };
 
   /**
-   * The grant a person gives a manager at a paymaster: `pay:setup`, and
-   * `pay:commit` up to `cap` (`{ amount, currency, window }`), the ceiling.
-   * Returns the `warrant~config_cert` pair the manager stores.
+   * What a person approves on the manager's first screen, ONE card:
+   * - at the paymaster: `pay:setup`, and `pay:commit` up to `cap`
+   *   (`{ amount, currency, window }`), the ceiling. The manager keeps this
+   *   one to itself.
+   * - at each audience in `pass` (`{ audience: scopes }`: the record, the
+   *   relay): `manage:agents` and the scopes the manager may pass on to this
+   *   person's agents.
+   * Returns `{ pay, manage: [pair] }`, the `warrant~config_cert` pairs the
+   * manager stores.
    */
-  async grantToManager(manager, paymasterOrigin, cap) {
-    const scopes = ["pay:setup", { scope: "pay:commit", cap }];
-    this.asked.push({ audience: paymasterOrigin, scopes, grantee: manager.email });
-    const g = await postJson(`${this.idp}/demo/grant`, { grantor: this.human, grantee: manager.email, audience: paymasterOrigin, scopes, holder: manager.holder });
-    return g.pair;
+  async grantToManager(manager, paymasterOrigin, cap, pass = {}) {
+    const sign = async (audience, scopes) => {
+      const g = await postJson(`${this.idp}/demo/grant`, { grantor: this.human, grantee: manager.email, audience, scopes, holder: manager.holder });
+      return { audience, scopes, grantee: manager.email, pair: g.pair };
+    };
+    const card = [await sign(paymasterOrigin, ["pay:setup", { scope: "pay:commit", cap }])];
+    for (const [audience, scopes] of Object.entries(pass)) card.push(await sign(audience, ["manage:agents", ...scopes]));
+    this.asked.push(...card.map(({ pair, ...shown }) => shown));
+    this.cards.push(card.map(({ pair, ...shown }) => shown));
+    return { pay: card[0].pair, manage: card.slice(1).map((g) => g.pair) };
   }
+
+  /** My sign-in to the manager, as myself: nobody's grant is behind it. */
+  async #signIn(managerOrigin) {
+    if (!this.agent.warrantedAudiences().includes(managerOrigin)) await this.obtain(managerOrigin, ["login"], { self: true });
+    return this.agent.assertionFor(managerOrigin);
+  }
+
+  /**
+   * Ask the manager for my managed grants (`POST /api/grants`, signed in as
+   * myself) and hold them. With `audience`, return that one's five objects
+   * instead: the SDK's `renewGrant` hook.
+   */
+  managedGrants = async (managerOrigin, audience) => {
+    const r = await postJson(`${managerOrigin}/api/grants`, { presentation: await this.#signIn(managerOrigin) });
+    if (audience) return r.grants.find((g) => g.audience === audience)?.grant ?? null;
+    for (const g of r.grants) this.agent.addManagedGrant(g.grant);
+    return r.grants.map((g) => g.audience);
+  };
 
   /** The HUMAN's own login presentation (self-grant) — for the ledger page. */
   async humanPresentationFor(audience) {

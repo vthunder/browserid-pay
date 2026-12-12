@@ -6,7 +6,8 @@
 
 use crate::config::Config;
 use anyhow::{anyhow, Result};
-use browserid_core::device::{AccessPresentation, ScopeEntry};
+use browserid_core::chain::ChainPresentation;
+use browserid_core::device::ScopeEntry;
 use browserid_core::PublicKey;
 use browserid_rp::{VerifiedIdentity, Verifier};
 
@@ -15,11 +16,19 @@ pub struct Verify {
     dns: Option<browserid_dnssec::DnsFetcher>,
 }
 
-/// What a verified presentation tells the paymaster.
+/// What a verified presentation tells the paymaster. It may be four objects
+/// (a grant presented by its grantee) or a managed agent's seven
+/// (`identity.manager` is then set, `identity.email` is the owner and
+/// `identity.grantee` the agent).
 pub struct Verified {
     pub identity: VerifiedIdentity,
-    /// The warrant's scope entries, parameters included.
+    /// The scope entries that bind the caller, parameters included: the
+    /// warrant's, or with a chain the agent record's (the innermost record,
+    /// never the manager grant's).
     pub scopes: Vec<ScopeEntry>,
+    /// When the root grant was issued and when it ends: the warrant, or with
+    /// a chain the manager grant. `identity.warrant_status` names the same
+    /// object.
     pub iat: i64,
     pub exp: i64,
 }
@@ -55,15 +64,16 @@ impl Verify {
             None => self.verifier.verify(presentation),
         }
         .map_err(|e| e.to_string())?;
-        // The RP view projects scopes to strings; the parameters live on the
-        // warrant itself. Re-parse (already verified above) to read them.
-        let pres = AccessPresentation::parse(presentation).map_err(|e| e.to_string())?;
-        let claims = pres.warrant.claims();
+        // The scopes are the verifier's: the innermost record's, verbatim.
+        // The root grant's dates are not in the RP view, so the bundle
+        // (already verified above) is read again, by type.
+        let pres = ChainPresentation::parse(presentation).map_err(|e| e.to_string())?;
+        let root = pres.warrant.claims();
         Ok(Verified {
+            scopes: identity.scope_entries.clone(),
             identity,
-            scopes: claims.scopes.clone(),
-            iat: claims.iat,
-            exp: claims.exp,
+            iat: root.iat,
+            exp: root.exp,
         })
     }
 }

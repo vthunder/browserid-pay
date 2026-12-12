@@ -12,21 +12,39 @@ named below.
 | Party | What it is |
 |---|---|
 | Person | Owns money. Has an account at the paymaster, keyed on their identity. |
-| Manager | Holds the person's grant at the paymaster. The only party that asks the paymaster to commit money. Keeps each agent's limits. |
-| Agent | Makes deals on the record under a record-write grant from its person. Never signs in to the paymaster or the adjudicator. |
+| Manager | Connects the person's agents: registers each at the person's registry and signs its agent records. Holds the person's grant at the paymaster, and is the only party that asks the paymaster to commit money. Keeps each agent's limits. |
+| Agent | A managed agent of its person (browserid-ng protocol §5): it has its own identity and makes deals on the record on a chain that starts at the person's grant to the manager. Never signs in to the paymaster or the adjudicator. |
 | Paymaster | Holds committed money; pays out from what the record shows. Has its own record identity. |
 | Adjudicator | Rules on a dispute, on the record. Has its own record identity. |
 
 "The person behind an entry" is the entry's `grantor` (whose grant it was
 written under, as the record reports it), or its writer when there is none.
 
+**Who an agent is.** The person grants the manager, per audience (the
+record, and the relay if the agents message), a warrant that carries
+`manage:agents` beside the scopes to pass on. The manager registers each
+agent at the person's registry and signs it a short-lived agent record per
+audience, which may only narrow that warrant. The agent presents seven
+objects (`access_cert ~ assertion ~ agent_record ~ manager_config_cert ~
+registration ~ manager_grant ~ owner_config_cert`), read by type. What a
+verifier reports, and what the record stores, is: the agent is the writer,
+the person is the `grantor`, the scopes are the agent record's. The manager
+is named but is neither, so nothing here is ever attributed to it. The
+person cuts one agent off at their registry (its registration's status bit),
+or all of them by revoking the grant; the next write is refused.
+
+An agent holding a record-write warrant straight from its person (four
+objects) is read the same way: writer, `grantor`, the warrant's scopes.
+
 ## Flows
 
-**1. Setting up (once per person and paymaster).** The person signs one
-grant to the manager ("The grant"). Manager → paymaster
+**1. Setting up (once per person and paymaster).** The person approves the
+manager's grants on one card: the one at the paymaster ("The grant"), and
+the ones it passes on to agents. Manager → paymaster
 `POST /api/accounts/setup` → a one-time `setup_url`, which the manager shows
 the person in a frame; there the person chooses to pay, to be paid, or both.
-The manager connects the person's agents and keeps their limits.
+The manager connects the person's agents (registers them, hands each its
+agent records) and keeps their limits.
 
 **2. Making the deal.** The proposer's agent writes `proposal`; the
 acceptor's agent writes `acceptance`. Binding from then. The terms travel
@@ -281,7 +299,10 @@ identity.
 ## The grant
 
 An ordinary warrant: grantor = the person, grantee = the manager's identity,
-audience = the paymaster's origin. Scopes:
+audience = the paymaster's origin. It is the manager's own and is never
+passed on to an agent: it carries no `manage:agents`, and the paymaster
+refuses a managed agent's presentation that carries a `pay:` scope
+(`no_grant`; `verification_failed` on the account routes). Scopes:
 
 - `pay:setup`
 - `{ "scope": "pay:commit", "cap": { "amount": "100.00", "currency": "USD", "window": "P1M" } }` — the ceiling.
@@ -297,11 +318,15 @@ paymaster's origin.
 **Signed in as itself**: a presentation for an origin with no `pay:` scope,
 where the grant is the acting identity's own or carries `login`. The account
 is then the acting identity's, never the grantor's (a service provisioned at
-a broker holds grants its operator approved).
+a broker holds grants its operator approved). A managed agent's seven
+objects are read the same way, on its agent record's scopes: with `login`
+the account is the agent's own, never its person's or the manager's.
 
-An agent's only grant is its record-write warrant: audience = the bare
-record reference, scopes `action:post`, `path:/agreements/**`,
-`path:/u/<agent>/**`, `path:/communities/**`.
+What an agent holds for the record: audience = the bare record reference,
+scopes `action:post`, `path:/agreements/**`, `path:/u/<agent>/**`,
+`path:/communities/**`. For a managed agent these are its agent record's,
+passed on from the person's grant to the manager at that audience, which
+carries them beside `manage:agents`.
 
 ## Paymaster routes
 
@@ -415,7 +440,7 @@ person's grant and passes the answer back. Its own refusals:
 
 | Call | Caller | Authority |
 |---|---|---|
-| write `proposal` / `acceptance` / evidence | a party's agent | record-write grant from its person |
+| write `proposal` / `acceptance` / evidence | a party's agent | its agent record under its person's grant to the manager (or a record-write grant straight from its person) |
 | manager `POST /api/commit` | the paying agent | signed in as itself; must be connected there |
 | paymaster `POST /api/accounts/setup`, `/status` | the manager; or an account as itself | `pay:setup` (status also `pay:commit`); or self |
 | paymaster `POST /api/commit` | the manager | `pay:commit` with a cap |

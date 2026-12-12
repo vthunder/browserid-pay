@@ -81,6 +81,32 @@ fn presentation_to(issuer_kp: &KeyPair, grantor: &str, grantee: &str, audience: 
     format!("{}~{}~{}~{}", access_cert.encoded(), assertion.encoded(), warrant.encoded(), config_cert.encoded())
 }
 
+/// A managed agent's presentation for this paymaster's origin, seven objects:
+/// `owner` granted `manager` `manage:agents` and `scopes` (status `idx`), the
+/// registry registered `agent` under that grant, and the manager signed an
+/// agent record passing `scopes` on unchanged.
+pub(crate) fn chained_presentation(issuer_kp: &KeyPair, owner: &str, manager: &str, agent: &str, scopes: Vec<ScopeEntry>, idx: u64) -> String {
+    use browserid_core::chain::{AgentRecord, AgentRegistration, ChainLink, ChainPresentation, MANAGE_AGENTS};
+    let (agent_holder, manager_holder) = ("ag.k1", "br.manager");
+    let (access_kp, owner_kp, manager_kp) = (KeyPair::generate(), KeyPair::generate(), KeyPair::generate());
+    let config_cert = |kp: &KeyPair, holder: &str, who: &str| {
+        DeviceCert::create(ISSUER, &kp.public_key(), Purpose::Authorization, Holder::new(holder).unwrap(), vec![who.to_string()], Duration::days(90), issuer_kp, None).unwrap()
+    };
+    let mut granted = vec![ScopeEntry::Bare(MANAGE_AGENTS.into())];
+    granted.extend(scopes.clone());
+    let warrant = pinned_warrant(owner, manager, manager_holder, ORIGIN, granted, Duration::days(30), &owner_kp, idx);
+    let registration = AgentRegistration::create(ISSUER, owner, manager, agent, StatusRef { uri: "https://idp.test/status".into(), idx: idx + 10_000 }, issuer_kp).unwrap();
+    let record = AgentRecord::create(&warrant, &registration, HolderMatcher::new(agent_holder).unwrap(), scopes, Duration::hours(24), &manager_kp).unwrap();
+    ChainPresentation {
+        access_cert: AccessCert::create(ISSUER, agent, Holder::new(agent_holder).unwrap(), &access_kp.public_key(), Duration::hours(1), issuer_kp, None).unwrap(),
+        assertion: Assertion::create(ORIGIN, Duration::minutes(5), &access_kp).unwrap(),
+        links: vec![ChainLink { record, config_cert: config_cert(&manager_kp, manager_holder, manager), registration }],
+        warrant,
+        config_cert: config_cert(&owner_kp, "br.main", owner),
+    }
+    .encode()
+}
+
 /// `pay:commit` with a ceiling.
 pub(crate) fn commit_scope(amount: &str, window: Option<&str>) -> ScopeEntry {
     capped(amount, "USD", window)
@@ -618,6 +644,70 @@ async fn not_your_agent_unless_the_payers_entry_was_written_for_the_account() {
     let bobs = presentation(&s.issuer, BOB_PERSON, MANAGER, vec![commit_scope("1000.00", None)], 31);
     assert_eq!(refused(&s.cx(), request(&bobs, "n3")).await, "not_your_agent");
     assert_eq!(s.bal(ALICE_PERSON), 100_000);
+}
+
+/// Managed agents. An agent that writes on a chain is still the author of its
+/// entries, with its owner as their grantor, so the commit its manager asks
+/// for (on the owner's own four-object `pay:` grant) is checked exactly as
+/// before. The agent's chain itself reaches no money of the owner's.
+#[tokio::test]
+async fn a_managed_agents_chain_never_reaches_its_owners_money() {
+    let s = setup();
+    // What the record shows after a chained write: creator = the agent,
+    // grantor = the owner. The manager commits on the owner's grant.
+    let id = s.agree("m1");
+    let e = commit(&s.cx(), request(&s.grant(), "m1")).await.unwrap();
+    assert_eq!((e.id.as_str(), e.payer_account.as_str()), (id.as_str(), ALICE_PERSON));
+    let held = s.bal(ALICE_PERSON);
+    assert_eq!(held, 100_000 - 5_600);
+    // The manager is neither party nor account: an entry whose grantor is
+    // the manager is not the owner's agent's.
+    let id2 = aid("m2");
+    s.chain.put_for(&record::writer_path(&id2, ALICE), "proposal", ALICE, MANAGER, proposal("m2"));
+    s.chain.put_for(&record::writer_path(&id2, BOB), "acceptance", BOB, BOB_PERSON, json!({ "v": 1, "id": id2 }));
+    assert_eq!(refused(&s.cx(), request(&s.grant(), "m2")).await, "not_your_agent");
+
+    // The agent's own chain, were a `pay:` scope ever passed down it, is
+    // refused everywhere a grant reaches the owner's account.
+    s.agree("m3");
+    let chain = |scopes, idx| chained_presentation(&s.issuer, ALICE_PERSON, MANAGER, ALICE, scopes, idx);
+    let with_commit = chain(vec![commit_scope("1000.00", Some("P30D"))], 60);
+    assert_eq!(refused(&s.cx(), request(&with_commit, "m3")).await, "no_grant");
+    let with_setup = chain(vec![ScopeEntry::Bare(SETUP_SCOPE.into())], 61);
+    assert_eq!(crate::accounts::setup(&s.verify, &s.db, ORIGIN, &with_setup).await.err().unwrap().error, "verification_failed");
+    assert_eq!(crate::accounts::status(&s.verify, &s.db, s.chain.as_ref(), &with_commit).await.err().unwrap().error, "verification_failed");
+    let mut transfer = capped("20.00", "USD", None);
+    if let ScopeEntry::Parameterized(p) = &mut transfer {
+        p.scope = "pay:transfer".into();
+    }
+    let with_transfer = chain(vec![transfer], 62);
+    let paid = crate::pay::pay(&s.verify, &s.db, "USD", crate::pay::PayRequest { presentation: with_transfer, amount: "1.00".into(), currency: "USD".into(), payee: BOB_PERSON.into(), memo: None }).await;
+    assert_eq!(paid.err().unwrap().error, "no_grant");
+    assert_eq!(s.bal(ALICE_PERSON), held, "nothing moved");
+    assert_eq!(s.state(&id), "committed");
+}
+
+/// A managed agent that signs in to the paymaster (its record carries
+/// `login`, no `pay:` scope) is itself, on its own account, exactly as an
+/// agent on a four-object delegated grant is. Neither is its owner.
+#[tokio::test]
+async fn a_managed_agent_signed_in_is_its_own_account() {
+    let s = setup();
+    let login = || vec![ScopeEntry::Bare("login".into())];
+    let chained = crate::grant::caller(&s.verify, &chained_presentation(&s.issuer, ALICE_PERSON, MANAGER, ALICE, login(), 70)).await.unwrap();
+    let direct = crate::grant::caller(&s.verify, &presentation(&s.issuer, ALICE_PERSON, ALICE, login(), 71)).await.unwrap();
+    for c in [&chained, &direct] {
+        assert_eq!((c.account.as_str(), c.actor.as_str(), c.is_itself()), (ALICE, ALICE, true));
+    }
+    // Its setup link is for its own account, not the owner's or the manager's.
+    let v = crate::accounts::setup(&s.verify, &s.db, ORIGIN, &chained_presentation(&s.issuer, ALICE_PERSON, MANAGER, ALICE, login(), 72)).await.unwrap();
+    let token = v["setup_url"].as_str().unwrap().split_once("?t=").unwrap().1.to_string();
+    let (account, _) = s.db.with(|c| crate::accounts::use_setup_token(c, &token, db::now(), "USD", false, true)).unwrap().unwrap();
+    assert_eq!(account, ALICE);
+    // With neither `login` nor a `pay:` scope it is nobody's account, as before.
+    let other = crate::grant::caller(&s.verify, &chained_presentation(&s.issuer, ALICE_PERSON, MANAGER, ALICE, vec![ScopeEntry::Bare("other".into())], 73)).await.unwrap();
+    assert!(!other.is_itself() && other.account == ALICE);
+    assert_eq!(crate::accounts::setup(&s.verify, &s.db, ORIGIN, &chained_presentation(&s.issuer, ALICE_PERSON, MANAGER, ALICE, vec![ScopeEntry::Bare("other".into())], 74)).await.err().unwrap().error, "no_grant");
 }
 
 /// When the acceptor is the one paying, its acceptance is the entry that

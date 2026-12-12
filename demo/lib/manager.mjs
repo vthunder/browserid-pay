@@ -2,13 +2,25 @@
 // yet: it exists so the whole flow can run in this repo, and it is not meant
 // to be deployed.
 //
-// A manager is the one party that asks a paymaster to commit money. A person
-// gives it one grant at the paymaster (`pay:setup`, and `pay:commit` with a
-// cap, the ceiling); it connects that person's agents and keeps a limit for
-// each. An agent that wants money committed signs in here as itself and asks;
-// the manager applies the agent's limits and, if they allow it, asks the
-// paymaster under the person's grant and passes the answer back. It is shown
-// the money part of the terms and the hash of the rest, never the rest.
+// A manager does two things for a person.
+//
+// It connects their agents (managed agents, browserid-ng protocol §5). The
+// person gives it one grant per audience their agents act at (the record, the
+// relay), each carrying `manage:agents` beside the scopes to pass on. For
+// each agent it registers the agent at the person's registry, signs an agent
+// record per audience with its config key, and hands the agent the five
+// objects to hold. The agent then acts on a chain of seven: it is the author
+// of what it writes, the person is the grantor, and the manager is neither.
+// The person can cut one agent off at their registry; the manager can retire
+// a registration it made.
+//
+// It is the one party that asks a paymaster to commit money. The person
+// gives it one more grant, at the paymaster (`pay:setup`, and `pay:commit`
+// with a cap, the ceiling). That grant is NOT passed on: an agent that wants
+// money committed signs in here as itself and asks; the manager applies the
+// agent's limits and, if they allow it, asks the paymaster under the person's
+// grant and passes the answer back. It is shown the money part of the terms
+// and the hash of the rest, never the rest.
 //
 // What stands in for what:
 // - people, agents and limits live in memory (a real manager has accounts and
@@ -21,10 +33,13 @@
 //
 // HTTP: `POST /api/commit { presentation, agreement, terms: { money, rest_hash } }`
 // → the paymaster's answer, or `403 { error, detail }` with `unknown_agent`,
-// `paused`, `over_agent_limit` or `reputation_below_minimum`. `GET /healthz`.
+// `paused`, `over_agent_limit` or `reputation_below_minimum`.
+// `POST /api/grants { presentation }` → `{ grants: [{ audience, grant }] }`:
+// the calling agent's managed grants, each with a fresh agent record (a
+// record lasts a day). Both take the agent signed in as itself. `GET /healthz`.
 import { createServer } from "node:http";
-import { DeviceAgent } from "@browserid-ng/agent";
-import { agreementId, isAgreementId, writerPath, termsParts, totalOf } from "@browserid-ng/agreements";
+import { DeviceAgent, AgentManager, MANAGE_AGENTS } from "@browserid-ng/agent";
+import { presentationRecords, agreementId, isAgreementId, writerPath, termsParts, totalOf } from "@browserid-ng/agreements";
 
 const minor = (s) => { const [a, b = ""] = String(s).split("."); return Number(a) * 100 + Number(b.padEnd(2, "0")); };
 const trim = (u) => String(u).replace(/\/+$/, "");
@@ -43,7 +58,8 @@ export class ReferenceManager {
    * @param {function} o.verify  async (presentation, audience) => { ok, email, grantee }
    */
   static async create({ idp, identity, chain, verify }) {
-    const r = await postJson(`${idp}/demo/credential`, { identity });
+    // `config`: also the config cert and key a manager signs agent records with.
+    const r = await postJson(`${idp}/demo/credential`, { identity, config: true });
     if (!r.ok) throw new Error(`manager credential: ${r.status} ${JSON.stringify(r.body)}`);
     return new ReferenceManager({ credential: r.body, chain, verify });
   }
@@ -55,8 +71,10 @@ export class ReferenceManager {
     this.holder = c.holder; // a person's grant is bound to this holder
     this.chain = chain;
     this.verify = verify;
+    // The protocol's manager: registers agents and signs their records.
+    this.records = new AgentManager({ authCert: c.agent_device_cert, authKey: c.device_key, configCert: c.config_cert, configKey: c.config_key });
     this.people = new Map(); // person -> Map(paymaster origin -> DeviceAgent holding that person's grant)
-    this.agents = new Map(); // agent identity -> { person, limits }
+    this.agents = new Map(); // agent identity -> { person, limits, holder?, registrations? }
     this.server = null;
     this.origin = null;
   }
@@ -94,12 +112,80 @@ export class ReferenceManager {
   }
 
   /**
+   * Store a grant a person gave this manager to pass on (`pair` is the
+   * `warrant~config_cert` the wallet returned): it carries `manage:agents`
+   * beside the scopes the person's agents may be given at that audience.
+   * Returns `{ grantor, audience }`.
+   */
+  connectManagerGrant(pair) {
+    return this.records.addGrant(pair);
+  }
+
+  /** The manager grants `person` gave: `[{ audience, claims }]`. */
+  #managerGrants(person) {
+    return this.records.grants().filter((g) => g.grantor === person).map((g) => ({ audience: g.audience, claims: presentationRecords(g.grant).root }));
+  }
+
+  /**
    * Connect one of a person's agents, with its limits:
    * `{ max_per_deal?: "25.00", min_reputation?: { indexer, score }, paused?: true }`.
-   * Calling it again replaces the limits.
+   * Calling it again replaces the limits and keeps the registration.
    */
   connectAgent(agent, person, limits = {}) {
-    this.agents.set(agent, { person, limits });
+    this.agents.set(agent, { ...(this.agents.get(agent)?.person === person ? this.agents.get(agent) : {}), person, limits });
+  }
+
+  /**
+   * Register a connected agent at its person's registry (the host of each
+   * manager grant's `status.uri`), so it can be handed managed grants.
+   * `holder` is the agent's holder: its agent records are bound to it.
+   * One registration serves every grant on the same status list; asking
+   * again returns the same one. Refused (`agent_revoked`) once the person has
+   * cut the agent off or this manager has retired it.
+   */
+  async registerAgent(agent, holder) {
+    const known = this.agents.get(agent);
+    if (!known) throw new Error(`${agent} is not connected here`);
+    const registrations = new Map(); // audience -> registration
+    for (const { audience, claims } of this.#managerGrants(known.person)) {
+      registrations.set(audience, await this.records.register(new URL(claims.status.uri).origin, audience, agent, { grantor: known.person }));
+    }
+    if (!registrations.size) throw new Error(`${known.person} has given this manager no grant to pass on`);
+    Object.assign(known, { holder, registrations });
+  }
+
+  /**
+   * The managed grants of a registered agent, each with a fresh agent record:
+   * `[{ audience, grant }]`, `grant` being the five objects the agent holds
+   * (`DeviceAgent.addManagedGrant`). The record passes on the person's scopes
+   * for that audience, without `manage:agents` and without the places that
+   * belong to the person's other agents (`path:/u/<another agent>/**`).
+   */
+  grantsFor(agent) {
+    const known = this.agents.get(agent);
+    if (!known?.registrations) return [];
+    const own = (s) => { const m = /^path:\/u\/([^/]+)\//.exec(s); return !m || m[1] === agent; };
+    return [...known.registrations].map(([audience, registration]) => {
+      const { claims } = this.#managerGrants(known.person).find((g) => g.audience === audience);
+      const scopes = claims.scopes.filter((s) => { const name = typeof s === "string" ? s : s.scope; return name !== MANAGE_AGENTS && own(name); });
+      const record = this.records.signRecord({ audience, agentIdentity: agent, holder: known.holder, scopes, registration });
+      return { audience, grant: this.records.bundleFor({ audience, record, registration }) };
+    });
+  }
+
+  /** Retire an agent's registration: final, at every audience. */
+  async retireAgent(agent) {
+    const known = this.agents.get(agent);
+    for (const { claims } of this.#managerGrants(known.person).slice(0, 1)) {
+      await this.records.retire(new URL(claims.status.uri).origin, { grantor: known.person, agent });
+    }
+    delete known.registrations;
+  }
+
+  /** The agent a sign-in to this manager is from (signed in as itself), or null. */
+  async #signedIn(presentation) {
+    const v = await this.verify(presentation || "", this.origin).catch(() => null);
+    return v?.ok ? (v.grantee || v.email) : null;
   }
 
   /** The presentation of `person`'s grant for the paymaster at `origin`, or null when there is none. */
@@ -160,8 +246,7 @@ export class ReferenceManager {
   async commit({ presentation, agreement, terms } = {}) {
     const refuse = (error, detail) => [403, { error, detail }];
     // The agent signed in as itself: the acting identity is what counts.
-    const v = await this.verify(presentation || "", this.origin).catch(() => null);
-    const who = v?.ok ? (v.grantee || v.email) : null;
+    const who = await this.#signedIn(presentation);
     const known = who ? this.agents.get(who) : null;
     if (!known) return refuse("unknown_agent", who ? `${who} is not connected here` : "the sign-in did not verify for this manager");
     const { person, limits } = known;
@@ -203,12 +288,17 @@ export class ReferenceManager {
       const json = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
       const u = new URL(req.url, "http://x");
       if (req.method === "GET" && u.pathname === "/healthz") return json(200, { ok: true });
-      if (req.method === "POST" && u.pathname === "/api/commit") {
+      if (req.method === "POST" && (u.pathname === "/api/commit" || u.pathname === "/api/grants")) {
         const chunks = [];
         for await (const c of req) chunks.push(c);
         let body;
         try { body = JSON.parse(Buffer.concat(chunks).toString()); } catch { return json(400, { error: "bad_request", detail: "body is not JSON" }); }
-        try { return json(...(await this.commit(body))); } catch (e) { return json(502, { error: "manager_failed", detail: String(e?.message || e) }); }
+        try {
+          if (u.pathname === "/api/commit") return json(...(await this.commit(body)));
+          const who = await this.#signedIn(body.presentation);
+          if (!who || !this.agents.has(who)) return json(403, { error: "unknown_agent", detail: who ? `${who} is not connected here` : "the sign-in did not verify for this manager" });
+          return json(200, { grants: this.grantsFor(who) });
+        } catch (e) { return json(502, { error: "manager_failed", detail: String(e?.message || e) }); }
       }
       json(404, { error: "no_route" });
     });

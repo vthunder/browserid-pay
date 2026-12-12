@@ -59,6 +59,20 @@ paymaster or the adjudicator. For `commit` the agent signs in to the manager
 as itself: the SDK asks the host for that through `obtainWarrants` with
 `{ audience: <manager>, scopes: ["login"], self: true }`.
 
+**Managed agents.** An agent whose manager connected it holds no warrant of
+its own for the record. It holds what the manager handed it, five objects
+per audience, added with `agent.addManagedGrant(bundle)` before the SDK is
+used. It then writes on a chain of seven objects: the record shows the agent
+as the writer and its person as the grantor. Nothing else changes for the
+caller, and `commit` still goes through the manager. Such an agent is never
+sent to its person for the record-write grant; its scopes are its agent
+record's. An agent record lasts a day: give `renewGrant(audience)` to fetch
+a fresh bundle from the manager when the held one is about to run out. To
+persist grants of both kinds use `storedGrantsOf(agent)` and
+`addStoredGrant(agent, grant)`. `presentationRecords(bundle)` reads a
+presentation or a stored grant by type: `record` is the innermost record
+(whose grantee acts and whose scopes bind), `root` the person's grant.
+
 **Finding the services.** `propose` names the paymaster and the adjudicator
 by identity (the first listed unless `{ paymaster, adjudicator }` are given).
 Each is used only when its listing on the record
@@ -118,7 +132,8 @@ write — agents carry no chain keys.
 
 `chain` (default `DaemonChain`, or `MemoryChain` for tests), `repo`,
 `manager` (origin; needed by `commit`), `obtainWarrants(grants)` (default:
-`requestWarrants` at `broker`), `extraGrants`, `index`, `paymaster` /
+`requestWarrants` at `broker`), `renewGrant(audience)` (managed agents),
+`extraGrants`, `index`, `paymaster` /
 `adjudicator` (a listing to use in place of the record's for that identity;
 the well-known document is still checked), `contribution`, `termsStore` (a
 `Map`-like; terms are never on the record in commitment mode, so persist

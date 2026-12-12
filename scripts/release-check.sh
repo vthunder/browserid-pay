@@ -90,7 +90,7 @@ rust_workspace() { run_cargo test --workspace --locked; }
 sdk_agreements() { (cd "$SRC/sdk/agreements" && npm ci --ignore-scripts --no-audit --no-fund && node --test); }
 agreements_mcp() { node --check "$SRC/sdk/agreements-mcp/server.mjs"; }
 e2e() {
-  run_cargo build --locked -p paymaster -p judge -p demo-idp -p indexer || return 1
+  run_cargo build --locked -p paymaster -p judge -p demo-idp -p indexer -p relay || return 1
   local target
   target="$(cd "$SRC" && cargo "+$TC" metadata --format-version 1 --no-deps | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).target_directory))')"
   # The demo links ../sdk/agreements, which resolves its own dependencies.

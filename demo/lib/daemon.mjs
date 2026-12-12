@@ -7,17 +7,24 @@
 // arrived (UNIX seconds, the machine's clock) and `GET /v1/head` reports the
 // record's current time, which never runs behind the newest object. Each
 // object also carries `grantor`: whose grant it was written under, when that
-// is not the writer (read off the presentation's warrant). No signature
-// checks: the stub only has to behave like an honest indexer of what was
-// posted, and the services verify what is presented to them themselves.
+// is not the writer.
+//
+// Who wrote, and for whom, is read from the presentation by type, never by
+// position: the writer is the innermost record's grantee (for a managed
+// agent's seven objects, the agent) and the grantor is the root grant's (the
+// owner). The manager is neither. With a `verify` hook (the demo gives it
+// demo-idp's `/demo/verify`), a write's presentation must verify for the repo,
+// every revocation bit included, or the write is refused: that is how a
+// cut-off agent's next write fails here, as it does at the real record.
+// Without the hook nothing is checked, and the stub only behaves like an
+// honest indexer of what was posted.
 import { createServer } from "node:http";
-import { parseEnvelope, canonicalize, agreementWriteAllowed } from "@browserid-ng/agreements";
+import { parseEnvelope, canonicalize, agreementWriteAllowed, presentationRecords } from "@browserid-ng/agreements";
 import { createHash } from "node:crypto";
 
-const b64uJson = (s) => JSON.parse(Buffer.from(s, "base64url").toString("utf8"));
-
 export class StubDaemon {
-  constructor() { this.objects = []; this.server = null; this.origin = null; this.lastTime = 0; }
+  /** @param {object} [o] @param {function} [o.verify] async (presentation, audience) => { ok, email, grantee, reason } @param {string} [o.repo] the one repo this stub is, for a submit that names none */
+  constructor({ verify = null, repo = null } = {}) { this.objects = []; this.server = null; this.origin = null; this.lastTime = 0; this.verify = verify; this.repo = repo; }
 
   /** The record's clock: wall-clock seconds, never going backwards. */
   now() { return (this.lastTime = Math.max(this.lastTime, Math.floor(Date.now() / 1000))); }
@@ -32,19 +39,27 @@ export class StubDaemon {
   get(path, id) { return this.objects.find((o) => o.path === path && o.id === id) || null; }
 
   /**
-   * Store one wire message. Creator = Owner, else the presentation's grantee,
-   * else the key. Grantor = the grantor of the presentation's warrant.
+   * Store one wire message written for `repo`. Creator = Owner, else the
+   * presentation's acting identity, else the key. Grantor = the grantor of
+   * the presentation's root grant.
    */
-  submit(wire) {
+  async submit(wire, repo) {
     const { headers, payload } = parseEnvelope(wire);
-    let warrant = null;
+    let actor = null, grantor = null;
     if (headers["Auth-Cert"]) {
-      try { warrant = b64uJson(headers["Auth-Cert"].split("~")[2].split(".")[1]); } catch {}
+      if (this.verify) {
+        const v = await this.verify(headers["Auth-Cert"], repo || this.repo);
+        if (!v?.ok) throw new Error(`unauthorized: ${v?.reason || "the presentation did not verify"}`);
+        [actor, grantor] = [v.grantee, v.email];
+      } else {
+        const r = presentationRecords(headers["Auth-Cert"]);
+        [actor, grantor] = [r?.record.grantee ?? null, r?.root.grantor ?? null];
+      }
     }
-    const creator = headers.Owner || warrant?.grantee || headers["Public-Key"];
+    const creator = headers.Owner || actor || headers["Public-Key"];
     let value = payload.toString("utf8");
     try { value = JSON.parse(value); } catch {}
-    const ok = this.put(headers.Path, headers.ID, value, creator, headers["Content-Schema"] || null, warrant?.grantor || null);
+    const ok = this.put(headers.Path, headers.ID, value, creator, headers["Content-Schema"] || null, grantor);
     return { ok, path: headers.Path, id: headers.ID, creator };
   }
 
@@ -81,7 +96,7 @@ export class StubDaemon {
         const chunks = [];
         for await (const c of req) chunks.push(c);
         try {
-          const r = this.submit(Buffer.concat(chunks));
+          const r = await this.submit(Buffer.concat(chunks), u.searchParams.get("repo"));
           return json(200, { submission_id: `stub-${this.objects.length}`, ...r });
         } catch (e) { return json(400, { error: String(e.message || e) }); }
       }

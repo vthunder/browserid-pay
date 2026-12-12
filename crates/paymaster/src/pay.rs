@@ -109,6 +109,11 @@ pub async fn pay(verify: &Verify, db: &Db, deployment_currency: &str, req: PayRe
                 PayError::detail("verification_failed", e)
             }
         })?;
+    // A managed agent's chain never moves its owner's money: the owner's
+    // account is reached through the manager, on the owner's grant to it.
+    if identity.manager.is_some() {
+        return Err(PayError::detail("no_grant", "a managed agent's presentation cannot pay from its owner's account"));
+    }
     let grant = pay_grant(&scopes, rail)?;
     if grant.currency != deployment_currency {
         return Err(PayError::detail("unsupported_currency", format!("cap is in {}", grant.currency)));

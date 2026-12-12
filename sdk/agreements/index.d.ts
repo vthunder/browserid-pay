@@ -36,6 +36,8 @@ export interface AgreementsOptions {
   /** Origin of the manager that commits money for this agent's person. Needed by `commit`. */
   manager?: string;
   obtainWarrants?: (grants: GrantRequest[]) => Promise<void>;
+  /** For a managed agent: a fresh five-object grant from its manager for `audience`, asked for when the held agent record is about to run out. */
+  renewGrant?: (audience: string) => Promise<string | null | undefined>;
   obtainWarrant?: (audience: string, scopes: ScopeEntry[], grant?: GrantRequest) => Promise<void>;
   extraGrants?: GrantRequest[];
   onApproveUrl?: (url: string) => void;
@@ -115,6 +117,20 @@ export function agreementId(proposalPayload: any): string;
 export function isAgreementId(id: unknown): boolean;
 /** The record's rule for `/agreements/`: a write is allowed only at `/agreements/<id>/<author>/…`. */
 export function agreementWriteAllowed(path: string, author: string): boolean;
+/**
+ * The records in a tilde-joined bundle (a presentation of four or seven
+ * objects, or a stored grant of two or five), found by type. `record` is the
+ * innermost record (the agent record when there is one, else the warrant):
+ * its grantee acts and its scopes bind. `root` is the owner's grant.
+ * Unverified.
+ */
+export function presentationRecords(bundle: string): { record: any; root: any; managed: boolean } | null;
+/** Does the agent hold a grant for `audience` covering every scope in `want`? Scopes are the innermost record's. */
+export function warrantCoversScopes(agent: any, audience: string, want: any[]): boolean;
+/** Every grant an agent holds (`warrant~config_cert`, or a managed grant's five objects), for persistence. */
+export function storedGrantsOf(agent: any): { audience: string; grant: string }[];
+/** Hold a stored grant again, ordinary or managed. Returns the audience. */
+export function addStoredGrant(agent: any, grant: string): string;
 export function totalOf(terms: FullTerms | Terms): number;
 export class DaemonChain implements Chain { constructor(o?: { daemon?: string; repo?: string; turbo?: { endpoint?: string; appId?: number; key?: string }; http?: typeof fetch }); get: Chain["get"]; list: Chain["list"]; now: Chain["now"]; submit: Chain["submit"]; repo: string }
 export class MemoryChain implements Chain { constructor(o?: { start?: number }); get: Chain["get"]; list: Chain["list"]; now: Chain["now"]; submit: Chain["submit"]; put(path: string, id: string, payload: any, author?: string, o?: { schema?: string; related?: any[]; grantor?: string }): boolean; /** Move the record's clock forward. */ advance(seconds?: number): this; objects: any[] }

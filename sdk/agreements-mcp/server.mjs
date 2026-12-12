@@ -21,7 +21,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { DeviceAgent } from "@browserid-ng/agent";
-import { Agreements, DaemonChain, windowSecs, forum, agreementRef, endorsesRef, DEFAULT_COMMUNITY, CHAIN_SCOPES } from "@browserid-ng/agreements";
+import { Agreements, DaemonChain, windowSecs, forum, agreementRef, endorsesRef, DEFAULT_COMMUNITY, CHAIN_SCOPES, addStoredGrant, storedGrantsOf, presentationRecords } from "@browserid-ng/agreements";
 
 const IDENTITY = process.env.AGREEMENTS_IDENTITY || join(homedir(), ".browserid-wallet", "identity.json");
 const TERMS_DIR = process.env.AGREEMENTS_TERMS_DIR || join(homedir(), ".browserid-agreements");
@@ -32,7 +32,9 @@ function loadAgent() {
   if (!existsSync(IDENTITY)) throw new Error(`no identity at ${IDENTITY} — provision one with @browserid-ng/wallet first`);
   const saved = JSON.parse(readFileSync(IDENTITY, "utf8"));
   const agent = new DeviceAgent(saved.credential || saved);
-  for (const g of saved.grants || []) { try { agent.addGrant(g.grant); } catch {} }
+  // A grant is `warrant~config_cert`, or for a managed agent the five objects
+  // its manager handed it; which one is read from the objects' types.
+  for (const g of saved.grants || []) { try { addStoredGrant(agent, g.grant); } catch {} }
   return { agent, saved };
 }
 // The wallet MCP server is a SEPARATE PROCESS writing this same file, so both
@@ -47,15 +49,22 @@ function refreshGrants(agent, saved) {
   try { onDisk = JSON.parse(readFileSync(IDENTITY, "utf8")); } catch { return; }
   const held = new Set(agent.warrantedAudiences());
   for (const g of onDisk.grants || []) {
-    if (held.has(g.audience)) continue;
-    try { agent.addGrant(g.grant); } catch { /* not ours, or malformed */ }
+    // A managed grant is short-lived (its agent record lasts a day) and the
+    // manager writes a fresh one here before it runs out: take one on disk
+    // that outlasts the one held.
+    const fresher = () => {
+      const r = presentationRecords(g.grant);
+      return !!r?.managed && r.record.exp > (agent.grantExpiry?.(g.audience) ?? 0);
+    };
+    if (held.has(g.audience) && !fresher()) continue;
+    try { addStoredGrant(agent, g.grant); } catch { /* not ours, expired, or malformed */ }
   }
-  saved.grants = agent.storedGrants();
+  saved.grants = storedGrantsOf(agent);
 }
 // Merge on write. Overwriting `grants` wholesale let this process clobber a
 // warrant the wallet had just added, with a set that predated it.
 function persistGrants(agent, saved) {
-  const mine = agent.storedGrants();
+  const mine = storedGrantsOf(agent);
   const audiences = new Set(mine.map((g) => g.audience));
   let onDisk = [];
   try { onDisk = JSON.parse(readFileSync(IDENTITY, "utf8")).grants || []; } catch { /* first write */ }
@@ -451,7 +460,9 @@ const writeCursor = (n) => {
   catch (e) { console.error(`[agreements] could not persist the relay cursor to ${CURSOR_FILE}: ${e.message} — the next session will replay old messages`); }
 };
 async function relayCall(a, route, body) {
-  if (!a.agent.warrantedAudiences().includes(RELAY)) {
+  // A managed agent holds the relay grant its manager handed it (kept fresh
+  // by `managedGrant`) and presents seven objects; its person is not asked.
+  if (!(await a.managedGrant(RELAY)) && !a.agent.warrantedAudiences().includes(RELAY)) {
     // One card: the relay grant plus the standing ledger-write grant if it is
     // not held yet (a first-time agent usually checks messages before it accepts).
     const grants = [{ audience: RELAY, scopes: ["message"] }];

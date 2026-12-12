@@ -2,9 +2,13 @@
 // Local end-to-end demo / test for browserid-pay.
 //
 // Starts: a stub daemon and the reference manager (in-process), demo-idp, the
-// paymaster (PAY_DEV), the judge (JUDGE_DEV, canned ruling) and the indexer.
-// Two people, alice and bob, each give the manager a grant at the paymaster
-// and have an agent connected there. Then:
+// paymaster (PAY_DEV), the judge (JUDGE_DEV, canned ruling), the indexer and
+// the relay (RELAY_DEV).
+// Two people, alice and bob, each approve one card for the manager: a grant
+// at the paymaster (which the manager keeps), and grants at the record and
+// the relay that it may pass on (`manage:agents`). The manager registers each
+// person's agent at the person's registry (demo-idp) and hands it its managed
+// grants; from then on the agents act on chains of seven objects. Then:
 //   contract 1: propose → accept → commit → handoff → receipt → deliver →
 //               acknowledge → the paymaster settles
 //   contract 2: … → deliver → dispute → material → opened → response →
@@ -12,6 +16,9 @@
 //   contract 3: the limits. One commit allowed under the manager's
 //               minimum-reputation limit, one refused by it, and one refused
 //               by the paymaster's ceiling.
+//   contract 4: cutting off. Bob revokes his agent at his registry; its next
+//               write is refused, and a fresh record from the manager does
+//               not bring it back.
 // Every step asserts what the record and the paymaster show; any failure
 // exits non-zero. Run with `make demo-local` (cargo binaries are built first).
 import { spawn } from "node:child_process";
@@ -21,7 +28,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { DeviceAgent } from "@browserid-ng/agent";
-import { Agreements, DaemonChain, writerPath, evidencePath, agreementId } from "@browserid-ng/agreements";
+import { Agreements, DaemonChain, writerPath, evidencePath, agreementId, presentationRecords, CHAIN_SCOPES } from "@browserid-ng/agreements";
 import { StubDaemon } from "./lib/daemon.mjs";
 import { DemoAgent, verifyVia } from "./lib/agent.mjs";
 import { ReferenceManager } from "./lib/manager.mjs";
@@ -29,7 +36,7 @@ import { ReferenceManager } from "./lib/manager.mjs";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const TARGET = process.env.CARGO_TARGET_DIR || join(homedir(), ".cache", "cargo-target");
 const BIN = (name) => join(TARGET, "debug", name);
-const PORTS = { idp: 3900, pay: 3300, judge: 3400, index: 3500, manager: 3600 };
+const PORTS = { idp: 3900, pay: 3300, judge: 3400, index: 3500, manager: 3600, relay: 3700 };
 const REPO = "sbo+raw://avail:turing:506/";
 // People (accounts at the paymaster) and their agents (the parties on the record).
 const ALICE = "alice@x.test", BOB = "bob@y.test", JUDGE = "judge@dsp.test", ESCROW = "paymaster@dsp.test", FUND = "fund@dsp.test", MANAGER = "manager@dsp.test";
@@ -73,12 +80,13 @@ const LocalChain = DaemonChain;
 
 async function main() {
   // ---- infrastructure -------------------------------------------------------
-  step("start the stub daemon, demo-idp, paymaster, judge, indexer and the reference manager");
-  const daemon = new StubDaemon();
+  step("start the stub daemon, demo-idp, paymaster, judge, indexer, relay and the reference manager");
+  const daemon = new StubDaemon({ repo: REPO });
   const daemonOrigin = await daemon.listen();
   const payOrigin = `http://127.0.0.1:${PORTS.pay}`;
   const judgeOrigin = `http://127.0.0.1:${PORTS.judge}`;
   const managerOrigin = `http://127.0.0.1:${PORTS.manager}`;
+  const relayOrigin = `http://127.0.0.1:${PORTS.relay}`;
   const chain = new LocalChain({ daemon: daemonOrigin, repo: REPO });
   daemon.put("/sys/", "contribution", { recipient: FUND, suggested_percentage: 1.0 }, "sys", "contribution.v1");
 
@@ -86,6 +94,9 @@ async function main() {
   const idp = await waitFor("demo-idp", () => getJson(`http://127.0.0.1:${PORTS.idp}/demo/issuer`));
   const trust = `${idp.domain}=${idp.public_key}`;
   log(`demo-idp ${idp.origin} (issuer ${idp.domain})`);
+  // From here on the record checks what it is shown: every write's
+  // presentation must verify for the repo, revocation bits included.
+  daemon.verify = verifyVia(idp.origin);
   const admin = { authorization: "Bearer demo" };
 
   // The paymaster's record identity: what an approval at the broker would have
@@ -171,6 +182,15 @@ async function main() {
   run("index", BIN("indexer"), { INDEX_PORT: String(PORTS.index), INDEX_ORIGIN: indexOrigin, DAEMON: daemonOrigin, REPO, POLL_SECS: "1", DATABASE_PATH: join(tmp, "indexer.db"), INDEX_DATA_DIR: tmp });
   await waitFor("indexer", () => fetch(`${indexOrigin}/healthz`).then((r) => r.ok));
 
+  // The relay: agents message each other by identity. The demo IdP is also
+  // the registry that signs agent registrations, under its host name (no
+  // port), so that name is pinned to the same key.
+  run("relay", BIN("relay"), {
+    RELAY_DEV: "1", RELAY_PORT: String(PORTS.relay), RELAY_ORIGIN: relayOrigin, DATABASE_PATH: join(tmp, "relay.db"),
+    RELAY_TRUST_ISSUER: `${trust},${new URL(idp.origin).hostname}=${idp.public_key}`, RELAY_ACCEPTED_FALLBACKS: idp.domain,
+  });
+  await waitFor("relay", () => fetch(`${relayOrigin}/healthz`).then((r) => r.ok));
+
   // The reference manager: a stand-in for the real one, with its own identity.
   const manager = await ReferenceManager.create({ idp: idp.origin, identity: MANAGER, chain, verify: verifyVia(idp.origin) });
   await manager.listen(PORTS.manager);
@@ -179,18 +199,29 @@ async function main() {
   log(`manager ${managerOrigin} as ${MANAGER} (reference stand-in)`);
 
   // ---- people, accounts, agents ---------------------------------------------------
-  step("two people set up: a grant to the manager, an account at the paymaster, an agent with limits");
+  step("two people set up: grants to the manager, an account at the paymaster, a managed agent with limits");
   const mk = async (email) => {
     const agent = await DemoAgent.create(idp.origin, email);
-    const sdk = new Agreements({ agent: agent.agent, chain, repo: REPO, manager: managerOrigin, obtainWarrants: agent.obtainAll, broker: idp.origin, index: indexOrigin });
+    const sdk = new Agreements({
+      agent: agent.agent, chain, repo: REPO, manager: managerOrigin, obtainWarrants: agent.obtainAll, broker: idp.origin, index: indexOrigin,
+      // An agent record lasts a day: a fresh one comes from the manager.
+      renewGrant: (audience) => agent.managedGrants(managerOrigin, audience),
+    });
     return { agent, sdk };
   };
   const alice = await mk(ALICE), bob = await mk(BOB);
-  // 1. The person approves ONE grant on the manager's first screen: the
-  //    manager may set the account up, and commit up to a ceiling.
+  // 1. The person approves ONE card on the manager's first screen. At the
+  //    paymaster: the manager may set the account up, and commit up to a
+  //    ceiling. At the record and the relay: it may connect agents
+  //    (`manage:agents`) and pass these scopes on to them.
   const CEILING = { alice: { amount: "200.00", currency: "USD", window: "P1M" }, bob: { amount: "100.00", currency: "USD", window: "P1M" } };
-  assert.equal(manager.connectPerson(ALICE, await alice.agent.grantToManager(manager, payOrigin, CEILING.alice)), payOrigin);
-  manager.connectPerson(BOB, await bob.agent.grantToManager(manager, payOrigin, CEILING.bob));
+  const passOn = (agent) => ({ [REPO]: CHAIN_SCOPES(agent), [relayOrigin]: ["message"] });
+  const aliceGrants = await alice.agent.grantToManager(manager, payOrigin, CEILING.alice, passOn(ALICE_AGENT));
+  const bobGrants = await bob.agent.grantToManager(manager, payOrigin, CEILING.bob, passOn(BOB_AGENT));
+  assert.equal(manager.connectPerson(ALICE, aliceGrants.pay), payOrigin);
+  manager.connectPerson(BOB, bobGrants.pay);
+  assert.deepEqual(aliceGrants.manage.map((g) => manager.connectManagerGrant(g)), [{ grantor: ALICE, audience: REPO }, { grantor: ALICE, audience: relayOrigin }]);
+  for (const g of bobGrants.manage) manager.connectManagerGrant(g);
   // 2. The manager asks for the one-time setup link and the person ticks the
   //    two boxes on the paymaster's page: pay, and be paid.
   const setup = await manager.setUpAccount(ALICE, payOrigin, { pay: true, payout: true });
@@ -204,9 +235,26 @@ async function main() {
   assert.deepEqual([acct0.ceiling.amount, acct0.ceiling.currency, acct0.ceiling.window], [CEILING.alice.amount, "USD", "P1M"], "the ceiling is the one in her grant");
   assert.equal(Number(acct0.ceiling.used), 0);
   const used = async () => Number((await manager.accountStatus(ALICE, payOrigin)).ceiling.used);
-  // 3. The person connects an agent. No limits yet.
+  // 3. The person connects an agent. No limits yet. The manager registers it
+  //    at the person's registry (signed with its authentication cert key),
+  //    and the agent collects its managed grants: an agent record per
+  //    audience, signed by the manager, with the registration, the person's
+  //    grant to the manager and both config certs.
   manager.connectAgent(ALICE_AGENT, ALICE);
   manager.connectAgent(BOB_AGENT, BOB);
+  for (const who of [alice, bob]) {
+    await manager.registerAgent(who.agent.email, who.agent.agent.holder);
+    assert.deepEqual(await who.agent.managedGrants(managerOrigin), [REPO, relayOrigin]);
+  }
+  const onChain = presentationRecords(await alice.agent.agent.assertionFor(REPO));
+  assert.equal((await alice.agent.agent.assertionFor(REPO)).split("~").length, 7, "the agent presents seven objects");
+  assert.deepEqual([onChain.record.grantee, onChain.record.manager, onChain.root.grantor, onChain.root.grantee], [ALICE_AGENT, MANAGER, ALICE, MANAGER]);
+  assert.deepEqual(onChain.record.scopes, CHAIN_SCOPES(ALICE_AGENT), "the agent record passes on the record scopes, without manage:agents");
+  const chained = await verifyVia(idp.origin)(await alice.agent.agent.assertionFor(REPO), REPO);
+  assert.deepEqual([chained.ok, chained.email, chained.grantee, chained.manager], [true, ALICE, ALICE_AGENT, MANAGER], "verified: the person is the grantor, the agent acts, the manager is named");
+  // The manager cannot hand an agent more than the person granted it.
+  assert.throws(() => manager.records.signRecord({ audience: REPO, agentIdentity: ALICE_AGENT, holder: alice.agent.agent.holder, scopes: ["action:post", "path:/**"], registration: manager.agents.get(ALICE_AGENT).registrations.get(REPO) }), /not in the manager grant/);
+  log(`agents registered at ${idp.origin} and holding managed grants for the record and the relay`);
   // Money behind an account is operator test credit at this stage.
   const credit = (identity, amount) => postJson(`${payOrigin}/admin/credit`, { identity, amount, memo: "demo" }, admin);
   await credit(ALICE, "100.00");
@@ -250,14 +298,24 @@ async function main() {
   step("contract 1 — propose, accept, commit, deliver, acknowledge");
   const p1 = await alice.sdk.propose(TERMS, { acceptor: BOB_AGENT });
   log(`proposed ${p1.id}: fees ${p1.terms.fees.paymaster} + ${p1.terms.fees.adjudicator}, 1% contribution`);
-  assert.deepEqual(alice.agent.cards.map((c) => c.map((g) => g.audience)), [[REPO]], "alice was asked once, for the grant to write to the record, and for nothing at the paymaster");
+  assert.deepEqual(alice.agent.cards.map((c) => c.map((g) => g.audience)), [[payOrigin, REPO, relayOrigin]], "alice was asked once, on the manager's first screen; her agent asked her for nothing");
   assert.equal(p1.proposal.paymaster, ESCROW, "the proposal names the paymaster by identity");
   const prop1 = daemon.get(writerPath(p1.id, ALICE_AGENT), "proposal");
   assert.equal(prop1.creator, ALICE_AGENT, "written by the agent, at the agent's own place");
-  assert.equal(prop1.grantor, ALICE, "under the person's grant: the record says whose agent this is");
+  assert.equal(prop1.grantor, ALICE, "the person at the root of the agent's chain: the record says whose agent this is, and it is not the manager's");
   assert.equal(p1.id, agreementId(p1.proposal), "the id is the proposal's hash");
 
-  await bob.sdk.accept(p1.id, p1.terms);
+  // The terms travel off the record, through the relay: each agent is
+  // admitted there on its chain, as itself.
+  const relay = async (who, route, body) => postJson(`${relayOrigin}${route}`, { presentation: await who.agent.agent.assertionFor(relayOrigin), ...body });
+  await relay(alice, "/api/send", { to: BOB_AGENT, body: JSON.stringify({ id: p1.id, terms: p1.terms }) });
+  const inbox = await relay(bob, "/api/receive", { since: 0 });
+  assert.equal(inbox.me, BOB_AGENT, "the mailbox is the agent's own");
+  assert.deepEqual(inbox.messages.map((m) => m.from), [ALICE_AGENT], "from the agent, not its person or its manager");
+  const sent = JSON.parse(inbox.messages[0].body);
+  assert.equal(sent.id, p1.id);
+
+  await bob.sdk.accept(p1.id, sent.terms);
   const acc1 = daemon.get(writerPath(p1.id, BOB_AGENT), "acceptance");
   assert.deepEqual([acc1.creator, acc1.grantor], [BOB_AGENT, BOB]);
   assert.equal((await bob.sdk.status(p1.id)).stage, "binding");
@@ -327,6 +385,9 @@ async function main() {
   assert.equal(stB.stage, "disputed");
   assert.equal(stB.dispute.respond_by, opened.time + RESPONSE_WINDOW_SECS, "the deadline is the opened entry's time plus its window");
   assert.equal(stB.dispute.you_must_respond, true, "status tells bob he must respond");
+  // `nextStep` finds bob's agreements through the indexer, which reads the
+  // record once a second: wait until it has seen this one.
+  await waitFor("the indexer listing contract 2", async () => (await bob.sdk.mine()).includes(p2.id));
   assert.equal((await bob.sdk.nextStep()).action, "respond");
   assert.equal(daemon.get(writerPath(p2.id, JUDGE), "ruling"), null, "no ruling before bob's response");
   const resp = await bob.sdk.respond(p2.id, { note: "here are the five I delivered", reveal: true });
@@ -412,7 +473,32 @@ async function main() {
   assert.equal((await balance(alice)).balance, "57.00", "and nothing was charged");
   log(`refused ${p4.id} by the paymaster: over_ceiling (168.00 of 200.00 used)`);
 
-  console.log("\nOK — settled by acknowledgement; settled by ruling; and the limits: one commit allowed under the manager's reputation limit, one refused by it, one refused by the paymaster's ceiling.");
+  // ---- contract 4: cutting an agent off -----------------------------------------------
+  step("contract 4 — bob cuts his agent off, and its next write is refused");
+  const p5 = await alice.sdk.propose(TERMS, { acceptor: BOB_AGENT });
+  // Bob, on his account page: revoke this one agent. That sets the agent's
+  // bit on the status list its registration names.
+  await postJson(`${idp.origin}/demo/revoke`, { grantor: BOB, manager: MANAGER, agent: BOB_AGENT });
+  const cutOff = (e) => /unauthorized: .*revoked/.test(e.message);
+  await assert.rejects(bob.sdk.accept(p5.id, p5.terms), cutOff, "the record refuses the cut-off agent's write");
+  assert.equal(daemon.get(writerPath(p5.id, BOB_AGENT), "acceptance"), null, "nothing was written");
+  // A fresh agent record from the manager carries the same bit, and the
+  // registry will not register the agent under this manager again.
+  await bob.agent.managedGrants(managerOrigin);
+  await assert.rejects(bob.sdk.accept(p5.id, p5.terms), cutOff, "a fresh record does not bring it back");
+  await assert.rejects(manager.registerAgent(BOB_AGENT, bob.agent.agent.holder), /agent_revoked/, "nor can the manager register it again");
+  // Nobody else is touched: alice's agent, under the same manager, still writes.
+  const p6 = await alice.sdk.propose(TERMS, { acceptor: BOB_AGENT });
+  assert.equal(daemon.get(writerPath(p6.id, ALICE_AGENT), "proposal").grantor, ALICE);
+  // The manager's side of the same thing: it retires a registration it made.
+  const SPARE = "bob+spare@y.test";
+  manager.connectAgent(SPARE, BOB);
+  await manager.registerAgent(SPARE, "ag.spare");
+  await manager.retireAgent(SPARE);
+  await assert.rejects(manager.registerAgent(SPARE, "ag.spare"), /agent_revoked/, "a retired registration is final");
+  log(`bob revoked ${BOB_AGENT}: its acceptance of ${p5.id} was refused; alice's agent is untouched`);
+
+  console.log("\nOK — settled by acknowledgement; settled by ruling; the limits: one commit allowed under the manager's reputation limit, one refused by it, one refused by the paymaster's ceiling; and an agent cut off by its person, its next write refused.");
 }
 
 main()

@@ -32,11 +32,12 @@ release-pay:
 release-index:
 	-$(SSH) $(HOST) git:from-image index $(REG)/indexer:$(SHA)
 
-# Local end-to-end demo / test (demo/README.md): builds the paymaster, judge
-# and demo-idp, then runs two contracts (settle; dispute + ruling) against
+# Local end-to-end demo / test (demo/README.md): builds the paymaster, judge,
+# indexer, relay and demo-idp, then runs the contracts (settle; dispute +
+# ruling; the limits; an agent cut off) against
 # them with a stub daemon. Exits non-zero on any failed assertion.
 demo-local:
-	$(LT) cargo build -p paymaster -p judge -p demo-idp -p indexer 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -E "^error" -A5; test $${PIPESTATUS[0]} -eq 0'
+	$(LT) cargo build -p paymaster -p judge -p demo-idp -p indexer -p relay 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -E "^error" -A5; test $${PIPESTATUS[0]} -eq 0'
 	$(LT) cd demo && (test -d node_modules || npm install --silent) && node run-local.mjs'
 
 dev-pay:

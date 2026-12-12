@@ -8,7 +8,7 @@ import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { KeyPair } from "@browserid-ng/agent";
 import {
-  Agreements, MemoryChain, agreementId, isAgreementId, writerPath, evidencePath, totalOf,
+  Agreements, MemoryChain, presentationRecords, CHAIN_SCOPES, agreementId, isAgreementId, writerPath, evidencePath, totalOf,
   commitment, combineParts, termsParts, termsCommitment, contentCommitment, generateSealingKey, open,
 } from "../index.mjs";
 
@@ -26,31 +26,59 @@ export function fakePresentation({ grantor, grantee, audience, scopes }) {
 }
 
 /**
+ * The five objects a manager hands a managed agent, in the fakes' format:
+ * `agent_record ~ manager_config_cert ~ registration ~ manager_grant ~
+ * owner_config_cert`. The agent record carries `scopes`; the manager grant
+ * carries them and `manage:agents`.
+ */
+export function fakeManagedGrant({ owner, manager, agent, audience, scopes }) {
+  const record = jwsLike({ typ: "browserid-agent-record-v1", grantor: owner, manager, grantee: agent, audience, scopes });
+  const registration = jwsLike({ typ: "browserid-agent-registration-v1", grantor: owner, manager, grantee: agent });
+  const grant = jwsLike({ typ: "browserid-warrant-v2", grantor: owner, grantee: manager, audience, scopes: ["manage:agents", ...scopes] });
+  const cert = () => jwsLike({ typ: "browserid-device-cert-v1" });
+  return [record, cert(), registration, grant, cert()].join("~");
+}
+
+/**
  * Looks like a DeviceAgent to the SDK. `person` is whose grants the agent
  * acts under (default: itself). Every ask is recorded, so a test can assert
- * what the person would have been shown.
+ * what the person would have been shown. `addManagedGrant` holds a manager's
+ * five objects for an audience; presenting there is then seven objects.
  */
 export class FakeAgent {
   constructor(email, { person } = {}) {
     this.email = email;
     this.person = person || email;
     this.deviceCert = jwsLike({ typ: "browserid-device-cert-v1", identities: [email] });
-    this.grants = new Map(); // audience -> { scopes, grantor }
+    this.grants = new Map(); // audience -> { scopes, grantor } | { managed: bundle, exp }
     this.cards = []; // one entry per consent card (bundled grants)
   }
   warrantedAudiences() { return [...this.grants.keys()]; }
   /** Mirrors DeviceAgent: the raw `warrant~config_cert` per audience, which is
-   *  all the SDK has to read held scopes from. */
+   *  all the SDK has to read held scopes from. Managed grants are not here. */
   storedGrants() {
-    return [...this.grants.entries()].map(([audience, g]) => ({
+    return [...this.grants.entries()].filter(([, g]) => !g.managed).map(([audience, g]) => ({
       audience,
       grant: `${jwsLike({ typ: "browserid-warrant-v2", audience, scopes: g.scopes })}~${jwsLike({ typ: "config" })}`,
     }));
   }
+  storedManagedGrants() {
+    return [...this.grants.entries()].filter(([, g]) => g.managed).map(([audience, g]) => ({ audience, grant: g.managed }));
+  }
   grant(audience, scopes, grantor = this.person) { this.grants.set(audience, { scopes, grantor }); }
+  /** Mirrors DeviceAgent: one grant per audience, the latest wins. */
+  addManagedGrant(bundle, { exp = Math.floor(Date.now() / 1000) + 86400 } = {}) {
+    const r = presentationRecords(bundle);
+    if (!r?.managed || r.record.grantee !== this.email) throw new Error("managed grant: not this agent's");
+    this.grants.set(r.record.audience, { managed: bundle, exp });
+    return r.record.audience;
+  }
+  isManagedGrant(audience) { return !!this.grants.get(audience)?.managed; }
+  grantExpiry(audience) { return this.grants.get(audience)?.exp; }
   #presentation(audience) {
     const g = this.grants.get(audience);
     if (!g) { const e = new Error(`no warrant for ${audience}`); e.name = "NoWarrantError"; throw e; }
+    if (g.managed) return `${jwsLike({ typ: "access" })}~${jwsLike({ aud: audience })}~${g.managed}`;
     return fakePresentation({ grantor: g.grantor, grantee: this.email, audience, scopes: g.scopes });
   }
   async assertionFor(audience) { return this.#presentation(audience); }
@@ -66,13 +94,17 @@ export class FakeAgent {
   };
 }
 
-/** Reads the fake presentation back: `email` is the grantor, `grantee` the acting identity. */
+/**
+ * Reads the fake presentation back, by type: `email` is the grantor (the root
+ * grant's: with a chain, the owner), `grantee` the acting identity (the
+ * innermost record's: with a chain, the agent), `manager` who passed the
+ * grant on, and `scopes` the innermost record's.
+ */
 export async function fakeVerify(presentation, audience) {
-  try {
-    const w = JSON.parse(Buffer.from(presentation.split("~")[2].split(".")[1], "base64url").toString());
-    if (w.audience !== audience) return { ok: false, reason: `audience ${w.audience} != ${audience}` };
-    return { ok: true, email: w.grantor, grantee: w.grantee, scopes: w.scopes };
-  } catch (e) { return { ok: false, reason: String(e) }; }
+  const r = presentationRecords(presentation);
+  if (!r) return { ok: false, reason: "no warrant in the presentation" };
+  if (r.record.audience !== audience) return { ok: false, reason: `audience ${r.record.audience} != ${audience}` };
+  return { ok: true, email: r.root.grantor, grantee: r.record.grantee, manager: r.managed ? r.record.manager : null, scopes: r.record.scopes };
 }
 
 // ---- plumbing ------------------------------------------------------------------
@@ -159,6 +191,13 @@ export async function fakePaymaster(chain, { identity = PAYMASTER, fee = "0.50",
   const caller = async (presentation, scopes) => {
     const v = await fakeVerify(presentation || "", listing.origin);
     if (!v.ok) return null;
+    // A managed agent's chain reaches no account but its own, and none at
+    // all when a `pay:` scope was passed down it.
+    if (v.manager) {
+      const pays = (v.scopes || []).some((s) => String(typeof s === "string" ? s : s.scope).startsWith("pay:"));
+      const login = (v.scopes || []).includes("login");
+      return pays || !login ? null : { account: v.grantee, manager: null, entry: null, self: true };
+    }
     const named = (want) => (v.scopes || []).find((s) => (typeof s === "string" ? s : s.scope) === want);
     const entry = scopes.map(named).find(Boolean);
     const self = !v.grantee || v.grantee === v.email;
@@ -385,9 +424,10 @@ export async function fakeManager(chain, { identity = MANAGER, paymaster, reputa
  * A record, the three services with their listings on it, and two agents:
  * alice@x.test acting for al@people.test and bob@y.test for bo@people.test.
  * Both people can pay and be paid, and have connected their agent at the
- * manager with no limits.
+ * manager with no limits. With `managed`, each agent is a managed agent: it
+ * holds its manager's five objects for the record and writes on a chain.
  */
-export async function fakeWorld({ windows, index = "http://127.0.0.1:1" } = {}) {
+export async function fakeWorld({ windows, index = "http://127.0.0.1:1", managed = false } = {}) {
   const chain = new MemoryChain();
   const paymaster = await fakePaymaster(chain);
   const judge = await fakeAdjudicator(chain);
@@ -400,6 +440,9 @@ export async function fakeWorld({ windows, index = "http://127.0.0.1:1" } = {}) 
   paymaster.account(FUND, { can_be_paid: true });
   const mk = (email, person, limits = {}) => {
     const agent = new FakeAgent(email, { person });
+    // A managed agent starts with what its manager handed it: the record-write
+    // scopes, passed on from the person's grant to the manager.
+    if (managed) agent.addManagedGrant(fakeManagedGrant({ owner: person, manager: MANAGER, agent: email, audience: REPO, scopes: CHAIN_SCOPES(email) }));
     paymaster.account(person, { can_pay: true, can_be_paid: true });
     manager.connect(person);
     manager.connectAgent(email, person, limits);

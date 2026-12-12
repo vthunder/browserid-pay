@@ -138,11 +138,13 @@ export class MemoryChain {
     const { headers, payload } = parseEnvelope(wire);
     const k = this.#key(headers.Path, headers.ID);
     this.submissions++;
-    const warrant = headers["Auth-Cert"] ? warrantOf(headers["Auth-Cert"]) : null;
-    const author = headers.Owner || (headers["Auth-Cert"] ? (warrant?.grantee || warrant?.agent || null) : headers["Public-Key"]);
-    // Whose grant the write was made under, when that is not the writer. Read
-    // off the presentation without checking it: this record is a test double.
-    const grantor = warrant?.grantor && warrant.grantor !== author ? warrant.grantor : null;
+    // The writer is the innermost record's grantee (with a chain, the agent:
+    // never the manager), and the write was made under the root grant's
+    // grantor, when that is not the writer. Read off the presentation
+    // without checking it: this record is a test double.
+    const pres = headers["Auth-Cert"] ? presentationRecords(headers["Auth-Cert"]) : null;
+    const author = headers.Owner || (headers["Auth-Cert"] ? (pres?.record.grantee || pres?.record.agent || null) : headers["Public-Key"]);
+    const grantor = pres?.root.grantor && pres.root.grantor !== author ? pres.root.grantor : null;
     if (!agreementWriteAllowed(headers.Path, author)) throw new Error(`policy: ${author} may not write ${headers.Path}`);
     if (this.objects.some((o) => this.#key(o.path, o.id) === k)) return `dup-${this.submissions}`; // slot taken: disregarded
     let parsed = payload.toString("utf8");
@@ -167,9 +169,44 @@ export class MemoryChain {
   }
 }
 
-/** The claims of the warrant inside a four-part presentation, or null. */
-function warrantOf(p) {
+const TYP_AGENT_RECORD = "browserid-agent-record-v1";
+const isWarrantTyp = (t) => t === "browserid-warrant-v2" || t === "browserid-warrant-v1";
+
+/** The claims of one compact JWS, or null. */
+function claimsOf(jws) {
   try {
-    return JSON.parse(Buffer.from(p.split("~")[2].split(".")[1], "base64url").toString("utf8"));
+    const c = JSON.parse(Buffer.from(String(jws).split(".")[1], "base64url").toString("utf8"));
+    return c && typeof c === "object" ? c : null;
   } catch { return null; }
+}
+
+/**
+ * The records in a tilde-joined bundle, found by each object's `typ`, never
+ * by its position. It reads a presentation of four objects
+ * (`access_cert ~ assertion ~ warrant ~ config_cert`), a managed agent's seven
+ * (`access_cert ~ assertion ~ agent_record ~ manager_config_cert ~
+ * registration ~ manager_grant ~ owner_config_cert`), and the grants an agent
+ * stores (`warrant ~ config_cert`, or the five objects a manager hands over).
+ *
+ * Returns `{ record, root, managed }`, or null when there is no warrant:
+ * - `record`: the claims of the INNERMOST record, the one that binds the
+ *   caller. Its `grantee` is who acts, and its `scopes` and `audience` are
+ *   what they may do and where. The agent record when there is one, else the
+ *   warrant.
+ * - `root`: the claims of the owner's grant. Its `grantor` is the person the
+ *   act is for. With no agent record it is the same object as `record`.
+ * - `managed`: whether there is an agent record. `record.manager` is then the
+ *   manager, which is neither the actor nor the grantor.
+ *
+ * Nothing is verified here: it is for test doubles and for "what do I already
+ * hold?", never for deciding whom to trust.
+ */
+export function presentationRecords(bundle) {
+  let record = null, root = null;
+  for (const part of String(bundle ?? "").split("~")) {
+    const c = claimsOf(part);
+    if (c?.typ === TYP_AGENT_RECORD) record ??= c; // the first is the innermost
+    else if (isWarrantTyp(c?.typ)) root = c;
+  }
+  return root ? { record: record || root, root, managed: !!record } : null;
 }

@@ -9,7 +9,10 @@ import { canonicalize, commitment, sha256hex, termsParts, termsCommitment, agree
 import { buildEnvelope, chainKey } from "./envelope.mjs";
 import { seal } from "./seal.mjs";
 import { scopeEntryEq } from "@browserid-ng/agent";
-import { DaemonChain, DEFAULTS } from "./chain.mjs";
+import { DaemonChain, DEFAULTS, presentationRecords } from "./chain.mjs";
+
+/** Renew a managed grant when its agent record has less than this left (seconds). */
+const MANAGED_RENEW_MARGIN_SECS = 600;
 
 // The record-write grant: the one grant an agent needs to make agreements.
 // `/u/<email>/**` is the agent's own namespace; `/communities/**` lets it take
@@ -116,7 +119,8 @@ export class AgreementError extends Error {
 
 /**
  * @param {object} o
- * @param {DeviceAgent} o.agent     from @browserid-ng/agent (email, deviceCert, addGrant, assertionFor, assertionWithAccessKey)
+ * @param {DeviceAgent} o.agent     from @browserid-ng/agent (email, deviceCert, addGrant, assertionFor, assertionWithAccessKey). A MANAGED agent is one that already holds the grants its manager handed it (`agent.addManagedGrant(bundle)` for the record, and for the relay if it messages): it then writes on a chain of seven objects, is never asked to obtain a grant for those audiences, and everything else is the same.
+ * @param {function} [o.renewGrant] async (audience) => bundle | null — for a managed agent: a fresh five-object grant from its manager for `audience`. An agent record lasts a day; this is called when the held one is about to run out.
  * @param {object} [o.chain]        { get, list, now, submit } — default DaemonChain
  * @param {string} [o.manager]      origin of the manager that commits money for this agent's person (needed by `commit`)
  * @param {function} [o.obtainWarrants] async (grants: [{audience, scopes, self?}]) => void — file ONE consent request for all of them (default: requestWarrants at the broker + onApproveUrl). `self: true` marks a sign-in as the agent itself, not a grant from its person.
@@ -152,6 +156,7 @@ export class Agreements {
     // (`obtainWarrants(grants)`). A caller-supplied single-grant hook is mapped.
     this.obtainWarrants = o.obtainWarrants
       || (o.obtainWarrant ? async (grants) => { for (const g of grants) await o.obtainWarrant(g.audience, g.scopes, g); } : (grants) => defaultObtainWarrants(this, grants));
+    this.renewGrant = o.renewGrant || null;
     this.overrides = { paymaster: o.paymaster, adjudicator: o.adjudicator, contribution: o.contribution };
     this.terms = o.termsStore || new Map(); // id -> { terms, salt, proposal, deliveries?, handoffs? }
     // What this agent is TRYING to do, independent of any agreement. Local and
@@ -227,8 +232,25 @@ export class Agreements {
 
   // ---- chain writes ----------------------------------------------------------
 
+  /**
+   * Is the grant held for `audience` one a manager handed over? If so it is
+   * kept fresh here (an agent record lasts a day) through `renewGrant`.
+   * A managed agent's scopes are its manager's to set under the person's
+   * grant to the manager: the person is never asked for a replacement.
+   */
+  async managedGrant(audience) {
+    if (typeof this.agent.isManagedGrant !== "function" || !this.agent.isManagedGrant(audience)) return false;
+    const left = (this.agent.grantExpiry?.(audience) ?? Infinity) - Math.floor(Date.now() / 1000);
+    if (left < MANAGED_RENEW_MARGIN_SECS && this.renewGrant) {
+      const fresh = await this.renewGrant(audience);
+      if (fresh) this.agent.addManagedGrant(fresh);
+    }
+    return true;
+  }
+
   async #ensureChainWarrant() {
     const aud = this.repo;
+    if (await this.managedGrant(aud)) return;
     const want = CHAIN_SCOPES(this.email);
     // Check the SCOPES, not just the audience. Holding *a* warrant for this
     // ledger says nothing about whether it covers what we are about to write:
@@ -1350,21 +1372,39 @@ export function warrantCoversScopes(agent, audience, want) {
   if (typeof agent.warrantCovers === "function") return agent.warrantCovers(audience, want);
   if (!agent.warrantedAudiences().includes(audience)) return false;
   if (typeof agent.storedGrants !== "function") return true; // cannot tell; assume held
-  const entry = agent.storedGrants().find((g) => g.audience === audience);
-  const held = entry ? warrantScopes(entry.grant) : null;
+  const entry = storedGrantsOf(agent).find((g) => g.audience === audience);
+  const held = entry ? heldScopes(entry.grant) : null;
   if (!held) return true; // unreadable: do not nag on every write
   return want.every((w) => held.some((h) => scopeEntryEq(h, w)));
 }
 
-/** The `scopes` claim of a stored `warrant~config_cert`, or null if unreadable. */
-function warrantScopes(grant) {
-  try {
-    const jwt = String(grant).split("~")[0];
-    const claims = JSON.parse(Buffer.from(jwt.split(".")[1], "base64url").toString("utf8"));
-    return Array.isArray(claims.scopes) ? claims.scopes : null;
-  } catch {
-    return null;
-  }
+/**
+ * The scopes a stored grant gives its holder, or null if unreadable. Read by
+ * type: the warrant's for `warrant~config_cert`, the AGENT RECORD's for the
+ * five objects of a managed grant (never the manager grant's, which is wider
+ * and carries `manage:agents`).
+ */
+function heldScopes(grant) {
+  const scopes = presentationRecords(grant)?.record.scopes;
+  return Array.isArray(scopes) ? scopes : null;
+}
+
+/**
+ * Every grant an agent holds, as `[{ audience, grant }]`, for persistence:
+ * ordinary grants (`warrant~config_cert`) and managed ones (five objects).
+ * Feed each back through `addStoredGrant`.
+ */
+export function storedGrantsOf(agent) {
+  return [...(agent.storedGrants?.() || []), ...(agent.storedManagedGrants?.() || [])];
+}
+
+/**
+ * Hold a stored grant again, whichever kind it is (decided by the types of
+ * its objects). Returns the audience. Throws what the agent throws: a grant
+ * that is not this agent's, or an agent record that has expired.
+ */
+export function addStoredGrant(agent, grant) {
+  return presentationRecords(grant)?.managed ? agent.addManagedGrant(grant) : agent.addGrant(grant);
 }
 
 /**

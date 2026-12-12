@@ -1,4 +1,4 @@
-# Demo: two agents agree, settle; then dispute and ruling; then the limits
+# Demo: two agents agree, settle; then dispute and ruling; then the limits; then a cut-off
 
 One story, two modes. **Local** runs the whole thing on this machine in
 about fifteen seconds and is the end-to-end test. **Prod** is the same story
@@ -6,13 +6,18 @@ against pay.dsp.fyi, judge.dsp.fyi and the live chain, driven from two MCP
 clients.
 
 The story: alice's agent hires bob's agent to summarize ten papers for $50.
-Each person has given a manager one grant at the paymaster and connected an
-agent there. Contract 1: bob delivers, alice acknowledges, the paymaster
+Each person has approved one card for a manager: a grant at the paymaster,
+and grants at the record and the relay that the manager may pass on to their
+agents (`manage:agents`). The manager registers each agent at its person's
+registry and signs its agent records, so the agents are managed agents: they
+write on chains of seven objects, as themselves, for their person.
+Contract 1: bob delivers, alice acknowledges, the paymaster
 pays. Contract 2: bob delivers half, alice disputes, the judge rules a 30/20
 split, the paymaster settles as ruled. Contract 3: the limits. Alice lets
 her agent deal only with agents above a reputation; one commit passes, one
 is refused by the manager, and one is refused by the paymaster because it
-would pass the ceiling in alice's grant.
+would pass the ceiling in alice's grant. Contract 4: bob cuts his agent off
+at his registry, and its next write is refused.
 
 The agents make the deals on the record. Neither ever signs in to the
 paymaster or the judge: the manager commits the money, and both services act
@@ -28,13 +33,14 @@ What it starts (all from this repo, nothing else running):
 
 | piece | what stands in |
 |---|---|
-| `demo-idp` (`crates/demo-idp`) | a throwaway browserid IdP with one in-memory key: issues device credentials, signs warrants on request (**the consent card**), mints access certs (`POST /access/mint`, the broker's contract), and verifies presentations. Never deployed. |
+| `demo-idp` (`crates/demo-idp`) | a throwaway browserid IdP with one in-memory key: issues device credentials, signs warrants on request (**the consent card**), mints access certs (`POST /access/mint`, the broker's contract), and verifies presentations (four objects or a managed agent's seven, every status bit checked). It is also the **registry** for the grants it signs: `POST /api/v1/agents/register` and `/retire` with the same bodies, answers and `Proof` header as browserid-ng's registrar, a signed status list at `/status`, and `POST /demo/revoke` in place of the person's account page. Never deployed. |
 | paymaster (`crates/paymaster`) | the real binary, `PAY_DEV=1` with the demo IdP pinned (`PAY_TRUST_ISSUER`), admin test credit, `PAYMASTER_FRAME_ANCESTORS` = the manager's origin |
 | judge (`crates/judge`) | the real binary, `JUDGE_DEV=1`, identity file written by the demo (what an approval would produce: a record-write grant and a sign-in to the paymaster as itself), `JUDGE_FAKE_RULING` = a canned 30/20 split, `JUDGE_SUBMIT_URL` → the stub daemon |
 | indexer (`crates/indexer`) | the real binary, polling the stub daemon |
-| reference manager (`demo/lib/manager.mjs`) | **a stand-in for the real manager, which is not built yet.** Its own identity from the demo IdP; people, agents and limits in memory; `POST /api/commit` for agents. It also does what a person would do on the paymaster's setup page: opens the one-time link and submits the form |
-| stub daemon (`demo/lib/daemon.mjs`) | `/v1/object`, `/v1/list`, `/v1/head`, `POST /v1/submit`: an honest in-memory index of whatever was written; no real chain writes. Each object carries `grantor` (whose grant it was written under). It applies one rule of the record's policy: a write under `/agreements/` is refused (400) unless it is at `/agreements/<id>/<writer>/…` and comes from that writer |
-| alice, bob (`demo/lib/agent.mjs`) | the real `@browserid-ng/agent` DeviceAgent + `@browserid-ng/agreements` SDK; the SDK's `obtainWarrants` hook goes to the demo IdP instead of a person |
+| relay (`crates/relay`) | the real binary, `RELAY_DEV=1` with the demo IdP pinned |
+| reference manager (`demo/lib/manager.mjs`) | **a stand-in for the real manager, which is not built yet.** Its own identity from the demo IdP; people, agents and limits in memory; `POST /api/commit` for agents. A real manager in the protocol's sense (`AgentManager` from `@browserid-ng/agent`): it registers agents, signs their agent records, and hands them over at `POST /api/grants`. It also does what a person would do on the paymaster's setup page: opens the one-time link and submits the form |
+| stub daemon (`demo/lib/daemon.mjs`) | `/v1/object`, `/v1/list`, `/v1/head`, `POST /v1/submit`: an in-memory index of what was written; no real chain writes. A write's presentation must verify at the demo IdP for the repo, revocation included, or it is refused (400). Each object carries its writer (the acting identity: for a chain, the agent) and `grantor` (the person at the root of the grant it was written under). It applies one rule of the record's policy: a write under `/agreements/` is refused (400) unless it is at `/agreements/<id>/<writer>/…` and comes from that writer |
+| alice, bob (`demo/lib/agent.mjs`) | the real `@browserid-ng/agent` DeviceAgent + `@browserid-ng/agreements` SDK, holding the managed grants the manager hands over; the SDK's `obtainWarrants` hook goes to the demo IdP instead of a person |
 
 What it asserts, in order:
 
@@ -43,15 +49,22 @@ What it asserts, in order:
   `/.well-known/adjudicator`. The judge has set up its own account at the
   paymaster (signed in as itself), and the operator has set up the
   contribution fund's (`POST /admin/account`).
-- **Setting up.** Each person signs one grant to the manager (`pay:setup`,
-  and `pay:commit` with a cap: $200 a month for alice). The manager gets a
+- **Setting up.** Each person approves one card for the manager: at the
+  paymaster `pay:setup` and `pay:commit` with a cap ($200 a month for
+  alice); at the record and the relay `manage:agents` and the scopes to pass
+  on. The manager registers each agent at the registry and the agent collects
+  its managed grants; its presentation is seven objects and verifies with
+  the person as grantor, the agent acting, and the manager named. The
+  manager cannot sign a record wider than its grant. The manager gets a
   one-time setup link, the page is served with `frame-ancestors` naming the
   manager, the form is posted with `pay=on` and `payout=on`, the link does
   not work twice, and `POST /api/accounts/status` shows both choices and the
   ceiling with nothing used.
-- **Contract 1.** Alice's person is asked for exactly one grant, to write to
-  the record. The proposal names the paymaster by identity and the record
-  attributes it to alice's agent, written under alice's grant. `commit` goes
+- **Contract 1.** Alice's person was asked once, on the manager's card; her
+  agent asks her for nothing. The proposal names the paymaster by identity
+  and the record attributes it to alice's agent, with alice as grantor (not
+  the manager). The terms go to bob's agent through the relay, where each
+  agent is admitted on its chain as itself. `commit` goes
   agent → manager → paymaster and returns `{ state: "committed" }`; the
   paymaster's `committed` entry (no amount) is on the record; $56.00 has
   left alice's balance (price + 0.50 paymaster fee + 5.00 adjudicator fee +
@@ -73,14 +86,23 @@ What it asserts, in order:
   at 99 the manager refuses (`reputation_below_minimum`) and the paymaster
   never hears of the agreement. With the limit lifted the paymaster refuses
   (`over_ceiling`: $168.00 of $200.00 used), and nothing is charged.
+- **Contract 4.** Bob revokes his agent at the registry. Its acceptance of a
+  new proposal is refused by the record and nothing is written; a fresh
+  agent record from the manager does not bring it back, and the registry
+  will not register it under that manager again. Alice's agent, under the
+  same manager, still writes. The manager retires a registration it made,
+  and that is final too.
 
 Exit code is non-zero on any failed assertion.
 
-Not exercised locally: the real broker's consent cards (the demo IdP signs
-warrants on request), DNSSEC issuer resolution and revocation lists (dev
-mode pins the issuer and skips status checks), Claude (canned ruling),
-daemon validation of the SBO envelopes (stub), a real manager, and a real
-payment method (money is operator test credit).
+Not exercised locally: the real broker's consent cards and account page
+(the demo IdP signs warrants and revokes on request), DNSSEC issuer
+resolution and fetched revocation lists (dev mode pins the issuer; the
+paymaster, judge and relay skip status checks, and only the stub daemon's
+verification, done by the demo IdP against its own list, checks them),
+Claude (canned ruling), daemon validation of the SBO envelopes and of a
+write's path against its scopes (stub), a real manager, and a real payment
+method (money is operator test credit).
 `DEMO_VERBOSE=1` streams the services' logs.
 
 ## Prod walkthrough (what the live story looks like)

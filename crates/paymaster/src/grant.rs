@@ -159,7 +159,27 @@ impl Caller {
 /// Verify a presentation for this paymaster's origin.
 pub async fn caller(verify: &Verify, presentation: &str) -> Result<Caller, String> {
     let v = verify.presentation(presentation).await?;
-    Ok(resolve(v.identity.email, v.identity.grantee, v.scopes))
+    match v.identity.manager {
+        None => Ok(resolve(v.identity.email, v.identity.grantee, v.scopes)),
+        Some(_) => resolve_managed(v.identity.grantee, v.scopes),
+    }
+}
+
+/// Decide whose account a managed agent's presentation (seven objects) speaks
+/// for: only ever the agent's own, and only when its agent record carries
+/// `login`, as for any other delegated presentation. The owner's account is
+/// reached through the manager, on the owner's own `pay:` grant to it: a
+/// chain that carries a `pay:` scope is refused outright.
+pub fn resolve_managed(agent: String, scopes: Vec<ScopeEntry>) -> Result<Caller, String> {
+    if let Some(s) = scopes.iter().find(|e| e.scope().starts_with("pay:")) {
+        return Err(format!(
+            "a managed agent's presentation carries '{}': an owner's account is reached only through their manager",
+            s.scope()
+        ));
+    }
+    let mut c = Caller { account: agent.clone(), actor: agent, scopes, itself: false };
+    c.itself = c.has(LOGIN_SCOPE);
+    Ok(c)
 }
 
 /// Decide whose account a verified presentation speaks for.
@@ -199,6 +219,20 @@ mod tests {
         // A grant with neither is nobody's account here.
         let c = resolve("dan@x.test".into(), "bot@x.test".into(), vec![bare("other")]);
         assert!(!c.is_itself() && !c.has(SETUP_SCOPE));
+    }
+
+    #[test]
+    fn a_managed_agent_speaks_only_for_its_own_account() {
+        // Signing in: its own account, as for a delegated four-object grant.
+        let c = resolve_managed("dan+agent@x.test".into(), vec![bare(LOGIN_SCOPE)]).unwrap();
+        assert_eq!((c.account.as_str(), c.actor.as_str(), c.is_itself()), ("dan+agent@x.test", "dan+agent@x.test", true));
+        // Without `login`: nobody's account, and never the owner's.
+        let c = resolve_managed("dan+agent@x.test".into(), vec![bare("other")]).unwrap();
+        assert_eq!((c.account.as_str(), c.is_itself()), ("dan+agent@x.test", false));
+        // A `pay:` scope passed down a chain is refused, with or without `login`.
+        for scopes in [vec![bare(SETUP_SCOPE)], vec![bare(LOGIN_SCOPE), bare(COMMIT_SCOPE)], vec![bare("pay:transfer")]] {
+            assert!(resolve_managed("dan+agent@x.test".into(), scopes).is_err());
+        }
     }
 
     fn ts(s: &str) -> i64 {

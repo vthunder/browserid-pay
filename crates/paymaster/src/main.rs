@@ -227,7 +227,7 @@ struct LoginBody {
 
 async fn api_login(State(app): State<App>, Json(body): Json<LoginBody>) -> Response {
     match app.verify.presentation(&body.presentation).await {
-        Ok(v) if v.identity.grantee == v.identity.email => {
+        Ok(v) if v.identity.grantee == v.identity.email && v.identity.manager.is_none() => {
             let token = session::issue(&app.cfg.session_secret, &v.identity.email);
             let secure = if app.cfg.origin.starts_with("https://") { "; Secure" } else { "" };
             (
