@@ -260,7 +260,7 @@ A listing on the record, `Path: /providers/paymasters/<identity>/` or
 `/providers/<kind>/$user/**`):
 
 ```json
-{ "v": 1, "identity": "paymaster@dsp.fyi", "origin": "https://pay.dsp.fyi",
+{ "v": 1, "identity": "paymaster@dsp.fyi", "name": "Paymaster", "origin": "https://pay.dsp.fyi",
   "fee": { "amount": "0.50", "currency": "USD" }, "currencies": ["USD"],
   "ruling_window_secs": 21600, "conformance": "browserid-pay-paymaster-v2" }
 

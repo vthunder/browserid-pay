@@ -89,7 +89,7 @@ are later rails behind the same cap check (`docs/plans/2026-09-11-…`).
 Config (env): `PAY_ORIGIN`, `PAY_PORT`, `DATABASE_PATH`, `ADMIN_TOKEN`,
 `BROKER`, `PAY_ACCEPTED_FALLBACKS` (default `browserid.me`), `PAY_CURRENCY`
 (default `USD`), `PAY_SESSION_SECRET`, `PAY_DATA_DIR` (identity credential),
-`PAY_CHAIN_AUDIENCE`, `PAY_HANDLE` (default `paymaster`), `PAY_FEE` (default
+`PAY_CHAIN_AUDIENCE`, `PAY_HANDLE` (default `paymaster`), `PAY_NAME` (default `Paymaster`, the name in the listing), `PAY_FEE` (default
 `0.50`; a commit whose terms pay less is refused `fee_too_low`), `PAY_RULING_WINDOW_SECS`
 (default `21600`; listed as `ruling_window_secs`), `PAYMASTER_FRAME_ANCESTORS`
 (space-separated sources that may frame the setup page; default `'none'`),

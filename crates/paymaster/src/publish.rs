@@ -164,6 +164,7 @@ pub fn listing(cfg: &Config, me: &str) -> Value {
     json!({
         "v": 1,
         "identity": me,
+        "name": cfg.name,
         "origin": cfg.origin,
         "fee": { "amount": cfg.fee, "currency": cfg.currency },
         "currencies": [cfg.currency],

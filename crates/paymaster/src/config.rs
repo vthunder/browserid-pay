@@ -36,6 +36,8 @@ pub struct Config {
     /// The paymaster's fee per agreement (decimal string), published in its
     /// listing. A commit whose terms pay less is refused.
     pub fee: String,
+    /// The name people see for this paymaster, published in its listing.
+    pub name: String,
     /// The sbo-daemon that reads the database and submits writes for it.
     pub daemon: String,
     /// Repo selector passed to the daemon (defaults to the chain audience).
@@ -100,6 +102,7 @@ impl Config {
             chain_audience: get("PAY_CHAIN_AUDIENCE", chain::DEFAULT_REPO),
             handle: get("PAY_HANDLE", "paymaster"),
             fee: get("PAY_FEE", "0.50"),
+            name: get("PAY_NAME", "Paymaster"),
             daemon: get("DAEMON", "https://da.sandmill.org"),
             repo: env::var("REPO").unwrap_or_else(|_| get("PAY_CHAIN_AUDIENCE", chain::DEFAULT_REPO)),
             index_origin: get("PAY_INDEX_ORIGIN", "https://index.dsp.fyi"),

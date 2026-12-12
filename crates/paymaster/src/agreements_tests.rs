@@ -31,7 +31,7 @@ pub(crate) fn cfg(issuer_kp: &KeyPair) -> Config {
         port: 0, origin: ORIGIN.into(), database_path: ":memory:".into(), admin_token: "t".into(),
         broker: "https://idp.test".into(), accepted_fallbacks: vec![ISSUER.into()], session_secret: "s".into(),
         dev: true, trust_issuers: vec![(ISSUER.into(), issuer_kp.public_key().to_typed())], currency: "USD".into(),
-        data_dir: String::new(), chain_audience: String::new(), handle: String::new(), fee: "0.50".into(), daemon: String::new(), repo: String::new(), index_origin: String::new(),
+        data_dir: String::new(), chain_audience: String::new(), handle: String::new(), fee: "0.50".into(), name: "Paymaster".into(), daemon: String::new(), repo: String::new(), index_origin: String::new(),
         ruling_window_secs: WINDOW, frame_ancestors: "'none'".into(),
         test_credit: true, test_credit_max_minor: 50_000, test_credit_ceiling_minor: 100_000,
     }
