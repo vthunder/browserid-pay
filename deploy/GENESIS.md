@@ -199,6 +199,18 @@ then followed (530 was still one of them; it has since been retired). If
 you only mean to change comments, batch it with work that genuinely needs a
 daemon deploy, or expect the outage.
 
+### 2026-12-13: the paymasters grant on 506
+
+The v2 genesis (2026-12-07) re-created 506's root policy with the
+pre-rename grant `post /providers/custodians/$user/**` and none for
+`/providers/paymasters/$user/**`, so every paymaster listing was refused
+("Policy: No matching grant") and agents could not find a paymaster. Added
+with `mingo add-policy-layer` (append-only, signed by the v2 sys key;
+`HOME=~/secure-backup/v2-keyring`), through an SSH tunnel to the daemon
+container because the tool's HTTP client cannot negotiate the hobby host's
+post-quantum TLS. The custodians grant is still there, unused. On any future
+genesis of 506, check this layer against `policy-fragment`.
+
 ### Redeploying after a repoint — one consent each
 
 Changing the repo changes the **warrant audience**, and a stored credential for

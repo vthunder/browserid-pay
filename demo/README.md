@@ -113,12 +113,14 @@ Services: <https://pay.dsp.fyi> (paymaster), <https://judge.dsp.fyi>
 (adjudicator), <https://index.dsp.fyi> (indexer), chain
 `sbo+raw://avail:turing:506/` read through <https://da.sandmill.org>.
 Everything below is the same code path as local mode with the stand-ins
-removed. **Status (2026-09-15 evening):** all three services are released with
-TLS; the judge is `danmills+judge@sandmill.org` and the paymaster is
-`danmills+paymaster@sandmill.org`, both with listings admitted on chain and
-served by the indexer. No agreement has been posted to the live chain yet —
-the steps below are what the code does, verified in local mode, not yet
-observed in production.
+removed. **Status (2026-12-13):** after the v2 cutover the judge is
+`danmills+judge3@sandmill.org` and the paymaster `danmills+paymaster@sandmill.org`
+(both re-provisioned 2026-12-12: their Dec 7 credentials were refused as
+revoked / unattributed), each with its listing on the record. The record's
+root policy gained `/providers/paymasters/$user/**` on 2026-12-13 (the v2
+genesis carried only the old `/providers/custodians/` rule, so no paymaster
+listing could be posted until then). No agreement has been posted to the
+live chain since v2.
 
 ### One-time setup
 

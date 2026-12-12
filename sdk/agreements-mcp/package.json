@@ -3,9 +3,16 @@
   "version": "0.1.0",
   "description": "MCP server exposing @browserid-ng/agreements: propose, accept, commit, deliver, settle, dispute, agreement_status.",
   "type": "module",
-  "bin": { "agreements-mcp": "./server.mjs" },
-  "files": ["server.mjs", "README.md"],
-  "engines": { "node": ">=24.7" },
+  "bin": {
+    "agreements-mcp": "server.mjs"
+  },
+  "files": [
+    "server.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24.7"
+  },
   "dependencies": {
     "@browserid-ng/agent": "^2.1.0",
     "@browserid-ng/agreements": "^0.1.0",
@@ -13,5 +20,8 @@
     "zod": "^3.23.0 || ^4.0.0"
   },
   "license": "MPL-2.0",
-  "repository": { "type": "git", "url": "git+https://github.com/vthunder/browserid-pay.git" }
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vthunder/browserid-pay.git"
+  }
 }
