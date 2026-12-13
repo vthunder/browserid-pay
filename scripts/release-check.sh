@@ -88,7 +88,7 @@ toolchain_pin() {
 run_cargo() { (cd "$SRC" && cargo "+$TC" "$@"); }
 rust_workspace() { run_cargo test --workspace --locked; }
 sdk_agreements() { (cd "$SRC/sdk/agreements" && npm ci --ignore-scripts --no-audit --no-fund && node --test); }
-agreements_mcp() { node --check "$SRC/sdk/agreements-mcp/server.mjs"; }
+agreements_mcp() { (cd "$SRC/sdk/agreements-mcp" && npm ci --ignore-scripts --no-audit --no-fund && node --test); }
 e2e() {
   run_cargo build --locked -p paymaster -p judge -p demo-idp -p indexer -p relay || return 1
   local target

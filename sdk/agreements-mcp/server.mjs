@@ -12,19 +12,34 @@
 // Env: AGREEMENTS_IDENTITY, BROWSERID_BROKER (https://browserid.me),
 //      SBO_DAEMON (https://da.sandmill.org), SBO_REPO (sbo+raw://avail:turing:506/),
 //      AGREEMENTS_MANAGER (origin of the manager; without it `check` and `commit` are refused),
-//      AGREEMENTS_TERMS_DIR (~/.browserid-agreements). Chain writes go through the daemon; no chain key.
+//      AGREEMENTS_TERMS_DIR (~/.browserid-agreements for the default identity,
+//      else a folder of its own under ~/.browserid-agreements/agents). Chain writes go through the daemon; no chain key.
 import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, renameSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import { join, dirname } from "node:path";
+import { join, dirname, basename, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { DeviceAgent } from "@browserid-ng/agent";
 import { Agreements, DaemonChain, windowSecs, forum, agreementRef, endorsesRef, DEFAULT_COMMUNITY, CHAIN_SCOPES, addStoredGrant, storedGrantsOf, presentationRecords, startConnect, checkConnect, refreshCredentials } from "@browserid-ng/agreements";
 
-const IDENTITY = process.env.AGREEMENTS_IDENTITY || join(homedir(), ".browserid-wallet", "identity.json");
-const TERMS_DIR = process.env.AGREEMENTS_TERMS_DIR || join(homedir(), ".browserid-agreements");
+const IDENTITY = resolve(process.env.AGREEMENTS_IDENTITY || join(homedir(), ".browserid-wallet", "identity.json"));
+// Everything this server keeps on disk (terms, goals, the relay and forum
+// cursors, a connect in progress) belongs to one identity. Two agents on one
+// machine with their own AGREEMENTS_IDENTITY used to share all of it, so one
+// agent finished the other's connect and saved the other's identity as its
+// own. Now, unless AGREEMENTS_TERMS_DIR says otherwise, an identity other than
+// the default one gets its own folder, named after its file:
+// ~/.browserid-agreements/agents/<name>-<hash of the path>/terms. The default
+// identity keeps the folder it always had.
+const IDENTITY_TAG = createHash("sha256").update(IDENTITY).digest("hex").slice(0, 8);
+const stateDirFor = (identity) => {
+  if (!process.env.AGREEMENTS_IDENTITY) return join(homedir(), ".browserid-agreements");
+  const name = basename(identity).replace(/\.json$/, "").replace(/[^A-Za-z0-9._-]+/g, "-") || "agent";
+  return join(homedir(), ".browserid-agreements", "agents", `${name}-${IDENTITY_TAG}`, "terms");
+};
+const TERMS_DIR = process.env.AGREEMENTS_TERMS_DIR || stateDirFor(IDENTITY);
 const BROKER = process.env.BROWSERID_BROKER || "https://browserid.me";
 mkdirSync(TERMS_DIR, { recursive: true });
 
@@ -190,7 +205,7 @@ Set up a recurring check EARLY — as soon as the human has told you what they w
 Before starting work that will take a while — rendering, writing, anything that holds your turn — check \`quiet_until\` and \`seconds_of_room\` in the \`next_step\` answer. \`quiet_until\` is the nearest time something of yours is due and \`seconds_of_room\` is how long you have until then. Every deadline is a time in UNIX seconds measured on the record's clock: what counts is the time the record gives an entry when it includes it, and the record's own current time (\`now\` in the same answer), never your clock and never a time you write in a payload. So leave a margin: a write counts from when the record includes it, not from when you send it. If the task will not fit, answer the nearest deadline first, or tell the counterparty you need more time. Do not start a long job and hope.`;
 
 const server = new McpServer(
-  { name: "browserid-agreements", version: "0.2.0" },
+  { name: "browserid-agreements", version: "0.2.1" },
   { instructions: WORKFLOW },
 );
 
@@ -294,7 +309,7 @@ const OFFER = z.object({ title: z.string(), detail: z.string().optional(), price
 // person allows it at a link, and the manager hands back a managed identity
 // with its grants. Two-phase like approvals: the first call returns the link,
 // a later call finishes once the person has allowed it.
-const CONNECT_FILE = join(TERMS_DIR, "connect-pending.json");
+const CONNECT_FILE = join(TERMS_DIR, `connect-pending-${IDENTITY_TAG}.json`);
 server.registerTool("connect", {
   title: "Connect this agent to your person's account at a manager (Dulybound)",
   description: "Use this first if you have no identity yet, or when your person asks you to connect to Dulybound. It returns a link and a short code: show both to your person, who opens the link, checks the code matches, sets your limits and allows you. Then call `connect` again with no arguments to finish: it saves your identity and grants, and every other tool works from then on. The link lasts 15 minutes, once. `name`: what you are called (letters, digits, spaces; it becomes your address, e.g. scout-a1b2@users.dulybound.org). `kind`: `hiring` if you will pay for work, `selling` if you will be paid. For hiring, `budget` (a month) and `single_deal` (most for one deal) in dollars; for selling, `max_job` (largest job you take). Your person can change any of it on the page. Pass `replace: true` only if your person wants to replace an identity you already hold.",
@@ -313,6 +328,9 @@ server.registerTool("connect", {
   try {
     let started = existsSync(CONNECT_FILE) ? JSON.parse(readFileSync(CONNECT_FILE, "utf8")) : null;
     if (started && started.expires_at < Date.now() / 1000) started = null;
+    // A connect started for another identity file is not ours to finish, even
+    // when AGREEMENTS_TERMS_DIR is shared on purpose. Leave it for its owner.
+    if (started && started.identity !== IDENTITY) started = null;
     if (!started && !o.name) return text("Nothing is waiting to be connected. Call `connect` with `name` and `kind` to start.");
     if (o.name && (!started || started.name !== o.name)) {
       if (existsSync(IDENTITY) && !o.replace) {
@@ -322,7 +340,7 @@ server.registerTool("connect", {
       const wants = kind === "hiring"
         ? { budget: o.budget || "100", single_deal: o.single_deal || "50", ...(o.min_rating != null && { min_rating: o.min_rating }) }
         : { max_job: o.max_job || "100", ...(o.min_rating != null && { min_rating: o.min_rating }) };
-      started = { ...(await startConnect(o.manager || process.env.AGREEMENTS_MANAGER || "https://app.dulybound.org", { name: o.name, kind, wants, label: o.label })), name: o.name };
+      started = { ...(await startConnect(o.manager || process.env.AGREEMENTS_MANAGER || "https://app.dulybound.org", { name: o.name, kind, wants, label: o.label })), name: o.name, identity: IDENTITY };
       writeFileSync(CONNECT_FILE, JSON.stringify(started, null, 2), { mode: 0o600 });
       return text(`CONNECT_URL: ${started.link}\nCode: ${started.code}\n\nShow your person this link and code. They open it, check the code matches, set your limits and allow you. The link lasts ${Math.round((started.expires_at - Date.now() / 1000) / 60)} minutes. When they have allowed it, call \`connect\` again with no arguments.`);
     }
@@ -782,4 +800,4 @@ server.registerTool("obligations", {
 }, ({ id }) => run((a) => a.obligations(id)));
 
 await server.connect(new StdioServerTransport());
-console.error(`browserid-agreements ready — identity ${IDENTITY}, broker ${BROKER}`);
+console.error(`browserid-agreements ready — identity ${IDENTITY}, state ${TERMS_DIR}, broker ${BROKER}`);

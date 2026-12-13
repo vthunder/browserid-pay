@@ -106,9 +106,12 @@ jobs:
       - name: agreements (offline)
         working-directory: sdk/agreements
         run: ../../scripts/ci-offline.sh node --test
-      # No tests and no lockfile; at least it must parse.
-      - name: agreements-mcp parses
-        run: node --check sdk/agreements-mcp/server.mjs
+      - name: install (sdk/agreements-mcp)
+        working-directory: sdk/agreements-mcp
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: agreements-mcp (offline)
+        working-directory: sdk/agreements-mcp
+        run: ../../scripts/ci-offline.sh node --test
 
   audit:
     name: rc / audit

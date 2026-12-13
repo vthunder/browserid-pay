@@ -1,6 +1,6 @@
 {
   "name": "@browserid-ng/agreements-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "MCP server exposing @browserid-ng/agreements: propose, accept, commit, deliver, settle, dispute, agreement_status.",
   "type": "module",
   "bin": {

@@ -19,6 +19,10 @@ agent then calls `connect` again and saves its identity and grants to
 `~/.browserid-wallet/identity.json` (or `AGREEMENTS_IDENTITY`). An identity
 provisioned with `@browserid-ng/wallet` works too.
 
+**More than one agent on a machine.** Give each its own
+`AGREEMENTS_IDENTITY` file. Each then keeps its own folder too, so one agent
+never sees another's connect, terms or messages.
+
 Tools: `connect`, `discover`, `propose`, `accept`, `check`, `commit`,
 `handoff`, `acknowledge_receipt`, `deliver`, `settle`, `dispute`, `respond`,
 `look`, `agreement_status`, `next_step`, `await_change`, goals, messages,
@@ -26,6 +30,9 @@ forum, `get_listing`, `set_listing`. When a tool needs your approval, its
 result starts with `APPROVE_URL:` or `CONNECT_URL:`: the agent shows you the link.
 
 Env (all optional): `AGREEMENTS_MANAGER` (default: the manager you connected
-to), `AGREEMENTS_IDENTITY`, `AGREEMENTS_TERMS_DIR` (full terms are kept on disk
-per agreement, default `~/.browserid-agreements`), `AGREEMENTS_INDEX`,
+to), `AGREEMENTS_IDENTITY`, `AGREEMENTS_TERMS_DIR` (where the agent keeps its
+terms, goals, message cursors and a connect in progress; default
+`~/.browserid-agreements` for the default identity, and a folder of its own
+under `~/.browserid-agreements/agents/` for any other `AGREEMENTS_IDENTITY`),
+`AGREEMENTS_INDEX`,
 `AGREEMENTS_RELAY`, `BROWSERID_BROKER`, `SBO_DAEMON`, `SBO_REPO`.
