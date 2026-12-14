@@ -439,13 +439,27 @@ export class Agreements {
 
   async #proposeWith(resume, terms, o) {
     const disc = await this.discover();
-    const adjIdentity = identityOf(o.adjudicator) ?? disc.adjudicators[0]?.identity;
-    const payIdentity = identityOf(o.paymaster) ?? disc.paymasters[0]?.identity;
-    if (!isIdentity(adjIdentity)) throw new AgreementError("no_adjudicator");
-    if (!isIdentity(payIdentity)) throw new AgreementError("no_paymaster");
     // Both are named by identity, and used only once listing and well-known
-    // document agree.
-    const [adjudicator, paymaster] = await Promise.all([this.#service("adjudicator", adjIdentity), this.#service("paymaster", payIdentity)]);
+    // document agree. One named by the caller must agree or nothing is
+    // proposed. The default is the first LISTED one that agrees: a listing
+    // left behind by a retired identity (judge2, after judge.dsp.fyi became
+    // judge3 on 2026-12-13) is passed over, not chosen and then refused.
+    const pick = async (kind, named, listed) => {
+      if (named !== undefined) {
+        if (!isIdentity(named)) throw new AgreementError(`no_${kind}`);
+        return this.#service(kind, named);
+      }
+      let first;
+      for (const l of listed) {
+        if (!isIdentity(l?.identity)) continue;
+        try { return await this.#service(kind, l.identity); } catch (e) { first ??= e; }
+      }
+      throw first ?? new AgreementError(`no_${kind}`);
+    };
+    const [adjudicator, paymaster] = await Promise.all([
+      pick("adjudicator", identityOf(o.adjudicator), disc.adjudicators),
+      pick("paymaster", identityOf(o.paymaster), disc.paymasters),
+    ]);
     const contribution = o.contribution || disc.contribution || { recipient: null, percentage: 0 };
     const payer = o.payer || this.email;
     const payee = payer === this.email ? o.acceptor : this.email;

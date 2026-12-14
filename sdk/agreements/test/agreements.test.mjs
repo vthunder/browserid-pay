@@ -101,6 +101,27 @@ test("propose → accept → commit → deliver → settle", async () => {
   } finally { await w.close(); }
 });
 
+test("by default the first listed service that checks out is used; one left behind by a retired identity is passed over", async () => {
+  const w = await world();
+  try {
+    // Listed first, but its site now answers as someone else (judge2 after
+    // judge.dsp.fyi became judge3, 2026-12-13).
+    w.chain.put("/providers/adjudicators/aaa-retired@z.test/", "listing", { ...w.judge.listing, identity: "aaa-retired@z.test" }, "aaa-retired@z.test");
+    w.chain.put("/providers/paymasters/aaa-retired@z.test/", "listing", { ...w.paymaster.listing, identity: "aaa-retired@z.test" }, "aaa-retired@z.test");
+    // The record lists in its own order; put the stale ones first.
+    const list = w.chain.list.bind(w.chain);
+    w.chain.list = async (prefix) => (await list(prefix)).sort((a, b) => b.path.includes("aaa-retired") - a.path.includes("aaa-retired"));
+    const d = await w.alice.sdk.discover();
+    assert.equal(d.adjudicators[0].identity, "aaa-retired@z.test", "the stale listing comes first");
+    assert.equal(d.paymasters[0].identity, "aaa-retired@z.test");
+    const p = await w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test" });
+    assert.equal(JSON.stringify(p).includes("aaa-retired"), false, "neither stale listing was used");
+    assert.match(JSON.stringify(p), new RegExp(JUDGE.replace(/[.+]/g, "\\$&")));
+    // Named, it is still refused.
+    await assert.rejects(w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test", adjudicator: "aaa-retired@z.test" }), (e) => e.code === "adjudicator_unverified");
+  } finally { await w.close(); }
+});
+
 test("payment runs either direction, and the payer's manager is the one that commits", async () => {
   const w = await world();
   try {
