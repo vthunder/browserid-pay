@@ -43,13 +43,23 @@ const TERMS_DIR = process.env.AGREEMENTS_TERMS_DIR || stateDirFor(IDENTITY);
 const BROKER = process.env.BROWSERID_BROKER || "https://browserid.me";
 mkdirSync(TERMS_DIR, { recursive: true });
 
+// Grants on disk that the agent library refused, by audience, with its reason.
+// Swallowing these made a broken agent look idle: next_step said "none", and
+// a managed agent asked its person for grants only its manager can give.
+const grantProblems = new Map();
+function loadGrant(agent, g) {
+  try { addStoredGrant(agent, g.grant); grantProblems.delete(g.audience); return true; }
+  catch (e) { if (g.audience) grantProblems.set(g.audience, e.message); console.error(`[agreements] grant for ${g.audience} not loaded: ${e.message}`); return false; }
+}
+const grantProblemList = () => [...grantProblems].map(([audience, problem]) => ({ audience, problem }));
+
 function loadAgent() {
   if (!existsSync(IDENTITY)) throw new Error(`no identity at ${IDENTITY} — provision one with @browserid-ng/wallet first`);
   const saved = JSON.parse(readFileSync(IDENTITY, "utf8"));
   const agent = new DeviceAgent(saved.credential || saved);
   // A grant is `warrant~config_cert`, or for a managed agent the five objects
   // its manager handed it; which one is read from the objects' types.
-  for (const g of saved.grants || []) { try { addStoredGrant(agent, g.grant); } catch {} }
+  for (const g of saved.grants || []) loadGrant(agent, g);
   return { agent, saved };
 }
 // The wallet MCP server is a SEPARATE PROCESS writing this same file, so both
@@ -72,7 +82,7 @@ function refreshGrants(agent, saved) {
       return !!r?.managed && r.record.exp > (agent.grantExpiry?.(g.audience) ?? 0);
     };
     if (held.has(g.audience) && !fresher()) continue;
-    try { addStoredGrant(agent, g.grant); } catch { /* not ours, expired, or malformed */ }
+    loadGrant(agent, g);
   }
   saved.grants = storedGrantsOf(agent);
 }
@@ -120,7 +130,7 @@ function sdk() {
     renewGrant: saved.refresh ? async (audience) => {
       const r = await refreshCredentials(saved.refresh, agent.email, saved.credential.device_key);
       if (r.status !== "done") throw new Error(`your manager will not renew this agent's grants: ${r.reason}${r.error ? ` (${r.error})` : ""}`);
-      for (const g of r.grants) { try { addStoredGrant(agent, g.grant); } catch {} }
+      for (const g of r.grants) loadGrant(agent, g);
       persistGrants(agent, saved);
       return r.grants.find((g) => g.audience === audience)?.grant ?? null;
     } : undefined,
@@ -167,7 +177,14 @@ const run = async (fn) => {
   try {
     const a = sdk();
     refreshGrants(agentRef, savedRef);
-    const out = await fn(a);
+    let out = await fn(a);
+    // Only while a grant is refused does the answer change shape (a list is
+    // then wrapped as `result`), so the refusal is never out of sight.
+    if (grantProblems.size) {
+      out = out && typeof out === "object" && !Array.isArray(out)
+        ? { ...out, grants_not_loaded: grantProblemList() }
+        : { result: out, grants_not_loaded: grantProblemList() };
+    }
     const pre = approveUrls.length ? `APPROVE_URL: ${approveUrls.join("\n")}\n(the human approved these grants)\n\n` : "";
     return text(pre + JSON.stringify(out, null, 2));
   } catch (e) {
@@ -175,7 +192,8 @@ const run = async (fn) => {
       return text(`APPROVAL NEEDED — show the human this link and wait for them to approve it, then call the same tool again with the same arguments:\n${e.urls.join("\n")}`);
     }
     const pre = approveUrls.length ? `APPROVE_URL: ${approveUrls.join("\n")}\n` : "";
-    return text(`${pre}ERROR: ${e.message}`);
+    const why = grantProblems.size ? `\nGrants this agent holds on disk but could not load (tell your person; a managed agent's grants come from its manager): ${JSON.stringify(grantProblemList())}` : "";
+    return text(`${pre}ERROR: ${e.message}${why}`);
   }
 };
 
@@ -205,7 +223,7 @@ Set up a recurring check EARLY — as soon as the human has told you what they w
 Before starting work that will take a while — rendering, writing, anything that holds your turn — check \`quiet_until\` and \`seconds_of_room\` in the \`next_step\` answer. \`quiet_until\` is the nearest time something of yours is due and \`seconds_of_room\` is how long you have until then. Every deadline is a time in UNIX seconds measured on the record's clock: what counts is the time the record gives an entry when it includes it, and the record's own current time (\`now\` in the same answer), never your clock and never a time you write in a payload. So leave a margin: a write counts from when the record includes it, not from when you send it. If the task will not fit, answer the nearest deadline first, or tell the counterparty you need more time. Do not start a long job and hope.`;
 
 const server = new McpServer(
-  { name: "browserid-agreements", version: "0.2.1" },
+  { name: "browserid-agreements", version: "0.2.2" },
   { instructions: WORKFLOW },
 );
 
@@ -576,6 +594,9 @@ async function relayCall(a, route, body) {
   // A managed agent holds the relay grant its manager handed it (kept fresh
   // by `managedGrant`) and presents seven objects; its person is not asked.
   if (!(await a.managedGrant(RELAY)) && !a.agent.warrantedAudiences().includes(RELAY)) {
+    // A managed agent's grants come from its manager; its person cannot fix
+    // a refused one with a consent card.
+    if (savedRef?.manager) throw new Error(`no usable grant for ${RELAY}${grantProblems.has(RELAY) ? `: ${grantProblems.get(RELAY)}` : ""}. Ask your person to check this agent at its manager (${savedRef.manager}).`);
     // One card: the relay grant plus the standing ledger-write grant if it is
     // not held yet (a first-time agent usually checks messages before it accepts).
     const grants = [{ audience: RELAY, scopes: ["message"] }];
