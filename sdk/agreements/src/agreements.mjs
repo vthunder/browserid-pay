@@ -288,7 +288,11 @@ export class Agreements {
     const body = Buffer.from(JSON.stringify(payload));
     const { wire } = buildEnvelope({
       action: "post", path, id, payload: body, schema,
-      owner: opts.owner, hlc: opts.hlc, related: opts.related,
+      // A write names its owner: the daemon no longer falls back to the
+      // signing key (sbo Q6), and refuses one that names nobody. By default
+      // that is this agent, the one acting; the person it acts for is
+      // recorded by the ledger as grantor from the presentation.
+      owner: opts.owner ?? this.email, hlc: opts.hlc, related: opts.related,
       authCert: presentation, publicKeyHex: chainKey(accessKey.publicKey),
       sign: (bytes) => accessKey.signRaw(bytes),
     });

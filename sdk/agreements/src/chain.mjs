@@ -143,7 +143,13 @@ export class MemoryChain {
     // grantor, when that is not the writer. Read off the presentation
     // without checking it: this record is a test double.
     const pres = headers["Auth-Cert"] ? presentationRecords(headers["Auth-Cert"]) : null;
-    const author = headers.Owner || (headers["Auth-Cert"] ? (pres?.record.grantee || pres?.record.agent || null) : headers["Public-Key"]);
+    // As the daemon does (sbo Q6): a write names its Owner or Creator, with
+    // no fallback to the signing key, and the presentation must speak for it.
+    const named = headers.Owner || headers.Creator;
+    if (!named) throw new Error("daemon /v1/submit 400: Attribution: no owner: a write must name an Owner or Creator that is a name or an email (no signer-key fallback)");
+    const writer = pres ? (pres.record.grantee || pres.record.agent || null) : null;
+    if (writer && named !== writer) throw new Error(`daemon /v1/submit 400: Attribution: ${named} is not who the presentation speaks for (${writer})`);
+    const author = named;
     const grantor = pres?.root.grantor && pres.root.grantor !== author ? pres.root.grantor : null;
     if (!agreementWriteAllowed(headers.Path, author)) throw new Error(`policy: ${author} may not write ${headers.Path}`);
     if (this.objects.some((o) => this.#key(o.path, o.id) === k)) return `dup-${this.submissions}`; // slot taken: disregarded
