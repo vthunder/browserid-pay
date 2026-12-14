@@ -784,6 +784,31 @@ async fn everyone_who_may_be_paid_must_be_set_up_to_be() {
     assert_eq!(commit(&s.cx(), request(&s.grant(), "p1")).await.unwrap().state, "committed");
 }
 
+/// The recipient the record names in `/sys/contribution` is set up on first
+/// use: a fund has nobody to sign in for it (fund@dsp.fyi, first deal,
+/// 2026-12-14). Anyone else still has to set up an account.
+#[tokio::test]
+async fn the_records_own_contribution_recipient_is_set_up_on_first_use() {
+    let s = setup();
+    s.db.with(|c| Ok(set_flags(c, FUND, "USD", None, Some(false))?)).unwrap();
+    let id = s.agree("f1");
+    // Not named by the record (nothing there yet, then pending, then someone else): refused.
+    assert_eq!(refused(&s.cx(), request(&s.grant(), "f1")).await, "recipient_not_set_up");
+    s.chain.pending("/sys/", "contribution", "sys", json!({ "recipient": FUND }));
+    assert_eq!(refused(&s.cx(), request(&s.grant(), "f1")).await, "recipient_not_set_up");
+    s.chain.remove("/sys/", "contribution");
+    s.chain.put("/sys/", "contribution", "sys", json!({ "recipient": "someone-else@dsp.test" }));
+    assert_eq!(refused(&s.cx(), request(&s.grant(), "f1")).await, "recipient_not_set_up");
+    // Named by the record: set up, and the commit goes through.
+    s.chain.remove("/sys/", "contribution");
+    s.chain.put("/sys/", "contribution", "sys", json!({ "recipient": FUND, "suggested_percentage": 0.5 }));
+    let e = commit(&s.cx(), request(&s.grant(), "f1")).await.unwrap();
+    assert_eq!(e.state, "committed");
+    assert_eq!(e.contribution_recipient.as_deref(), Some(FUND));
+    assert!(s.db.with(|c| Ok(crate::accounts::flags(c, FUND)?)).unwrap().can_be_paid);
+    let _ = id;
+}
+
 /// The amounts come from what both parties signed, not from the caller.
 #[tokio::test]
 async fn the_money_part_must_be_the_one_committed_to() {

@@ -271,6 +271,27 @@ fn money(v: &Value, what: &str) -> Result<i64, Refusal> {
     Ok(parse_money_minor(s).ok_or_else(|| refuse("bad_request", format!("{what} malformed")))? as i64)
 }
 
+/// The contribution's recipient can be paid here. The recipient the record
+/// itself names (`/sys/contribution`, which only the system key writes) is
+/// set up on first use: a fund has nobody to sign in for it, and the record
+/// is the authority on who it is. Any other recipient must have set up an
+/// account, as a payee does.
+async fn recipient_payable(cx: &Ctx<'_>, c: &Value) -> Result<(), Refusal> {
+    let Some(r) = c.get("recipient").and_then(|v| v.as_str()).filter(|r| !r.is_empty()) else {
+        return Err(refuse("recipient_not_set_up", "the contribution names no recipient"));
+    };
+    if cx.db.with(|c| Ok(accounts::flags(c, r)?.can_be_paid)).map_err(internal)? {
+        return Ok(());
+    }
+    let named = cx.reader.get_object("/sys/", "contribution").await.map_err(|e| record_unavailable(format!("/sys/contribution: {e}")))?;
+    let is_the_records = named.is_some_and(|o| o.confirmed && o.value.get("recipient").and_then(|v| v.as_str()) == Some(r));
+    if !is_the_records {
+        return Err(refuse("recipient_not_set_up", format!("{r} cannot be paid here yet")));
+    }
+    cx.db.with(|c| Ok(accounts::set_flags(c, r, cx.currency, None, Some(true))?)).map_err(internal)?;
+    Ok(())
+}
+
 fn record_unavailable(e: impl std::fmt::Display) -> Refusal {
     refuse("record_unavailable", e.to_string())
 }
@@ -437,19 +458,10 @@ pub async fn commit(cx: &Ctx<'_>, req: CommitRequest) -> Result<Agreement, Refus
     // The contribution's amount needs the price, which is checked next. What
     // the proposal declares in the clear is enough to refuse here; the
     // amount itself is checked again below.
-    let recipient_payable = |c: &Value| -> Result<(), Refusal> {
-        let Some(r) = c.get("recipient").and_then(|v| v.as_str()).filter(|r| !r.is_empty()) else {
-            return Err(refuse("recipient_not_set_up", "the contribution names no recipient"));
-        };
-        if !payable(r)? {
-            return Err(refuse("recipient_not_set_up", format!("{r} cannot be paid here yet")));
-        }
-        Ok(())
-    };
     let null = Value::Null;
     let declared = p.get("contribution").or_else(|| p.pointer("/terms/contribution")).unwrap_or(&null);
     if contribution_declared(declared) {
-        recipient_payable(declared)?;
+        recipient_payable(cx, declared).await?;
     }
 
     // 6. The money part is the one both parties signed, pays this
@@ -479,7 +491,7 @@ pub async fn commit(cx: &Ctx<'_>, req: CommitRequest) -> Result<Agreement, Refus
         return Err(refuse("unsupported_currency", format!("the ceiling is in {}", ceiling.currency)));
     }
     if contribution > 0 {
-        recipient_payable(agreed_contribution)?;
+        recipient_payable(cx, agreed_contribution).await?;
     }
     let total = price + paymaster_fee + adjudicator_fee + contribution;
 
