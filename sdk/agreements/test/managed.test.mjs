@@ -98,6 +98,26 @@ test("an agent record that is about to run out is renewed through the manager's 
   assert.deepEqual(asked, [REPO], "and it is not asked for again while it lasts");
 });
 
+test("a managed agent holding no usable grant asks its manager, not its person", async () => {
+  // E.g. the grant on disk was refused on load (a v1 manager grant, 2026-12-14).
+  const agent = new FakeAgent("alice@x.test", { person: "al@people.test" });
+  const asked = [];
+  const sdk = new Agreements({
+    agent, chain: new MemoryChain(), repo: REPO, obtainWarrants: agent.obtainAll, http: fetch, index: "http://127.0.0.1:1",
+    renewGrant: async (audience) => { asked.push(audience); return fakeManagedGrant({ owner: "al@people.test", manager: MANAGER, agent: "alice@x.test", audience, scopes: CHAIN_SCOPES("alice@x.test") }); },
+  });
+  await sdk.post("/agreements/x/alice@x.test/", "one", { v: 1 }, "note.v1");
+  assert.deepEqual(asked, [REPO]);
+  assert.equal(agent.cards.length, 0, "the person is asked for nothing");
+  assert.equal(agent.isManagedGrant(REPO), true);
+
+  // A manager with nothing for an audience: the agent goes on as an ordinary one.
+  const plain = new FakeAgent("bob@y.test");
+  const none = new Agreements({ agent: plain, chain: new MemoryChain(), repo: REPO, obtainWarrants: plain.obtainAll, http: fetch, index: "http://127.0.0.1:1", renewGrant: async () => null });
+  await none.post("/agreements/x/bob@y.test/", "one", { v: 1 }, "note.v1");
+  assert.equal(plain.cards.length, 1, "asked its person, as an ordinary agent is");
+});
+
 test("managed agents go through the whole flow; commit still goes through the manager on the person's own grant", async () => {
   const w = await fakeWorld({ managed: true });
   try {

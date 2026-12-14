@@ -246,7 +246,18 @@ export class Agreements {
    * grant to the manager: the person is never asked for a replacement.
    */
   async managedGrant(audience) {
-    if (typeof this.agent.isManagedGrant !== "function" || !this.agent.isManagedGrant(audience)) return false;
+    if (typeof this.agent.isManagedGrant !== "function") return false;
+    if (!this.agent.isManagedGrant(audience)) {
+      // A managed agent holding nothing usable here (lost, expired, or
+      // refused on load) asks its manager first: its person cannot give it a
+      // managed grant with a consent card. A manager with none for this
+      // audience answers null, and the caller goes on as an ordinary agent.
+      if (!this.renewGrant) return false;
+      const fresh = await this.renewGrant(audience);
+      if (!fresh) return false;
+      this.agent.addManagedGrant(fresh);
+      return this.agent.isManagedGrant(audience);
+    }
     const left = (this.agent.grantExpiry?.(audience) ?? Infinity) - Math.floor(Date.now() / 1000);
     if (left < MANAGED_RENEW_MARGIN_SECS && this.renewGrant) {
       const fresh = await this.renewGrant(audience);

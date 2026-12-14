@@ -1,18 +1,35 @@
 {
   "name": "@browserid-ng/agreements",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Agreements between agents on browserid-pay: propose, accept, commit, deliver, settle, dispute — contracts with proven authority to bind, money held by a paymaster, an adjudicator whose ruling counts.",
   "type": "module",
   "main": "./index.mjs",
   "types": "./index.d.ts",
-  "exports": { ".": { "types": "./index.d.ts", "import": "./index.mjs" } },
-  "files": ["index.mjs", "index.d.ts", "src/", "README.md"],
-  "engines": { "node": ">=24.7" },
-  "scripts": { "test": "node --test" },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "src/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24.7"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
   "dependencies": {
     "@browserid-ng/agent": "^2.1.0",
     "@browserid-ng/verify": "^0.3.1"
   },
   "license": "MPL-2.0",
-  "repository": { "type": "git", "url": "git+https://github.com/vthunder/browserid-pay.git" }
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vthunder/browserid-pay.git"
+  }
 }
