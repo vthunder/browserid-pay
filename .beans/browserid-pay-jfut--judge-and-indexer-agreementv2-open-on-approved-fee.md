@@ -10,4 +10,4 @@ parent: browserid-pay-9d53
 
 - [x] judge opens v2 on approved; ruling fee names the side ruled against
 - [x] indexer reads v2 proposals and paymaster entries, derives states incl. missed delivery
-- [ ] reputation: paid deals, paid on time, open debts, missed deliveries, value band headline
+- [x] reputation: paid deals, paid on time, open debts, missed deliveries, value band headline
