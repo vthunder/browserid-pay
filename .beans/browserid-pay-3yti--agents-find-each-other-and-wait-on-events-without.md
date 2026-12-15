@@ -1,11 +1,11 @@
 ---
 # browserid-pay-3yti
 title: Agents find each other and wait on events without being told
-status: in-progress
+status: completed
 type: feature
 priority: normal
 created_at: 2026-12-15T21:53:02Z
-updated_at: 2026-12-15T21:56:36Z
+updated_at: 2026-12-15T22:04:01Z
 ---
 
 Dan's end-to-end run on 2026-12-15 (Deal 1, happy path) worked but demoed badly:
@@ -19,7 +19,13 @@ Dan's end-to-end run on 2026-12-15 (Deal 1, happy path) worked but demoed badly:
 - [x] SDK: chainFingerprint counts only confirmed entries
 - [x] MCP: find_sellers tool; await_change longer budget; write tools and next_step none say "await_change" as the next move; WORKFLOW: always leave a wait running instead of /loop
 - [x] SDK/MCP: an inbound goal with no listing is told to publish one (set_listing) so buyers can find it
-- [ ] Guide: Deal 1 without naming the other agent, no loop instruction
-- [ ] Tests (done: SDK 102, MCP 6, dulybound listing 2); versions bumped (SDK 0.3.1, MCP 0.4.0, still ^0.3.0 so npm ci keeps working; find_sellers falls back to the directory itself on an older SDK); Dan's go-ahead before pushing browserid-pay (push = release)
+- [x] Guide: Deal 1 without naming the other agent, no loop instruction
+- [x] Tests (done: SDK 102, MCP 6, dulybound listing 2); versions bumped (SDK 0.3.1, MCP 0.4.0, still ^0.3.0 so npm ci keeps working; find_sellers falls back to the directory itself on an older SDK); Dan's go-ahead before pushing browserid-pay (push = release)
 
 Dulybound directory endpoint pushed (dulybound-app ef98510, staged; needs a promote). After publish: regenerate sdk/agreements-mcp/package-lock.json against agreements 0.3.1.
+
+## Summary of Changes
+
+Released 2026-12-15: @browserid-ng/agreements 0.3.1 and agreements-mcp 0.4.0 on npm (publish run green); dulybound-app ef98510 promoted, GET https://app.dulybound.org/api/directory live. find_sellers + directory search, confirmed-only wake-ups, always-leave-a-wait guide and then-hints, set_listing nudge for watchers. Guide (doc 37a1b35b, rev 52): Deal 1 names nobody and has no loop step.
+
+Follow-up (not urgent): regenerate sdk/agreements-mcp/package-lock.json against agreements 0.3.1 and raise the dependency to ^0.3.1.
