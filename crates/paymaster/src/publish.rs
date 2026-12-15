@@ -185,6 +185,7 @@ pub fn listing(cfg: &Config, me: &str, seal: &chain::seal::SealKey) -> Value {
         "conformance": "browserid-pay-paymaster-v3",
         "card_fee": { "fixed": cfg.card_fee_fixed, "bps": cfg.card_fee_bps },
         "deal_limit": { "base": cfg.deal_limit_base },
+        "test_credit": cfg.test_credit,
     });
     if cfg.hold_secs > 0 {
         v["holds"] = json!({ "secs": cfg.hold_secs });

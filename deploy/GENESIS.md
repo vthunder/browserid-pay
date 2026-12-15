@@ -377,7 +377,7 @@ valid paper nobody honours.
   "fee": { "amount": "0.50", "currency": "USD" }, "currencies": ["USD"],
   "ruling_window_secs": 21600, "conformance": "browserid-pay-paymaster-v3",
   "holds": { "secs": 604800 }, "card_fee": { "fixed": "0.00", "bps": 0 },
-  "deal_limit": { "base": "100.00" } }
+  "deal_limit": { "base": "100.00" }, "test_credit": true }
 ```
 
 `/providers/adjudicators/<identity>/`, id `listing`:

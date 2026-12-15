@@ -418,14 +418,7 @@ pub(crate) async fn contract(cx: &Ctx<'_>, id: &str) -> Result<Contract, Refusal
 /// is read from the terms on the record.
 pub(crate) fn agreed_money(p: &Value, terms: &OpenedTerms) -> Result<Value, Refusal> {
     let money = if let Some(public) = p.get("terms").filter(|t| t.is_object()) {
-        let mut m = chain::terms::money_part(public);
-        // agreement-v2's money part also has these two.
-        for k in ["payment", "schedule"] {
-            if let Some(v) = public.get(k) {
-                m[k] = v.clone();
-            }
-        }
-        m
+        chain::terms::money_part(public)
     } else {
         let committed = p.get("commitment").and_then(|v| v.as_str()).ok_or_else(|| refuse("terms_mismatch", "the proposal carries neither terms nor a commitment"))?;
         let rest_hash = terms.rest_hash.as_deref().ok_or_else(|| refuse("bad_request", "terms.rest_hash required"))?;

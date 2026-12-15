@@ -907,7 +907,7 @@ async fn collect(cx: &Ctx<'_>, id: &str, now: i64) -> Result<Vec<String>, Refusa
             // A ruling for the buyer, paid at once, is no purchase: no `paid`.
             let purchase = d.charged_price_minor.unwrap_or(0) > 0;
             if !all.is_empty() && (purchase || late) {
-                let new = add("paid", json!({ "v": 2, "id": id, "accepted": accepted, "late": late }))?;
+                let new = add("paid", json!({ "v": 2, "id": id, "accepted": accepted, "late": late, "value_band": value_band(d.charged_price_minor.unwrap_or(0)), "currency": d.currency }))?;
                 if new && purchase {
                     for (agent, role) in [(&d.payer, "payer"), (&d.payee, "payee")] {
                         attest.push((agent.clone(), "agreement:settled", json!({ "contract": id, "outcome": accepted, "role": role, "value_band": value_band(d.price_minor), "currency": d.currency })));

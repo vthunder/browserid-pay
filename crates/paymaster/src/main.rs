@@ -560,7 +560,7 @@ mod tests {
                     "currencies": ["USD"], "ruling_window_secs": 21_600,
                     "sealing_key": app.seal.public_b64(), "sealing_scheme": "sealed-mlkem768-v1",
                     "conformance": "browserid-pay-paymaster-v3",
-                    "holds": { "secs": 604_800 }, "card_fee": { "fixed": "0.00", "bps": 0 }, "deal_limit": { "base": "100.00" } })
+                    "holds": { "secs": 604_800 }, "card_fee": { "fixed": "0.00", "bps": 0 }, "deal_limit": { "base": "100.00" }, "test_credit": true })
         );
     }
 

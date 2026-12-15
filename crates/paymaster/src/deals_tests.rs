@@ -223,7 +223,7 @@ async fn an_acknowledgement_charges_and_pays_everyone() {
     assert_eq!((done.state.as_str(), done.accepted.as_deref()), ("paid", Some("acknowledged")));
     assert_eq!(s.bal(ALICE_PERSON), 100_000 - 5_100);
     assert_eq!((s.bal(BOB_PERSON), s.bal(FUND), s.bal("paymaster"), s.bal(JUDGE)), (5_000, 50, 50, 0));
-    assert_eq!(s.my_entry(&d.id, "paid"), Some(json!({ "v": 2, "id": d.id, "accepted": "acknowledged", "late": false })));
+    assert_eq!(s.my_entry(&d.id, "paid"), Some(json!({ "v": 2, "id": d.id, "accepted": "acknowledged", "late": false, "value_band": "10-100", "currency": "USD" })));
     let a = s.attestations();
     assert_eq!(a.len(), 2);
     assert!(a.iter().all(|(_, k, v)| k == "agreement:settled" && v["outcome"] == "acknowledged" && v["value_band"] == "10-100"));
@@ -510,7 +510,7 @@ async fn a_failed_charge_is_retried_when_the_account_is_funded() {
     retry_accounts(&s.cx(), vec![account], T0 + 100).await;
     let e = s.deal_row(&id);
     assert_eq!(e.state, "paid");
-    assert_eq!(s.my_entry(&id, "paid"), Some(json!({ "v": 2, "id": id, "accepted": "acknowledged", "late": true })));
+    assert_eq!(s.my_entry(&id, "paid"), Some(json!({ "v": 2, "id": id, "accepted": "acknowledged", "late": true, "value_band": "10-100", "currency": "USD" })));
     assert!(s.my_entry(&id, "settled").is_none(), "it never became a debt");
     assert_eq!((s.bal(BOB_PERSON), s.bal(ALICE_PERSON)), (6_100 - 5_100, 100_000 + 5_000));
     assert_eq!(s.status_of(&bobs).await.unwrap()["needs"], json!([]));
