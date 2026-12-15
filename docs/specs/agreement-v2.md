@@ -195,7 +195,7 @@ paid.
 `GET /.well-known/paymaster`: the listing, now with
 `"conformance": "browserid-pay-paymaster-v3"`, `"holds": { "secs": 604800 }`
 when it offers holds (absent when not), `"card_fee": { "fixed", "bps" }`,
-`"deal_limit": { "base": "100.00" }`.
+`"deal_limit": { "base": "100.00" }`, and `"test_credit": true` when it offers test credit (`pay:fund`).
 
 `POST /api/approve { presentation, agreement, terms: { money, rest_hash } }`
 → `200 { state: "approved", held, hold_expires_at? }`. Checks, in order:
