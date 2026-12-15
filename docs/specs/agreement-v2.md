@@ -79,9 +79,12 @@ time of the paymaster's `approved` entry. The deal runs in rounds:
 
 1. Round 0 starts at `A`. Round `r > 0` starts at the time of the `r`-th
    counted `changes` entry.
-2. A round's delivery is the first seller `delivery` with
-   `start < time <= start + deliver_secs`. If there is none, the round has
-   **missed its delivery**.
+2. A round's delivery is the first seller `delivery` after the round's
+   starting entry (the `approved` entry, or the `changes` entry) in record
+   order, with `time <= start + deliver_secs`. Order, not time, says
+   "after": an entry in the same block, or the same second, as the one it
+   follows still counts. If there is none, the round has **missed its
+   delivery**.
 3. A delivery opens a review window: `delivery.time + review_secs`. In it
    the buyer may write an `acknowledgement` (accept), a `changes` entry
    (ask for changes; counted only while fewer than `max_revisions` have been

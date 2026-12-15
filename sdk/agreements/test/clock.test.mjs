@@ -135,3 +135,19 @@ test("a held deal ruled for the buyer ends with nothing charged and the hold rel
     assert.equal(await w.chain.get(writerPath(p.id, PAYMASTER), "paid"), null, "no paymaster entry beyond approved");
   } finally { await w.close(); }
 });
+
+test("record order, not time, says what comes after the approval and after a request for changes", () => {
+  const roles = { payer: "p@x.test", payee: "q@y.test" };
+  const S = { deliver_secs: 100, review_secs: 50, max_revisions: 1 };
+  const c = (evidence) => dealClock({ schedule: S, roles, approved_at: 1000, approved_block: 5, evidence, now: 1001 });
+  // Same second as the approval, later block: counts.
+  assert.equal(c([{ kind: "delivery", by: roles.payee, time: 1000, block: 6 }]).state, "review");
+  // The approval's own block: does not.
+  assert.equal(c([{ kind: "delivery", by: roles.payee, time: 1000, block: 5 }]).state, "delivering");
+  // A redelivery in the same second as the request for changes counts.
+  assert.equal(c([
+    { kind: "delivery", by: roles.payee, time: 1000, block: 6 },
+    { kind: "changes", by: roles.payer, time: 1001, block: 7 },
+    { kind: "delivery", by: roles.payee, time: 1001, block: 8 },
+  ]).state, "review");
+});

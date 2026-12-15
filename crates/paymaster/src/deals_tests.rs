@@ -314,21 +314,27 @@ fn the_clock_reads_rounds_in_record_order() {
         path: String::new(), id: format!("ev{block}"), creator: by.into(), grantor: None,
         value: json!({ "kind": kind }), confirmed: true, block: Some(block), time: Some(time),
     };
-    assert_eq!(clock(&d, 100, &[], 110), Clock::Open("approved"));
-    assert_eq!(clock(&d, 100, &[], 111), Clock::Missed);
+    assert_eq!(clock(&d, 100, None, &[], 110), Clock::Open("approved"));
+    assert_eq!(clock(&d, 100, None, &[], 111), Clock::Missed);
     // A delivery at A itself does not count; one at A + deliver_secs does.
-    assert_eq!(clock(&d, 100, &[ev(1, 100, "q", "delivery")], 111), Clock::Missed);
-    assert_eq!(clock(&d, 100, &[ev(1, 110, "q", "delivery")], 115), Clock::Open("delivered"));
-    assert_eq!(clock(&d, 100, &[ev(1, 110, "q", "delivery")], 116), Clock::Accepted("silence"));
+    assert_eq!(clock(&d, 100, None, &[ev(1, 100, "q", "delivery")], 111), Clock::Missed);
+    assert_eq!(clock(&d, 100, None, &[ev(1, 110, "q", "delivery")], 115), Clock::Open("delivered"));
+    assert_eq!(clock(&d, 100, None, &[ev(1, 110, "q", "delivery")], 116), Clock::Accepted("silence"));
     // The payer's delivery is not one; the payee's acknowledgement is not one.
-    assert_eq!(clock(&d, 100, &[ev(1, 105, "p", "delivery")], 111), Clock::Missed);
-    assert_eq!(clock(&d, 100, &[ev(1, 105, "q", "delivery"), ev(2, 106, "q", "acknowledgement")], 108), Clock::Open("delivered"));
+    assert_eq!(clock(&d, 100, None, &[ev(1, 105, "p", "delivery")], 111), Clock::Missed);
+    assert_eq!(clock(&d, 100, None, &[ev(1, 105, "q", "delivery"), ev(2, 106, "q", "acknowledgement")], 108), Clock::Open("delivered"));
     // A dispute stops the clock, even before a delivery; one at or before A does not count.
-    assert_eq!(clock(&d, 100, &[ev(1, 101, "q", "dispute")], 500), Clock::Disputed(101));
-    assert_eq!(clock(&d, 100, &[ev(1, 100, "p", "dispute")], 105), Clock::Open("approved"));
+    assert_eq!(clock(&d, 100, None, &[ev(1, 101, "q", "dispute")], 500), Clock::Disputed(101));
+    assert_eq!(clock(&d, 100, None, &[ev(1, 100, "p", "dispute")], 105), Clock::Open("approved"));
     // A dispute after the deal was accepted comes too late.
-    assert_eq!(clock(&d, 100, &[ev(1, 105, "q", "delivery"), ev(2, 106, "p", "acknowledgement"), ev(3, 107, "p", "dispute")], 108), Clock::Accepted("acknowledged"));
-    assert_eq!(clock(&d, 100, &[ev(1, 105, "q", "delivery"), ev(2, 111, "p", "dispute")], 120), Clock::Accepted("silence"));
+    assert_eq!(clock(&d, 100, None, &[ev(1, 105, "q", "delivery"), ev(2, 106, "p", "acknowledgement"), ev(3, 107, "p", "dispute")], 108), Clock::Accepted("acknowledged"));
+    assert_eq!(clock(&d, 100, None, &[ev(1, 105, "q", "delivery"), ev(2, 111, "p", "dispute")], 120), Clock::Accepted("silence"));
+    // Record order decides "after the approval": a delivery in the approval's
+    // own block-time second counts once it comes later in the record.
+    assert_eq!(clock(&d, 100, Some(5), &[ev(6, 100, "q", "delivery")], 104), Clock::Open("delivered"));
+    assert_eq!(clock(&d, 100, Some(5), &[ev(5, 100, "q", "delivery")], 104), Clock::Open("approved"));
+    // A redelivery in the same second as the request for changes counts too.
+    assert_eq!(clock(&d, 100, Some(5), &[ev(6, 101, "q", "delivery"), ev(7, 102, "p", "changes"), ev(8, 102, "q", "delivery")], 104), Clock::Open("delivered"));
 }
 
 // ---------------------------------------------------------------------------

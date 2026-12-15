@@ -1474,6 +1474,7 @@ export class Agreements {
     const clock = v2 ? dealClock({
       schedule: p.schedule ?? p.terms?.schedule, roles: p.roles,
       approved_at: accepted && e.approved ? e.approved.time : null,
+      approved_block: accepted && e.approved ? e.approved.block ?? null : null,
       evidence: evidence.map((x) => ({ id: x.id, kind: x.payload?.kind, by: x.payload?.by, ok: x.payload?.ok, time: x.time ?? null, block: x.block ?? null })),
       now,
     }) : null;
@@ -1775,7 +1776,7 @@ function notInReview(st) {
  * ended, ended_at }]` with `ended` one of `accepted`, `silence`, `changes`,
  * `disputed`, `missed`.
  */
-export function dealClock({ schedule, roles = {}, approved_at = null, evidence = [], now = null } = {}) {
+export function dealClock({ schedule, roles = {}, approved_at = null, approved_block = null, evidence = [], now = null } = {}) {
   const base = {
     schedule: schedule ?? null, approved_at: Number.isFinite(approved_at) ? approved_at : null, now: Number.isFinite(now) ? now : null,
     rounds: [], round: 0, revisions_used: 0, revisions_left: 0,
@@ -1797,7 +1798,10 @@ export function dealClock({ schedule, roles = {}, approved_at = null, evidence =
   let cur = rounds[0], state = "delivering", counted = 0;
   const end = (how, at, next) => { cur.ended = how; cur.ended_at = at; state = next; };
   for (const e of evs) {
-    if (!(e.time > approved_at)) continue;
+    // After the approval in record order (by time only while it has no place):
+    // an entry in the approval's own block, at the same second, counts.
+    const after = Number.isFinite(approved_block) && Number.isFinite(e.block) ? e.block > approved_block : e.time > approved_at;
+    if (!after) continue;
     // A deadline that passed before this entry decided the round already.
     if (state === "delivering" && e.time > cur.deliver_by) { end("missed", cur.deliver_by, "missed"); break; }
     if (state === "review" && e.time > cur.review_by) { end("silence", cur.review_by, "accepted"); out.accepted = "silence"; out.accepted_at = cur.review_by; break; }
@@ -1807,7 +1811,7 @@ export function dealClock({ schedule, roles = {}, approved_at = null, evidence =
       break;
     }
     if (state === "delivering") {
-      if (e.kind === "delivery" && e.by === roles.payee && e.time > cur.starts_at) {
+      if (e.kind === "delivery" && e.by === roles.payee) {
         Object.assign(cur, { delivery: e.id ?? null, delivered_at: e.time, review_by: e.time + review_secs });
         state = "review";
       }

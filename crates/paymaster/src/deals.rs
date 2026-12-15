@@ -526,8 +526,10 @@ pub enum Clock {
 
 /// The deal's clock (agreement-v2, "The deal's clock"), from approval time
 /// `a`, the parties' confirmed evidence in record order, and the record's
-/// time now.
-pub fn clock(d: &Deal, a: i64, evidence: &[ObjectView], now: i64) -> Clock {
+/// time now. An entry counts when it comes after the approval in record
+/// order (`a_block`; by time only while the approval has no place yet):
+/// a delivery in the approval's own block, at the same second, counts.
+pub fn clock(d: &Deal, a: i64, a_block: Option<u64>, evidence: &[ObjectView], now: i64) -> Clock {
     enum S {
         /// Waiting for the delivery of a round that started at this time.
         Awaiting(i64),
@@ -541,7 +543,11 @@ pub fn clock(d: &Deal, a: i64, evidence: &[ObjectView], now: i64) -> Clock {
     let (mut s, mut counted) = (S::Awaiting(a), 0);
     for o in evidence {
         let Some(t) = o.time else { continue };
-        if t <= a {
+        let before = match (a_block, o.block) {
+            (Some(ab), Some(b)) => b <= ab,
+            _ => t <= a,
+        };
+        if before {
             continue;
         }
         if lapsed(&s, t) {
@@ -550,7 +556,7 @@ pub fn clock(d: &Deal, a: i64, evidence: &[ObjectView], now: i64) -> Clock {
         let by_payer = o.creator == d.payer;
         match (kind(o), &s) {
             ("dispute", _) => return Clock::Disputed(t),
-            ("delivery", S::Awaiting(start)) if o.creator == d.payee && t > *start => s = S::Reviewing(t),
+            ("delivery", S::Awaiting(_)) if o.creator == d.payee => s = S::Reviewing(t),
             ("acknowledgement", S::Reviewing(_)) if by_payer && o.value.get("ok") != Some(&json!(false)) => return Clock::Accepted("acknowledged"),
             ("changes", S::Reviewing(_)) if by_payer && counted < d.max_revisions => {
                 counted += 1;
@@ -568,12 +574,13 @@ pub fn clock(d: &Deal, a: i64, evidence: &[ObjectView], now: i64) -> Clock {
     }
 }
 
-/// The time the deal's clock starts: the `approved` entry's record time once
-/// it is confirmed, else the record's time at the approval.
-async fn approval_time(cx: &Ctx<'_>, d: &Deal) -> i64 {
+/// The time the deal's clock starts and the approval's place in record
+/// order: the `approved` entry's once it is confirmed, else the record's time
+/// at the approval and no place.
+async fn approval_time(cx: &Ctx<'_>, d: &Deal) -> (i64, Option<u64>) {
     match record::read_entry(cx.reader, &d.id, cx.identity, "approved").await {
-        Ok(Some(o)) if confirmed(&o) && cites(&o, &d.id) => o.time.unwrap_or(d.approved_time),
-        _ => d.approved_time,
+        Ok(Some(o)) if confirmed(&o) && cites(&o, &d.id) => (o.time.unwrap_or(d.approved_time), o.block),
+        _ => (d.approved_time, None),
     }
 }
 
@@ -598,7 +605,7 @@ async fn decide(cx: &Ctx<'_>, d: &Deal, now: i64) -> Result<(), Refusal> {
         .into_iter()
         .filter(|o| counts_as_evidence(o, id))
         .collect();
-    let a = approval_time(cx, d).await;
+    let (a, a_block) = approval_time(cx, d).await;
     let set_state = |state: &str, disputed_time: Option<i64>| {
         cx.db
             .with(|c| Ok(c.execute("UPDATE deals SET state=?2, disputed_time=COALESCE(disputed_time, ?3) WHERE id=?1 AND accepted IS NULL AND state<>'ended'", params![id, state, disputed_time])?))
@@ -610,7 +617,7 @@ async fn decide(cx: &Ctx<'_>, d: &Deal, now: i64) -> Result<(), Refusal> {
     }
 
     if d.state != "disputed" {
-        match clock(d, a, &evidence, now) {
+        match clock(d, a, a_block, &evidence, now) {
             Clock::Open(state) => {
                 set_state(state, None)?;
                 return Ok(());
@@ -630,7 +637,13 @@ async fn decide(cx: &Ctx<'_>, d: &Deal, now: i64) -> Result<(), Refusal> {
     // Disputed: the adjudicator the deal currently names decides, by a ruling
     // later in the record's order than the dispute.
     let d = cx.db.with(|c| Ok(get(c, id)?)).map_err(internal)?.ok_or_else(|| refuse("not_found", id.to_string()))?;
-    let dispute = evidence.iter().find(|o| kind(o) == "dispute" && o.time.is_some_and(|t| t > a));
+    let dispute = evidence.iter().find(|o| {
+        kind(o) == "dispute"
+            && match (a_block, o.block) {
+                (Some(ab), Some(b)) => b > ab,
+                _ => o.time.is_some_and(|t| t > a),
+            }
+    });
     let ruling = record::read_entry(cx.reader, id, &d.adjudicator, "ruling").await.map_err(record_unavailable)?
         .filter(|r| confirmed(r) && cites(r, id))
         .filter(|r| dispute.is_some_and(|x| r.block > x.block));

@@ -1440,7 +1440,7 @@ fn walk_clock<'a>(approved: &Obj, p: &Value, evidence: &[&'a Obj], paid: Option<
         let deliver_by = deliver.map_or(i64::MAX, |d| start + d);
         let next = entries.iter().find(|(o, t, kind, by)| {
             o.block > start_block
-                && ((kind == "delivery" && *by == payee && *t > start && *t <= deliver_by) || counts_as_dispute(o, kind, *t, deliver_by))
+                && ((kind == "delivery" && *by == payee && *t <= deliver_by) || counts_as_dispute(o, kind, *t, deliver_by))
         });
         let Some((delivery, t, kind, _)) = next else {
             if passed(deliver_by) {

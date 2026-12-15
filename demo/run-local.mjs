@@ -355,7 +355,7 @@ async function main() {
   assert.equal(s1.evidence.kind, "acknowledgement");
   assert.equal(s1.evidence.ok, true);
   const paid1 = await entry(PAYMASTER, p1.id, "paid", bob.sdk);
-  assert.deepEqual(paid1.value, { v: 2, id: p1.id, accepted: "acknowledged", late: false });
+  assert.deepEqual(paid1.value, { v: 2, id: p1.id, accepted: "acknowledged", late: false, value_band: "10-100", currency: "USD" });
   assert.equal((await stateOf(p1.id)).state, "paid");
   assert.equal(await balance(bob), "60.00", "bob got the price (no card fee on test credit)");
   assert.equal(await balance(alice), "49.00", "alice paid 50 + 0.50 + 0.50; no ruling, so no adjudicator fee");
@@ -424,7 +424,7 @@ async function main() {
   assert.deepEqual(seen, { v: 2, id: p2.id, outcome: "split", considered: rulingObj.value.considered, commitment: rulingObj.value.sealed.commitment, unsealed: false, why: "not_a_party" }, "a non-party reads only the public part");
   // The judge told the paymaster to look; the paymaster charges the ruled share.
   const paid2 = await entry(PAYMASTER, p2.id, "paid", bob.sdk);
-  assert.deepEqual(paid2.value, { v: 2, id: p2.id, accepted: "ruled", late: false });
+  assert.deepEqual(paid2.value, { v: 2, id: p2.id, accepted: "ruled", late: false, value_band: "10-100", currency: "USD" });
   assert.equal((await stateOf(p2.id)).state, "paid");
   assert.equal(daemon.get(`/u/${JUDGE}/attestations/${ALICE_AGENT}/`, "agreement:ruled")?.creator, JUDGE, "attestation on the agent that was a party");
   assert.equal(await balance(bob), "90.00", "bob: 60 + 30 (the ruled share of the price)");
@@ -453,7 +453,7 @@ async function main() {
     const c = await getJson(`${indexOrigin}/v1/reputation?subject=${encodeURIComponent(BOB_AGENT)}`);
     return c.counts?.counted === 2 && c.inputs?.agreements?.some((i) => i.outcome?.startsWith("ruled")) ? c : null;
   }, { tries: 60, ms: 500 });
-  assert.equal(rep.formula, "browserid-pay-reputation-v2");
+  assert.equal(rep.formula, "browserid-pay-reputation-v3");
   assert.equal(rep.grantor, BOB, "the person behind bob's agent, read from the record");
   assert.equal(rep.n_counterparty_accounts, 1, "alice's account is the only counterparty account");
   assert.ok(rep.score > 0 && rep.score <= 100, `score ${rep.score}`);
