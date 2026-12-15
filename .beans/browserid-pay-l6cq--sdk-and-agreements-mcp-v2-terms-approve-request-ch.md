@@ -10,5 +10,5 @@ parent: browserid-pay-9d53
 
 - [x] propose/accept v2 (payment, schedule)
 - [x] approve via manager, changes, acknowledgement, state reading
-- [ ] MCP tools and guide text
+- [x] MCP tools and guide text
 - [ ] demo + release-check updated
