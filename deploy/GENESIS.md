@@ -211,6 +211,30 @@ container because the tool's HTTP client cannot negotiate the hobby host's
 post-quantum TLS. The custodians grant is still there, unused. On any future
 genesis of 506, check this layer against `policy-fragment`.
 
+### 2026-12-15: one place per writer under /agreements/ on 506
+
+506 still carried the 530-era wide grant `create /agreements/**` and the
+proposal floor at `/agreements/*/`, not this layer's `create
+/agreements/*/$user/**` and floor at `/agreements/*/*/`. So any writer could
+create in another party's place, and take a first-write-wins slot such as a
+paymaster's `paid` or a judge's `ruling` (found by a probe, bean
+browserid-pay-megy). Appending the narrow grant cannot fix that: grants add
+up, so the wide one has to go. `mingo add-policy-layer` now takes a `retire`
+list (exact JSON) for exactly this; the layer applied was
+
+```
+{ "grants": [ <create /agreements/*/$user/**> ],
+  "restrictions": [ <proposal floor at /agreements/*/*/> ],
+  "retire": { "grants": [ <create /agreements/**> ],
+              "restrictions": [ <proposal floor at /agreements/*/> ] } }
+```
+
+signed by the v2 sys key (`--sys-key-file ~/secure-backup/mingo-sys-v2.key`,
+`HOME=~/secure-backup/v2-keyring`), with `--daemon` pointed at a local HTTP
+relay to da.sandmill.org instead of an SSH tunnel. Squat probe refused ("No
+matching grant"); a write in the writer's own place accepted. The probe
+objects were removed with `mingo delete-object`.
+
 ### Redeploying after a repoint — one consent each
 
 Changing the repo changes the **warrant audience**, and a stored credential for
