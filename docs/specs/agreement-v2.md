@@ -104,7 +104,7 @@ What happens next:
 The paymaster's own timer walks its open v2 deals and applies these rules
 when a deadline passes; a `look` applies them at once. Nobody writes an
 entry for a missed delivery or for silence: the paymaster's `paid` entry
-says how the deal was accepted, and an indexer reads a miss from the record.
+says how the deal was accepted (and its value band, read by indexers), and an indexer reads a miss from the record.
 
 **A held deal must fit its hold.** The longest a deal can run is
 `(deliver_secs + review_secs) × (1 + max_revisions)`. Approval is refused
@@ -125,7 +125,7 @@ manager checks the same before asking.
 | ID | Payload | When |
 |---|---|---|
 | `approved` | `{ v: 2, id, held, hold_expires_at? }` | approval; `hold_expires_at` on the record's clock when `held` |
-| `paid` | `{ v: 2, id, accepted: "acknowledged" \| "silence" \| "ruled", late }` | the charge succeeded. `late` is true when a `failed` came first |
+| `paid` | `{ v: 2, id, accepted: "acknowledged" \| "silence" \| "ruled", late, value_band, currency }` | the charge succeeded. `late` is true when a `failed` came first |
 | `failed` | `{ v: 2, id }` | the first failed charge |
 | `unpaid` | `{ v: 2, id, debtor, creditor, value_band, currency, ruled }` | the grace period (7 days after `failed`) ended unpaid. `debtor` and `creditor` are the people (accounts), `ruled` is true when a ruling set the amount. The debt object: it names its creditor so that a later entry could transfer it |
 | `settled` | `{ v: 2, id }` | a debt was paid. Always after `unpaid` and `paid` |
