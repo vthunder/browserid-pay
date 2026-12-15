@@ -12,12 +12,10 @@ pub struct Config {
     pub database_path: String,
     /// Bearer token for the admin API (test credit). Empty disables it.
     pub admin_token: String,
-    /// Broker origin serving `include.js` for the ledger UI's sign-in.
+    /// Broker the paymaster provisions its own identity at.
     pub broker: String,
     /// Fallback IdPs this paymaster accepts (spec §8.1).
     pub accepted_fallbacks: Vec<String>,
-    /// HMAC key for the session cookie.
-    pub session_secret: String,
     /// Dev mode: pinned-issuer verification (`PAY_TRUST_ISSUER=domain=key`)
     /// with no status checks, and private status hosts allowed. Never in
     /// production.
@@ -42,24 +40,30 @@ pub struct Config {
     pub daemon: String,
     /// Repo selector passed to the daemon (defaults to the chain audience).
     pub repo: String,
-    /// Where the account page links an agreement's public record.
-    pub index_origin: String,
     /// How long the named adjudicator has to rule after a dispute before both
     /// parties may name another, in seconds on the record's clock. Published
     /// in the listing. Keep it longer than an adjudicator's own window for
     /// the other party to answer, or the parties could replace it at the
     /// moment it first becomes able to rule.
     pub ruling_window_secs: i64,
-    /// Who may show the setup page in a frame: the sources for the page's
-    /// `Content-Security-Policy: frame-ancestors`, space-separated.
-    pub frame_ancestors: String,
-    /// Offer test credit as a funding source: the signed-in account may credit
-    /// itself from the page. Off in a deployment with a real rail.
+    /// Offer test credit as a funding source: a manager holding `pay:fund`
+    /// may add it. Off in a deployment with a real rail.
     pub test_credit: bool,
     /// Most one request may add, in minor units.
     pub test_credit_max_minor: i64,
     /// Balance ceiling for self-credit, in minor units.
     pub test_credit_ceiling_minor: i64,
+    /// How long a hold lasts, in seconds (`holds.secs` in the listing). 0:
+    /// this paymaster places no holds.
+    pub hold_secs: i64,
+    /// The card fee, taken from what a payee receives: a fixed amount
+    /// (decimal string) plus basis points of the price charged. Both 0 on
+    /// test credit.
+    pub card_fee_fixed: String,
+    pub card_fee_bps: i64,
+    /// `deal_limit.base` (decimal string): the largest price approved for a
+    /// person with no deals yet, raised by as much for each deal done.
+    pub deal_limit_base: String,
 }
 
 impl Config {
@@ -75,14 +79,6 @@ impl Config {
                 Some((d.to_string(), k.to_string()))
             })
             .collect();
-        let session_secret = env::var("PAY_SESSION_SECRET").unwrap_or_else(|_| {
-            if !dev {
-                tracing::warn!("PAY_SESSION_SECRET unset: sessions will not survive a restart");
-            }
-            let mut buf = [0u8; 32];
-            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut buf);
-            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, buf)
-        });
         Self {
             port,
             origin: get("PAY_ORIGIN", &format!("http://localhost:{port}")),
@@ -94,7 +90,6 @@ impl Config {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
-            session_secret,
             dev,
             trust_issuers,
             currency: get("PAY_CURRENCY", "USD"),
@@ -105,22 +100,19 @@ impl Config {
             name: get("PAY_NAME", "Paymaster"),
             daemon: get("DAEMON", "https://da.sandmill.org"),
             repo: env::var("REPO").unwrap_or_else(|_| get("PAY_CHAIN_AUDIENCE", chain::DEFAULT_REPO)),
-            index_origin: get("PAY_INDEX_ORIGIN", "https://index.dsp.fyi"),
             ruling_window_secs: get("PAY_RULING_WINDOW_SECS", "21600").parse().expect("PAY_RULING_WINDOW_SECS"),
-            frame_ancestors: {
-                let v = get("PAYMASTER_FRAME_ANCESTORS", "");
-                // One header value: nothing that could end the directive or the header.
-                let v = v.split_whitespace().filter(|s| !s.contains([';', ','])).collect::<Vec<_>>().join(" ");
-                if v.is_empty() { "'none'".into() } else { v }
-            },
             test_credit: !matches!(get("PAY_TEST_CREDIT", "1").as_str(), "0" | "false" | "no"),
             test_credit_max_minor: money_minor(&get("PAY_TEST_CREDIT_MAX", "500.00"), 50_000),
             test_credit_ceiling_minor: money_minor(&get("PAY_TEST_CREDIT_CEILING", "1000.00"), 100_000),
+            hold_secs: get("PAY_HOLD_SECS", "604800").parse().expect("PAY_HOLD_SECS"),
+            card_fee_fixed: get("PAY_CARD_FEE_FIXED", "0.00"),
+            card_fee_bps: get("PAY_CARD_FEE_BPS", "0").parse().expect("PAY_CARD_FEE_BPS"),
+            deal_limit_base: get("PAY_DEAL_LIMIT_BASE", "100.00"),
         }
     }
 }
 
 /// A decimal-string money setting in minor units, falling back when malformed.
-fn money_minor(v: &str, fallback: i64) -> i64 {
+pub fn money_minor(v: &str, fallback: i64) -> i64 {
     browserid_core::device::parse_money_minor(v).map(|m| m as i64).unwrap_or(fallback)
 }

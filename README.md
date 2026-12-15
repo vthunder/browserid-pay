@@ -70,17 +70,15 @@ entry with a `cap` parameter — the budget the human signed.
 | route | who | what |
 |---|---|---|
 | `POST /api/pay` | the agent | `{ presentation, amount, currency, payee, memo? }` → `{ receipt }`; errors `no_grant`, `cap_exceeded` (+`remaining`), `revoked`, `insufficient_funds`, `verification_failed`, `unsupported_currency` |
-| `POST /api/login` / `GET /api/me` / `POST /api/logout` | the human (browser) | account page session. `/api/me` → `{ email, currency, balance, ledger[] (every balance change, newest first, with `balance_after`), can_pay, can_be_paid, agents[] (direct-payment grants I signed grouped by the agent holding them, each with spent / remaining), agreements[] (state committed / disputed / settled, my role, both agents, the manager, price + fees + contribution, `money` moved, a link to the public record), receipts[] }` |
-| `POST /api/deposit` | the human (browser) | `{ amount }` — self-serve test credit for the signed-in account; gated by `PAY_TEST_CREDIT`, capped per request and by a per-account ceiling, one a minute. Writes the same `credit` row as the admin route. Funding sources are described in `GET /api/me` → `funding` (see the design brief's Funding section) |
 | `POST /admin/credit` | admin (`Authorization: Bearer $ADMIN_TOKEN`) | `{ identity, amount, memo? }` — test credit until a real rail lands |
-| `GET /.well-known/paymaster` | anyone | the paymaster's listing, the same document it posts at `/providers/paymasters/<identity>/listing`: `{ v, identity, origin, fee: { amount, currency }, currencies, ruling_window_secs, sealing_key, sealing_scheme, conformance: "browserid-pay-paymaster-v2" }`. `sealing_key` is the key an adjudicator seals this paymaster's copy of a ruling to (generated on first start into `$PAY_DATA_DIR/paymaster-seal-key.json`; one current key). Use a paymaster only when the listing and this document agree on `identity` and `origin` |
-| `POST /api/accounts/setup` | a manager holding the person's `pay:setup`, or the account signed in as itself | `{ presentation }` → `{ setup_url, expires_in }`: a link to the account's setup page, good once, for ten minutes |
-| `GET /setup?t=` · `POST /setup?t=` | the person (browser, usually in the manager's frame) | the setup page and its form (`pay=on`, `payout=on`): records whether the account pays and whether it can be paid. Sent with `Content-Security-Policy: frame-ancestors $PAYMASTER_FRAME_ANCESTORS` |
-| `POST /api/accounts/status` | the same callers, or a manager holding `pay:commit` | `{ presentation }` → `{ can_pay, can_be_paid, ceiling: { amount, currency, window, used } \| null }` |
-| `POST /api/commit` | the person's manager, under `pay:commit` with a `cap` (the ceiling) | `{ presentation, agreement, terms: { money, rest_hash } }` → `{ state: "committed" }`. Everything but the grant is read from the record. Refusals `{ error, detail }`, checked in this order: `no_grant`, `no_contract`, `wrong_paymaster`, `not_your_agent`, `payee_not_set_up` / `adjudicator_not_set_up` / `recipient_not_set_up`, `terms_mismatch` / `fee_too_low` / `unsupported_currency`, `over_ceiling`, `payment_failed`. A repeat for the same agreement returns the first answer and charges nothing. Writes `committed` under `/agreements/<id>/<paymaster>/` |
-| `POST /api/agreements/<id>/look` | anyone (no body, no sign-in) | reads that agreement on the record and acts on confirmed entries: the payer's acknowledgement, a party's dispute, the current adjudicator's ruling after a dispute, both parties naming another adjudicator once the ruling window has passed → `{ state }` (`committed` / `disputed` / `settled`). A ruling's amounts are sealed: the paymaster opens its copy and checks it against the commitment and the public outcome; one it cannot carry out moves nothing and the answer carries `refused` (`ruling_unreadable` / `ruling_commitment_mismatch` / `ruling_contradiction` / `ruling_does_not_add_up`); `404` for an id it has committed nothing to. Writes `settled` and the settlement attestations |
+| `GET /.well-known/paymaster` | anyone | the paymaster's listing, the same document it posts at `/providers/paymasters/<identity>/listing`: `{ v, identity, origin, fee: { amount, currency }, currencies, ruling_window_secs, sealing_key, sealing_scheme, conformance: "browserid-pay-paymaster-v3", holds?: { secs }, card_fee: { fixed, bps }, deal_limit: { base } }` (`holds` only when it places holds; `PAY_HOLD_SECS`, default 604800, 0 for none). `sealing_key` is the key an adjudicator seals this paymaster's copy of a ruling to (generated on first start into `$PAY_DATA_DIR/paymaster-seal-key.json`; one current key). Use a paymaster only when the listing and this document agree on `identity` and `origin` |
+| `POST /api/accounts/status` | a manager holding the person's `pay:read` or `pay:charge`, or the account signed in as itself | `{ presentation }` → `{ balance (only with pay:read or as itself, else null), currency, can_pay, needs: [{ kind: add_funds \| debt, detail, amount?, agreement?, deadline? }], ceiling: { amount, currency, window, used, resets_at } \| null }` (agreement-v2) |
+| `POST /api/accounts/fund` | a manager holding the person's `pay:fund` | `{ presentation, amount }` → `{ balance }`: test credit (`PAY_TEST_CREDIT`), capped per request and per account, one a minute; retries the account's failed charges at once |
+| `POST /api/approve` | the person's manager, under `pay:charge` with a `cap` | agreement-v2 approval: `{ presentation, agreement, terms: { money, rest_hash } }` → `{ state: "approved", held, hold_expires_at? }`; checks 1–10 of `docs/specs/agreement-v2.md`. Writes `approved`; the deal is charged at completion (`paid` / `failed` / `unpaid` / `settled` / `refunded`) by a look or the paymaster's one-minute timer |
+| `POST /api/commit` | — | retired: `410 escrow_retired`. Escrow agreements already committed keep settling by look and by the abandonment sweep |
+| `POST /api/agreements/<id>/look` | anyone (no body, no sign-in) | reads that agreement on the record and acts on confirmed entries: the payer's acknowledgement, a party's dispute, the current adjudicator's ruling after a dispute, both parties naming another adjudicator once the ruling window has passed → `{ state }` (v1: `committed` / `disputed` / `settled`; v2: the deal's clock, agreement-v2 states). A ruling's amounts are sealed: the paymaster opens its copy and checks it against the commitment and the public outcome; one it cannot carry out moves nothing and the answer carries `refused` (`ruling_unreadable` / `ruling_commitment_mismatch` / `ruling_contradiction` / `ruling_does_not_add_up`); `404` for an id it has committed nothing to. Writes `settled` and the settlement attestations |
 | `GET /api/agreements/<id>` | anyone | `{ id, state, outcome, refused? }` (`outcome`: `acknowledged` / `ruled` / `abandoned`, or null; never an amount. `refused`: why a ruling on the record is not being carried out) |
-| `POST /admin/account` | admin (`Authorization: Bearer $ADMIN_TOKEN`) | `{ account, can_pay?, can_be_paid? }` → `{ account, can_pay, can_be_paid }`: set up an account the operator runs (the contribution fund), or turn a choice off |
+| `POST /admin/account` | admin (`Authorization: Bearer $ADMIN_TOKEN`) | `{ account, can_pay?, can_be_paid? }` → `{ account, can_pay, can_be_paid }`: the agreement-v1 choices, still read by escrow agreements not yet settled |
 | `GET /healthz` | anyone | liveness |
 
 Rails: `transfer` (internal move to another account here). x402 and cards
@@ -88,15 +86,15 @@ are later rails behind the same cap check (`docs/plans/2026-09-11-…`).
 
 Config (env): `PAY_ORIGIN`, `PAY_PORT`, `DATABASE_PATH`, `ADMIN_TOKEN`,
 `BROKER`, `PAY_ACCEPTED_FALLBACKS` (default `browserid.me`), `PAY_CURRENCY`
-(default `USD`), `PAY_SESSION_SECRET`, `PAY_DATA_DIR` (identity credential),
+(default `USD`), `PAY_DATA_DIR` (identity credential),
 `PAY_CHAIN_AUDIENCE`, `PAY_HANDLE` (default `paymaster`), `PAY_NAME` (default `Paymaster`, the name in the listing), `PAY_FEE` (default
 `0.50`; a commit whose terms pay less is refused `fee_too_low`), `PAY_RULING_WINDOW_SECS`
-(default `21600`; listed as `ruling_window_secs`), `PAYMASTER_FRAME_ANCESTORS`
-(space-separated sources that may frame the setup page; default `'none'`),
-`PAY_INDEX_ORIGIN`, `DAEMON`, `REPO`, `PAY_TEST_CREDIT` (default on — self-serve
-funding; off removes the button and `POST /api/deposit`),
-`PAY_TEST_CREDIT_MAX` (default `500.00`), `PAY_TEST_CREDIT_CEILING`
-(default `1000.00`); dev only: `PAY_DEV=1`,
+(default `21600`; listed as `ruling_window_secs`),
+`DAEMON`, `REPO`, `PAY_TEST_CREDIT` (default on: `POST /api/accounts/fund`;
+off refuses it), `PAY_TEST_CREDIT_MAX` (default `500.00`),
+`PAY_TEST_CREDIT_CEILING` (default `1000.00`), `PAY_HOLD_SECS` (default
+`604800`; 0: no holds), `PAY_CARD_FEE_FIXED` (default `0.00`),
+`PAY_CARD_FEE_BPS` (default `0`), `PAY_DEAL_LIMIT_BASE` (default `100.00`); dev only: `PAY_DEV=1`,
 `PAY_TRUST_ISSUER=domain=base64key[,…]` (pinned issuers, no status checks),
 `PAY_SUBMIT_URL` (stub daemon), `PAY_PROVISION=1` (provision even in dev).
 

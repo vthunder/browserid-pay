@@ -2,8 +2,10 @@
 //!
 //! A person's grant to their manager is an ordinary warrant: grantor = the
 //! person, grantee = the manager, audience = this paymaster's origin. Its
-//! scopes are `pay:setup` and `pay:commit` with a `cap` (the ceiling). The
-//! account is then the grantor. A service that is paid in its own name (an
+//! scopes are `pay:charge` with a `cap` (the backstop ceiling), `pay:read` and
+//! `pay:fund` (agreement-v2). `pay:setup` and `pay:commit` are retired: they
+//! still make the grantor the account, so nothing reads them as a sign-in,
+//! but no route accepts them. The account is then the grantor. A service that is paid in its own name (an
 //! adjudicator, a contribution recipient) signs in as itself: a presentation
 //! with no `pay:` scope whose grant is its own, or one carrying `login` (a
 //! service provisioned at a broker holds grants its operator approved, so the
@@ -16,6 +18,9 @@ use serde::Serialize;
 
 pub const SETUP_SCOPE: &str = "pay:setup";
 pub const COMMIT_SCOPE: &str = "pay:commit";
+pub const CHARGE_SCOPE: &str = "pay:charge";
+pub const READ_SCOPE: &str = "pay:read";
+pub const FUND_SCOPE: &str = "pay:fund";
 pub const LOGIN_SCOPE: &str = "login";
 
 /// A refusal: `{ error, detail }`. The code is the contract; the detail is
@@ -31,7 +36,7 @@ pub fn refuse(error: &'static str, detail: impl Into<String>) -> Refusal {
     Refusal { error, detail: Some(detail.into()) }
 }
 
-/// The ceiling a `pay:commit` scope carries.
+/// The ceiling a capped scope (`pay:charge`, or v1's `pay:commit`) carries.
 #[derive(Debug, Clone)]
 pub struct Ceiling {
     pub cap_minor: i64,
@@ -135,16 +140,16 @@ impl Caller {
         })
     }
 
-    /// The ceiling on the presented `pay:commit` scope. `Ok(None)` when the
-    /// grant has no such scope; an error when it has one this paymaster will
-    /// not honour (no cap, or a cap it cannot read). An uncapped budget is
-    /// never what a consent screen said.
-    pub fn ceiling(&self) -> Result<Option<Ceiling>, String> {
+    /// The ceiling on the presented `scope` (`pay:charge`). `Ok(None)` when
+    /// the grant has no such scope; an error when it has one this paymaster
+    /// will not honour (no cap, or a cap it cannot read). An uncapped budget
+    /// is never what a consent screen said.
+    pub fn ceiling(&self, scope: &str) -> Result<Option<Ceiling>, String> {
         for e in &self.scopes {
             match e {
-                ScopeEntry::Bare(s) if s == COMMIT_SCOPE => return Err("pay:commit without a cap".into()),
-                ScopeEntry::Parameterized(p) if p.scope == COMMIT_SCOPE => {
-                    let cap = p.cap.as_ref().ok_or("pay:commit without a cap")?;
+                ScopeEntry::Bare(s) if s == scope => return Err(format!("{scope} without a cap")),
+                ScopeEntry::Parameterized(p) if p.scope == scope => {
+                    let cap = p.cap.as_ref().ok_or_else(|| format!("{scope} without a cap"))?;
                     let cap_minor = cap.amount_minor().ok_or("malformed cap amount")? as i64;
                     let window_secs = cap.window_secs().map_err(|_| "malformed cap window")?.map(|w| w as i64);
                     return Ok(Some(Ceiling { cap_minor, currency: cap.currency.clone(), window: cap.window.clone(), period: Period::of(cap.window.as_deref(), window_secs) }));
@@ -185,7 +190,7 @@ pub fn resolve_managed(agent: String, scopes: Vec<ScopeEntry>) -> Result<Caller,
 /// Decide whose account a verified presentation speaks for.
 pub fn resolve(grantor: String, grantee: String, scopes: Vec<ScopeEntry>) -> Caller {
     let mut c = Caller { account: grantor.clone(), actor: grantee.clone(), scopes, itself: false };
-    let for_grantor = c.has(SETUP_SCOPE) || c.has(COMMIT_SCOPE);
+    let for_grantor = [SETUP_SCOPE, COMMIT_SCOPE, CHARGE_SCOPE, READ_SCOPE, FUND_SCOPE].iter().any(|s| c.has(s));
     if !for_grantor && (grantor == grantee || c.has(LOGIN_SCOPE)) {
         c.account = grantee;
         c.itself = true;
