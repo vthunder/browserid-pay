@@ -63,9 +63,9 @@ export class DemoAgent {
 
   /**
    * What a person approves on the manager's first screen, ONE card:
-   * - at the paymaster: `pay:setup`, and `pay:commit` up to `cap`
-   *   (`{ amount, currency, window }`), the ceiling. The manager keeps this
-   *   one to itself.
+   * - at the paymaster: `pay:charge` up to `cap` (`{ amount, currency,
+   *   window }`), the ceiling; `pay:read`; and `pay:fund` (test credit).
+   *   The manager keeps this one to itself.
    * - at each audience in `pass` (`{ audience: scopes }`: the record, the
    *   relay): `manage:agents` and the scopes the manager may pass on to this
    *   person's agents.
@@ -77,7 +77,7 @@ export class DemoAgent {
       const g = await postJson(`${this.idp}/demo/grant`, { grantor: this.human, grantee: manager.email, audience, scopes, holder: manager.holder });
       return { audience, scopes, grantee: manager.email, pair: g.pair };
     };
-    const card = [await sign(paymasterOrigin, ["pay:setup", { scope: "pay:commit", cap }])];
+    const card = [await sign(paymasterOrigin, [{ scope: "pay:charge", cap }, "pay:read", "pay:fund"])];
     for (const [audience, scopes] of Object.entries(pass)) card.push(await sign(audience, ["manage:agents", ...scopes]));
     this.asked.push(...card.map(({ pair, ...shown }) => shown));
     this.cards.push(card.map(({ pair, ...shown }) => shown));
