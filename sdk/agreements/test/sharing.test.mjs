@@ -4,7 +4,7 @@ import { fakeWorld } from "./fakes.mjs";
 
 const TERMS = {
   title: "Summarize 10 papers",
-  obligations: [{ by: "bob@y.test", what: "deliver summaries", deadline_at: 1_900_000_000 }],
+  obligations: [{ by: "bob@y.test", what: "deliver summaries" }],
   price: { amount: "50.00", currency: "USD" },
 };
 
@@ -77,6 +77,7 @@ test("the setting is asked once per deal, and both sides of a dispute go to the 
     await signedIn(w);
     const p = await w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test" });
     await w.bob.sdk.accept(p.id, p.terms);
+    await w.alice.sdk.approve(p.id); // a dispute counts once the deal is approved
     await w.bob.sdk.deliver(p.id, { content: "five summaries" });
     const asked = () => w.manager.sharing.asked;
     const before = asked();

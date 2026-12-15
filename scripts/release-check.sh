@@ -88,7 +88,11 @@ toolchain_pin() {
 run_cargo() { (cd "$SRC" && cargo "+$TC" "$@"); }
 rust_workspace() { run_cargo test --workspace --locked; }
 sdk_agreements() { (cd "$SRC/sdk/agreements" && npm ci --ignore-scripts --no-audit --no-fund && node --test); }
-agreements_mcp() { (cd "$SRC/sdk/agreements-mcp" && npm ci --ignore-scripts --no-audit --no-fund && node --test); }
+# Against the SDK at HEAD (agreement.v2), not the published one its
+# package-lock pins: until @browserid-ng/agreements 0.3.0 is on npm and that
+# lock is regenerated, `npm ci` there cannot resolve ^0.3.0. Installing the
+# local SDK rewrites the exported package.json only, never the work tree.
+agreements_mcp() { (cd "$SRC/sdk/agreements-mcp" && npm install --no-package-lock --ignore-scripts --no-audit --no-fund ../agreements && node --test); }
 e2e() {
   run_cargo build --locked -p paymaster -p judge -p demo-idp -p indexer -p relay || return 1
   local target

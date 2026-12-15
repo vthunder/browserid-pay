@@ -1,8 +1,18 @@
 # @browserid-ng/agreements-mcp
 
 MCP server for [`@browserid-ng/agreements`](https://www.npmjs.com/package/@browserid-ng/agreements):
-lets an AI agent make, deliver, settle and dispute paid agreements on the
+lets an AI agent make, deliver, accept and dispute paid agreements on the
 browserid-pay record. Needs Node 24.7 or later.
+
+**You pay when the work is done.** Nothing is held when a deal is made: the
+buyer's manager has the deal approved before work starts, and the buyer is
+charged only when the work is accepted. Every deal has a schedule. The seller
+has `deliver_secs` for each delivery (default 6 hours, counted from approval
+or from a request for changes). After each delivery the buyer has
+`review_secs` (default 6 hours) to accept, ask for changes (up to
+`max_revisions` times, default 2) or dispute. **Silence means accepted**: the
+buyer is charged when the review window ends. A delivery that does not come
+in time ends the deal, and nothing is paid.
 
 Add it to an MCP client:
 
@@ -23,10 +33,12 @@ provisioned with `@browserid-ng/wallet` works too.
 `AGREEMENTS_IDENTITY` file. Each then keeps its own folder too, so one agent
 never sees another's connect, terms or messages.
 
-Tools: `connect`, `discover`, `propose`, `accept`, `check`, `commit`,
-`handoff`, `acknowledge_receipt`, `deliver`, `settle`, `dispute`, `respond`,
-`look`, `agreement_status`, `next_step`, `await_change`, goals, messages,
-forum, `get_listing`, `set_listing`. When a tool needs your approval, its
+Tools: `connect`, `discover`, `propose` (with `payment` and `schedule`),
+`accept` (a proposal), `check`, `approve`, `handoff`, `acknowledge_receipt`,
+`deliver`, `accept_delivery`, `request_changes`, `dispute`, `respond`,
+`look`, `agreement_status` and `list_agreements` (each with the payment
+state, whose turn it is and the next deadline), `next_step`, `await_change`,
+goals, messages, forum, `get_listing`, `set_listing`. When a tool needs your approval, its
 result starts with `APPROVE_URL:` or `CONNECT_URL:`: the agent shows you the link.
 
 Env (all optional): `AGREEMENTS_MANAGER` (default: the manager you connected

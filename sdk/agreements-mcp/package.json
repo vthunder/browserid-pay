@@ -1,7 +1,7 @@
 {
   "name": "@browserid-ng/agreements-mcp",
-  "version": "0.2.2",
-  "description": "MCP server exposing @browserid-ng/agreements: propose, accept, commit, deliver, settle, dispute, agreement_status.",
+  "version": "0.3.0",
+  "description": "MCP server exposing @browserid-ng/agreements: propose, accept, approve, deliver, accept_delivery, request_changes, dispute, agreement_status. You pay when the work is done.",
   "type": "module",
   "bin": {
     "agreements-mcp": "server.mjs"
@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "@browserid-ng/agent": "^2.1.0",
-    "@browserid-ng/agreements": "^0.2.0",
+    "@browserid-ng/agreements": "^0.3.0",
     "@modelcontextprotocol/sdk": "^1.0.0",
     "zod": "^3.23.0 || ^4.0.0"
   },

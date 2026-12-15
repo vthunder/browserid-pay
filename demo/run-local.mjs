@@ -9,11 +9,15 @@
 // the relay that it may pass on (`manage:agents`). The manager registers each
 // person's agent at the person's registry (demo-idp) and hands it its managed
 // grants; from then on the agents act on chains of seven objects. Then:
-//   contract 1: propose → accept → commit → handoff → receipt → deliver →
-//               acknowledge → the paymaster settles
-//   contract 2: … → deliver → dispute → material → opened → response →
-//               ruling (split 30/20) → the paymaster settles as ruled
-//   contract 3: the limits. One commit allowed under the manager's
+// agreement.v2: the buyer pays when the work is done. Approval charges
+// nothing; the paymaster charges on acceptance (or silence, or a ruling).
+//   contract 1: propose → accept → approve → handoff → receipt → deliver →
+//               request changes → deliver again → accept the delivery →
+//               the paymaster charges alice and pays bob (`paid`)
+//   contract 2: … → deliver → dispute (the clock stops) → material → opened
+//               → response → ruling (split 30/20) → the paymaster charges
+//               the ruled share
+//   contract 3: the limits. One approval allowed under the manager's
 //               minimum-reputation limit, one refused by it, and one refused
 //               by the paymaster's ceiling.
 //   contract 4: cutting off. Bob revokes his agent at his registry; its next
@@ -39,7 +43,7 @@ const BIN = (name) => join(TARGET, "debug", name);
 const PORTS = { idp: 3900, pay: 3300, judge: 3400, index: 3500, manager: 3600, relay: 3700 };
 const REPO = "sbo+raw://avail:turing:506/";
 // People (accounts at the paymaster) and their agents (the parties on the record).
-const ALICE = "alice@x.test", BOB = "bob@y.test", JUDGE = "judge@dsp.test", ESCROW = "paymaster@dsp.test", FUND = "fund@dsp.test", MANAGER = "manager@dsp.test";
+const ALICE = "alice@x.test", BOB = "bob@y.test", JUDGE = "judge@dsp.test", PAYMASTER = "paymaster@dsp.test", FUND = "fund@dsp.test", MANAGER = "manager@dsp.test";
 const ALICE_AGENT = "alice+agent@x.test", BOB_AGENT = "bob+agent@y.test";
 const RESPONSE_WINDOW_SECS = 300;
 
@@ -100,16 +104,16 @@ async function main() {
   const admin = { authorization: "Bearer demo" };
 
   // The paymaster's record identity: what an approval at the broker would have
-  // produced. It writes `committed` and `settled` under it.
-  const ec = await postJson(`${idp.origin}/demo/credential`, { identity: ESCROW });
+  // produced. It writes `approved` and `paid` under it.
+  const ec = await postJson(`${idp.origin}/demo/credential`, { identity: PAYMASTER });
   const escrowChainGrant = await postJson(`${idp.origin}/demo/grant`, {
-    grantor: ESCROW, grantee: ESCROW, audience: REPO, holder: ec.holder,
-    scopes: ["action:post", "path:/agreements/**", "path:/providers/paymasters/**", `path:/${ESCROW}/**`],
+    grantor: PAYMASTER, grantee: PAYMASTER, audience: REPO, holder: ec.holder,
+    scopes: ["action:post", "path:/agreements/**", "path:/providers/paymasters/**", `path:/${PAYMASTER}/**`],
   });
   const payDir = join(tmp, "pay");
   mkdirSync(payDir, { recursive: true });
   writeFileSync(join(payDir, "paymaster-credential.json"), JSON.stringify({
-    credential: { device_key: ec.device_key, agent_device_cert: ec.agent_device_cert, idp: ec.idp, identity: ESCROW },
+    credential: { device_key: ec.device_key, agent_device_cert: ec.agent_device_cert, idp: ec.idp, identity: PAYMASTER },
     grants: [{ audience: REPO, warrant: escrowChainGrant.warrant, config_cert: escrowChainGrant.config_cert }],
   }));
 
@@ -117,32 +121,32 @@ async function main() {
     PAY_DATA_DIR: payDir,
     PAY_DEV: "1", PAY_PORT: String(PORTS.pay), PAY_ORIGIN: payOrigin, PAY_TRUST_ISSUER: trust, PAY_ACCEPTED_FALLBACKS: idp.domain,
     ADMIN_TOKEN: "demo", DATABASE_PATH: join(tmp, "paymaster.db"), BROKER: idp.origin, PAY_SESSION_SECRET: "demo",
-    // The paymaster READS the record: it checks a commit against the proposal
-    // and acceptance there, and settles from the entries it finds when told to
-    // look. Without this it would read production while the demo writes to the stub.
+    // The paymaster READS the record: it checks an approval against the
+    // proposal and acceptance there, and charges from the entries it finds
+    // when told to look. Without this it would read production while the demo
+    // writes to the stub.
     DAEMON: daemonOrigin, REPO,
-    // Who may show the account setup page in a frame: the manager.
-    PAYMASTER_FRAME_ANCESTORS: managerOrigin,
   });
   await waitFor("paymaster", () => fetch(`${payOrigin}/healthz`).then((r) => r.ok));
   // The paymaster is found by identity: its listing on the record, and the
   // same document at its own origin. If it has not posted the listing itself,
   // the document it serves is put on the record under its identity.
   const payDoc = await waitFor("the paymaster's well-known document", () => getJson(`${payOrigin}/.well-known/paymaster`));
-  assert.deepEqual([payDoc.identity, payDoc.origin], [ESCROW, payOrigin], "the paymaster's document names its identity and origin");
-  assert.equal(payDoc.conformance, "browserid-pay-paymaster-v2");
+  assert.deepEqual([payDoc.identity, payDoc.origin], [PAYMASTER, payOrigin], "the paymaster's document names its identity and origin");
+  assert.equal(payDoc.conformance, "browserid-pay-paymaster-v3");
+  assert.ok(payDoc.deal_limit?.base && payDoc.card_fee, "the listing carries the deal limit and the card fee");
   assert.ok(payDoc.sealing_key && payDoc.sealing_scheme === "sealed-mlkem768-v1", "the paymaster publishes the key rulings are sealed to");
-  daemon.put(`/providers/paymasters/${ESCROW}/`, "listing", payDoc, ESCROW, "provider.v1");
-  const payListing = daemon.get(`/providers/paymasters/${ESCROW}/`, "listing").value;
-  assert.deepEqual([payListing.identity, payListing.origin], [ESCROW, payOrigin], "listing and document agree");
-  log(`paymaster ${payOrigin} listed as ${ESCROW}, fee ${payListing.fee.amount}`);
-  // The contribution fund is an account the operator runs: it can be paid.
-  await postJson(`${payOrigin}/admin/account`, { account: FUND, can_be_paid: true }, admin);
+  daemon.put(`/providers/paymasters/${PAYMASTER}/`, "listing", payDoc, PAYMASTER, "provider.v1");
+  const payListing = daemon.get(`/providers/paymasters/${PAYMASTER}/`, "listing").value;
+  assert.deepEqual([payListing.identity, payListing.origin], [PAYMASTER, payOrigin], "listing and document agree");
+  log(`paymaster ${payOrigin} listed as ${PAYMASTER}, fee ${payListing.fee.amount}`);
+  // The contribution fund is an account like any other: made on first use,
+  // and every account can be paid.
 
   // The judge's identity: what an approval at the broker would have produced.
   // Two grants, both its own: one to write to the record, one to sign in to
-  // the paymaster as itself, which is how it sets up the account its fee is
-  // paid into (it has no manager).
+  // the paymaster as itself (it has no manager). Its account, which its fee
+  // is paid into, is made on first use.
   const jc = await postJson(`${idp.origin}/demo/credential`, { identity: JUDGE });
   const grantFor = (audience, scopes) => postJson(`${idp.origin}/demo/grant`, { grantor: JUDGE, grantee: JUDGE, audience, scopes, holder: jc.holder });
   const chainGrant = await grantFor(REPO, ["action:post", "path:/agreements/**", "path:/providers/adjudicators/**", `path:/${JUDGE}/**`]);
@@ -158,7 +162,7 @@ async function main() {
     JUDGE_DEV: "1", JUDGE_PORT: String(PORTS.judge), JUDGE_ORIGIN: judgeOrigin, JUDGE_DATA_DIR: judgeDir, JUDGE_TRUST_ISSUER: trust,
     JUDGE_ACCEPTED_FALLBACKS: idp.domain, SBO_DAEMON: daemonOrigin, JUDGE_CHAIN_AUDIENCE: REPO, JUDGE_PAYMASTERS: payOrigin,
     JUDGE_SUBMIT_URL: `${daemonOrigin}/v1/submit`, BROKER: idp.origin, JUDGE_RESPONSE_WINDOW_SECS: String(RESPONSE_WINDOW_SECS),
-    JUDGE_FAKE_RULING: JSON.stringify({ outcome: "split", split: { payee: "30.00", payer: "20.00" }, fee: "escrow", reasoning: "Half the summaries were delivered; the rest were not. Price split accordingly." }),
+    JUDGE_FAKE_RULING: JSON.stringify({ outcome: "split", split: { payee: "30.00", payer: "20.00" }, fee: "payer", reasoning: "Half the summaries were delivered; the rest were not. Price split accordingly." }),
   });
   await waitFor("judge", () => fetch(`${judgeOrigin}/healthz`).then((r) => r.ok));
   const listing = await waitFor("judge provider listing on the record", () => daemon.get(`/providers/adjudicators/${JUDGE}/`, "listing"));
@@ -168,15 +172,12 @@ async function main() {
   assert.equal(listing.value.conformance, "browserid-pay-adjudicator-v2");
   const judgeDoc = await getJson(`${judgeOrigin}/.well-known/adjudicator`);
   assert.deepEqual([judgeDoc.identity, judgeDoc.origin, judgeDoc.sealing_key], [JUDGE, judgeOrigin, listing.value.sealing_key], "the judge's document agrees with its listing");
-  // At startup the judge signs in to the paymaster as itself and sets its
-  // account up to be paid. Wait for that: a commit is refused until it has.
+  // The judge can read its own account at the paymaster, signed in as itself.
   const judgeAtPay = new DeviceAgent(judgeCredential);
   judgeAtPay.addGrant(payGrant.pair);
-  await waitFor("the judge's account at the paymaster", async () => {
-    const st = await postJson(`${payOrigin}/api/accounts/status`, { presentation: await judgeAtPay.assertionFor(payOrigin) });
-    return st.can_be_paid === true;
-  }, { tries: 150, ms: 200 });
-  log(`judge ${judgeOrigin} listed as ${JUDGE}, sealing key ${listing.value.sealing_key.slice(0, 12)}…, can be paid at the paymaster`);
+  const judgeAccount = await postJson(`${payOrigin}/api/accounts/status`, { presentation: await judgeAtPay.assertionFor(payOrigin) });
+  assert.equal(judgeAccount.ceiling, null, "no ceiling: the judge pays for nothing");
+  log(`judge ${judgeOrigin} listed as ${JUDGE}, sealing key ${listing.value.sealing_key.slice(0, 12)}…`);
 
   // The indexer: polls the stub daemon every second; its scorecard is asserted at the end.
   const indexOrigin = `http://127.0.0.1:${PORTS.index}`;
@@ -200,7 +201,7 @@ async function main() {
   log(`manager ${managerOrigin} as ${MANAGER} (reference stand-in)`);
 
   // ---- people, accounts, agents ---------------------------------------------------
-  step("two people set up: grants to the manager, an account at the paymaster, a managed agent with limits");
+  step("two people set up: grants to the manager, test credit at the paymaster, a managed agent with limits");
   const mk = async (email) => {
     const agent = await DemoAgent.create(idp.origin, email);
     const sdk = new Agreements({
@@ -212,10 +213,11 @@ async function main() {
   };
   const alice = await mk(ALICE), bob = await mk(BOB);
   // 1. The person approves ONE card on the manager's first screen. At the
-  //    paymaster: the manager may set the account up, and commit up to a
-  //    ceiling. At the record and the relay: it may connect agents
-  //    (`manage:agents`) and pass these scopes on to them.
-  const CEILING = { alice: { amount: "200.00", currency: "USD", window: "P1M" }, bob: { amount: "100.00", currency: "USD", window: "P1M" } };
+  //    paymaster: the manager may have deals approved and charged up to a
+  //    ceiling (`pay:charge`), read the account (`pay:read`) and add test
+  //    credit (`pay:fund`). At the record and the relay: it may connect
+  //    agents (`manage:agents`) and pass these scopes on to them.
+  const CEILING = { alice: { amount: "150.00", currency: "USD", window: "P1M" }, bob: { amount: "100.00", currency: "USD", window: "P1M" } };
   const passOn = (agent) => ({ [REPO]: CHAIN_SCOPES(agent), [relayOrigin]: ["message"] });
   const aliceGrants = await alice.agent.grantToManager(manager, payOrigin, CEILING.alice, passOn(ALICE_AGENT));
   const bobGrants = await bob.agent.grantToManager(manager, payOrigin, CEILING.bob, passOn(BOB_AGENT));
@@ -223,16 +225,13 @@ async function main() {
   manager.connectPerson(BOB, bobGrants.pay);
   assert.deepEqual(aliceGrants.manage.map((g) => manager.connectManagerGrant(g)), [{ grantor: ALICE, audience: REPO }, { grantor: ALICE, audience: relayOrigin }]);
   for (const g of bobGrants.manage) manager.connectManagerGrant(g);
-  // 2. The manager asks for the one-time setup link and the person ticks the
-  //    two boxes on the paymaster's page: pay, and be paid.
-  const setup = await manager.setUpAccount(ALICE, payOrigin, { pay: true, payout: true });
-  assert.match(setup.setup_url, new RegExp(`^${payOrigin}/setup\\?t=`));
-  assert.equal(setup.expires_in, 600);
-  assert.match(setup.frame_policy || "", new RegExp(`frame-ancestors[^;]*${managerOrigin}`), "only the manager may frame the setup page");
-  assert.notEqual((await fetch(setup.setup_url)).status, 200, "the setup link works once");
-  await manager.setUpAccount(BOB, payOrigin, { pay: true, payout: true });
+  // 2. No account setup: accounts are made on first use. The manager adds
+  //    test credit under the person's grant (`pay:fund`).
+  assert.equal((await manager.fund(ALICE, payOrigin, "100.00")).balance, "100.00");
+  assert.equal((await manager.fund(BOB, payOrigin, "10.00")).balance, "10.00");
   const acct0 = await manager.accountStatus(ALICE, payOrigin);
-  assert.deepEqual([acct0.can_pay, acct0.can_be_paid], [true, true], "alice can pay and be paid");
+  assert.equal(acct0.can_pay, true, "alice can pay: her account has been funded");
+  assert.deepEqual(acct0.needs, [], "nothing needs her");
   assert.deepEqual([acct0.ceiling.amount, acct0.ceiling.currency, acct0.ceiling.window], [CEILING.alice.amount, "USD", "P1M"], "the ceiling is the one in her grant");
   assert.equal(Number(acct0.ceiling.used), 0);
   const used = async () => Number((await manager.accountStatus(ALICE, payOrigin)).ceiling.used);
@@ -256,24 +255,13 @@ async function main() {
   // The manager cannot hand an agent more than the person granted it.
   assert.throws(() => manager.records.signRecord({ audience: REPO, agentIdentity: ALICE_AGENT, holder: alice.agent.agent.holder, scopes: ["action:post", "path:/**"], registration: manager.agents.get(ALICE_AGENT).registrations.get(REPO) }), /not in the manager grant/);
   log(`agents registered at ${idp.origin} and holding managed grants for the record and the relay`);
-  // Money behind an account is operator test credit at this stage.
+  // Money behind an account is operator test credit at this stage: a later
+  // top-up goes through the admin route (`/api/accounts/fund` allows one a minute).
   const credit = (identity, amount) => postJson(`${payOrigin}/admin/credit`, { identity, amount, memo: "demo" }, admin);
-  await credit(ALICE, "100.00");
-  await credit(BOB, "10.00");
   const stateOf = (id) => getJson(`${payOrigin}/api/agreements/${id}`);
-  // Balances via the account page's session: sign in as the person.
-  const balance = async (who) => {
-    const p = await who.agent.humanPresentationFor(payOrigin);
-    const r = await fetch(`${payOrigin}/api/login`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ presentation: p }) });
-    assert.ok(r.ok, `login as ${who.agent.human}: ${r.status}`);
-    const cookie = r.headers.get("set-cookie").split(";")[0];
-    const me = await fetch(`${payOrigin}/api/me`, { headers: { cookie } }).then((x) => x.json());
-    if (process.env.DEMO_DUMP_ME) console.log(`ME ${who.agent.human} ${JSON.stringify(me)}`);
-    return me;
-  };
-  assert.equal((await balance(alice)).balance, "100.00");
-  assert.equal((await balance(bob)).balance, "10.00");
-  log(`alice 100.00 (ceiling ${CEILING.alice.amount} a month), bob 10.00; both can pay and be paid`);
+  // Balances under the person's grant (`pay:read`), read by the manager.
+  const balance = async (who) => (await manager.accountStatus(who.agent.human, payOrigin)).balance;
+  log(`alice 100.00 (ceiling ${CEILING.alice.amount} a month), bob 10.00`);
   // An entry the paymaster or the judge owes: wait for it on the record,
   // telling the service to look again while it is not there.
   const entry = (who, id, oid, sdk) => waitFor(`${oid} by ${who} for ${id}`, async () => {
@@ -285,9 +273,9 @@ async function main() {
   const TERMS = {
     title: "Summarize 10 papers",
     description: "Bob's agent summarizes ten papers alice's agent names; delivery is a commitment over the summaries sent off-chain.",
+    // Obligations carry no deadlines: the schedule is the deal's timing
+    // (default: 6 h to deliver, 6 h to review, 2 rounds of changes).
     obligations: [
-      // Deadlines are times on the record's clock. Left unset so the SDK
-      // bounds them from the record's current time.
       { by: ALICE_AGENT, what: "hand over the ten papers", kind: "input" },
       { by: BOB_AGENT, what: "deliver ten summaries", kind: "deliverable", depends_on: 0 },
     ],
@@ -295,12 +283,13 @@ async function main() {
     evidence: "a delivery commitment over the summaries",
   };
 
-  // ---- contract 1: settled by acknowledgement ---------------------------------------
-  step("contract 1 — propose, accept, commit, deliver, acknowledge");
+  // ---- contract 1: paid on acceptance ------------------------------------------------
+  step("contract 1 — propose, accept, approve, deliver, request changes, deliver again, accept");
   const p1 = await alice.sdk.propose(TERMS, { acceptor: BOB_AGENT });
-  log(`proposed ${p1.id}: fees ${p1.terms.fees.paymaster} + ${p1.terms.fees.adjudicator}, 1% contribution`);
+  log(`proposed ${p1.id}: fees ${p1.terms.fees.paymaster} + ${p1.terms.fees.adjudicator}, 1% contribution, paid on completion`);
   assert.deepEqual(alice.agent.cards.map((c) => c.map((g) => g.audience)), [[payOrigin, REPO, relayOrigin]], "alice was asked once, on the manager's first screen; her agent asked her for nothing");
-  assert.equal(p1.proposal.paymaster, ESCROW, "the proposal names the paymaster by identity");
+  assert.equal(p1.proposal.paymaster, PAYMASTER, "the proposal names the paymaster by identity");
+  assert.deepEqual([p1.proposal.v, p1.proposal.payment, p1.proposal.schedule], [2, "on_completion", { deliver_secs: 21600, review_secs: 21600, max_revisions: 2 }], "the clear payment and schedule, with the defaults");
   const prop1 = daemon.get(writerPath(p1.id, ALICE_AGENT), "proposal");
   assert.equal(prop1.creator, ALICE_AGENT, "written by the agent, at the agent's own place");
   assert.equal(prop1.grantor, ALICE, "the person at the root of the agent's chain: the record says whose agent this is, and it is not the manager's");
@@ -322,18 +311,21 @@ async function main() {
   assert.equal((await bob.sdk.status(p1.id)).stage, "binding");
   log("accepted (binding)");
 
-  // The agent asks its manager; the manager asks the paymaster under alice's grant.
-  assert.deepEqual(await alice.sdk.commit(p1.id), { state: "committed" });
-  const com1 = await entry(ESCROW, p1.id, "committed", alice.sdk);
-  assert.equal(com1.creator, ESCROW);
-  assert.deepEqual(com1.value, { v: 1, id: p1.id }, "no amount on the record");
-  assert.equal((await alice.sdk.status(p1.id)).stage, "active");
-  assert.equal((await stateOf(p1.id)).state, "committed");
-  assert.equal((await balance(alice)).balance, "44.00", "100 − (50 + 0.50 + 5.00 + 0.50) committed");
-  assert.equal(await used(), 56, "56.00 of the ceiling used");
-  assert.deepEqual(await alice.sdk.commit(p1.id), { state: "committed" }, "asking again returns the first result");
-  assert.equal((await balance(alice)).balance, "44.00", "and charges nothing");
-  log("committed: alice 44.00 (56.00 held by the paymaster)");
+  // The agent asks its manager; the manager asks the paymaster under alice's
+  // grant. Approval charges nothing: alice pays when the work is done.
+  assert.deepEqual(await alice.sdk.approve(p1.id), { state: "approved", held: false });
+  const app1 = await entry(PAYMASTER, p1.id, "approved", alice.sdk);
+  assert.equal(app1.creator, PAYMASTER);
+  assert.deepEqual(app1.value, { v: 2, id: p1.id, held: false }, "no amount on the record");
+  const st1a = await alice.sdk.status(p1.id);
+  assert.deepEqual([st1a.stage, st1a.payment_state, st1a.next_deadline_is], ["approved", "approved", "delivery"]);
+  assert.equal(st1a.next_deadline, app1.time + 21600, "bob delivers within deliver_secs of the approved entry");
+  assert.equal(st1a.waiting_on, BOB_AGENT, "bob's turn");
+  assert.equal((await stateOf(p1.id)).state, "approved");
+  assert.equal(await balance(alice), "100.00", "nothing charged at approval");
+  assert.ok((await used()) > 0, "the approved deal counts against the ceiling");
+  assert.deepEqual(await alice.sdk.approve(p1.id), { state: "approved", held: false }, "asking again returns the first result");
+  log(`approved at ${app1.time} on the record's clock: alice still 100.00; bob delivers by ${st1a.next_deadline}`);
 
   // Evidence patterns (docs/specs/evidence-patterns.md): alice hands off the
   // papers (commitment + manifest), bob acknowledges receipt, THEN delivers.
@@ -347,31 +339,43 @@ async function main() {
   assert.equal(daemon.get(evidencePath(p1.id, BOB_AGENT), r1.evidence_id).value.handoff, h1.evidence_id);
   assert.deepEqual((await bob.sdk.obligations(p1.id)).map((o) => o.state), ["met", "pending"], "receipt met the input; the deliverable is pending");
   log("handoff + receipt on the record (input obligation met)");
-  const d1 = await bob.sdk.deliver(p1.id, { content: { summaries: ["…x10"] }, note: "all ten" });
+  const d1 = await bob.sdk.deliver(p1.id, { content: { summaries: ["…x9"] }, note: "nine of ten" });
   assert.match(d1.evidence.commitment, /^sha256:/);
-  // Alice acknowledges: an entry on the record, then a look at the paymaster.
-  const s1 = await alice.sdk.settle(p1.id, { note: "great" });
+  const st1d = await alice.sdk.status(p1.id);
+  assert.deepEqual([st1d.stage, st1d.next_deadline_is, st1d.waiting_on], ["delivered", "review", ALICE_AGENT], "alice's turn: she has review_secs to accept, ask for changes or dispute");
+  // Alice asks for changes: sealed to the parties; bob gets a fresh deliver_secs.
+  const ch1 = await alice.sdk.requestChanges(p1.id, "paper 7 is missing");
+  assert.equal(daemon.get(evidencePath(p1.id, ALICE_AGENT), ch1.evidence_id).value.kind, "changes");
+  assert.ok(!JSON.stringify(daemon.get(evidencePath(p1.id, ALICE_AGENT), ch1.evidence_id)).includes("paper 7"), "the note is not on the record in the clear");
+  const st1c = await bob.sdk.status(p1.id);
+  assert.deepEqual([st1c.stage, st1c.clock.round, st1c.clock.revisions_left, st1c.waiting_on], ["changes", 1, 1, BOB_AGENT], "round 1: bob delivers again");
+  await bob.sdk.deliver(p1.id, { content: { summaries: ["…x10"] }, note: "all ten" });
+  // Alice accepts the delivery: an entry on the record, then a look at the paymaster.
+  const s1 = await alice.sdk.acceptDelivery(p1.id, { note: "great" });
   assert.equal(s1.evidence.kind, "acknowledgement");
-  const set1 = await entry(ESCROW, p1.id, "settled", bob.sdk);
-  assert.deepEqual(set1.value, { v: 1, id: p1.id, outcome: "acknowledged" });
-  assert.deepEqual(await stateOf(p1.id), { id: p1.id, state: "settled", outcome: "acknowledged" });
-  assert.equal((await balance(bob)).balance, "60.00", "bob got the price");
-  assert.equal((await balance(alice)).balance, "49.00", "alice got the unused adjudicator fee back");
+  assert.equal(s1.evidence.ok, true);
+  const paid1 = await entry(PAYMASTER, p1.id, "paid", bob.sdk);
+  assert.deepEqual(paid1.value, { v: 2, id: p1.id, accepted: "acknowledged", late: false });
+  assert.equal((await stateOf(p1.id)).state, "paid");
+  assert.equal(await balance(bob), "60.00", "bob got the price (no card fee on test credit)");
+  assert.equal(await balance(alice), "49.00", "alice paid 50 + 0.50 + 0.50; no ruling, so no adjudicator fee");
   const st1 = await alice.sdk.status(p1.id);
-  assert.deepEqual([st1.stage, st1.outcome], ["settled", "acknowledged"]);
-  log(`settled: bob 60.00, alice 49.00 (adjudicator fee returned); paymaster fee 0.50, contribution 0.50 to ${FUND}`);
+  assert.deepEqual([st1.stage, st1.done, st1.payment_state], ["paid", true, "paid"]);
+  log(`paid on acceptance: bob 60.00, alice 49.00; paymaster fee 0.50, contribution 0.50 to ${FUND}`);
 
-  // ---- contract 2: settled by ruling ------------------------------------------------
-  step("contract 2 — propose, accept, commit, deliver, dispute, response, ruling");
+  // ---- contract 2: charged as ruled ------------------------------------------------
+  step("contract 2 — propose, accept, approve, deliver, dispute, response, ruling");
   await credit(ALICE, "100.00");
   const p2 = await alice.sdk.propose(TERMS, { acceptor: BOB_AGENT });
   await bob.sdk.accept(p2.id, p2.terms);
-  await alice.sdk.commit(p2.id);
-  await entry(ESCROW, p2.id, "committed", alice.sdk);
-  assert.equal((await balance(alice)).balance, "93.00", "149 − 56");
+  await alice.sdk.approve(p2.id);
+  await entry(PAYMASTER, p2.id, "approved", alice.sdk);
+  assert.equal(await balance(alice), "149.00", "nothing charged at approval");
   const d2 = await bob.sdk.deliver(p2.id, { content: { summaries: ["…x5"] }, note: "five of ten" });
   const asked = alice.agent.asked.length;
-  // Alice disputes: the entry, the terms sealed to the judge, a look at the paymaster.
+  // Alice disputes inside her review window: the entry, the terms sealed to
+  // the judge, a look at the paymaster. The clock stops: nobody is charged
+  // until the ruling.
   const disp = await alice.sdk.dispute(p2.id, { note: "only half delivered" });
   assert.equal(alice.agent.asked.length, asked, "a dispute asks the person for nothing, and signs in nowhere");
   assert.deepEqual(disp.material.matched, ["terms"], "the judge matched the terms to the proposal's commitment");
@@ -379,7 +383,8 @@ async function main() {
   assert.equal(opened.creator, JUDGE);
   assert.deepEqual(opened.value, { v: 1, id: p2.id, window_secs: RESPONSE_WINDOW_SECS });
   assert.equal((await stateOf(p2.id)).state, "disputed");
-  log(`disputed ${p2.id}: the paymaster keeps holding, the judge opened the case at ${opened.time} on the record's clock`);
+  assert.equal((await alice.sdk.status(p2.id)).clock.state, "disputed", "the dispute stopped the clock");
+  log(`disputed ${p2.id}: the clock stopped, the judge opened the case at ${opened.time} on the record's clock`);
 
   // Bob reads the dispute off the record and answers by opening his delivery.
   const stB = await bob.sdk.status(p2.id);
@@ -411,21 +416,21 @@ async function main() {
   for (const secret of ["Half the summaries", "30.00", "20.00"]) assert.ok(!JSON.stringify(rulingObj.value).includes(secret), `${secret} is not on the record in the clear`);
   for (const party of [alice, bob]) {
     const r = (await party.sdk.status(p2.id)).ruling;
-    assert.deepEqual([r.unsealed, r.outcome, r.split, r.fee], [true, "split", { payee: "30.00", payer: "20.00" }, "escrow"], "each party opens the ruling with the terms it holds");
+    assert.deepEqual([r.unsealed, r.outcome, r.split, r.fee], [true, "split", { payee: "30.00", payer: "20.00" }, "payer"], "each party opens the ruling with the terms it holds");
     assert.match(r.reasoning, /^Half the summaries were delivered/);
   }
   const onlooker = new Agreements({ agent: { email: "carol@example.com" }, chain, repo: REPO, index: indexOrigin });
   const seen = (await onlooker.status(p2.id)).ruling;
   assert.deepEqual(seen, { v: 2, id: p2.id, outcome: "split", considered: rulingObj.value.considered, commitment: rulingObj.value.sealed.commitment, unsealed: false, why: "not_a_party" }, "a non-party reads only the public part");
-  // The judge told the paymaster to look; the paymaster settles from the ruling.
-  const set2 = await entry(ESCROW, p2.id, "settled", bob.sdk);
-  assert.deepEqual(set2.value, { v: 1, id: p2.id, outcome: "ruled" });
-  assert.deepEqual(await stateOf(p2.id), { id: p2.id, state: "settled", outcome: "ruled" });
+  // The judge told the paymaster to look; the paymaster charges the ruled share.
+  const paid2 = await entry(PAYMASTER, p2.id, "paid", bob.sdk);
+  assert.deepEqual(paid2.value, { v: 2, id: p2.id, accepted: "ruled", late: false });
+  assert.equal((await stateOf(p2.id)).state, "paid");
   assert.equal(daemon.get(`/u/${JUDGE}/attestations/${ALICE_AGENT}/`, "agreement:ruled")?.creator, JUDGE, "attestation on the agent that was a party");
-  assert.equal((await balance(bob)).balance, "90.00", "bob: 60 + 30 (payee share)");
-  assert.equal((await balance(alice)).balance, "113.00", "alice: 93 + 20 (payer share); adjudicator fee spent");
+  assert.equal(await balance(bob), "90.00", "bob: 60 + 30 (the ruled share of the price)");
+  assert.equal(await balance(alice), "113.20", "alice: 149 − (30 + 0.50 fee + 0.30 contribution on 30 + 5.00 adjudicator fee, hers by the ruling)");
   const st2 = await alice.sdk.status(p2.id);
-  assert.deepEqual([st2.stage, st2.outcome], ["settled", "ruled"]);
+  assert.deepEqual([st2.stage, st2.done, st2.outcome], ["paid", true, "ruled"]);
   // Nothing public says how the price was divided: not the judge's
   // attestations, and not the indexer's row once it has read the ruling.
   for (const who of [ALICE_AGENT, BOB_AGENT]) {
@@ -438,7 +443,7 @@ async function main() {
   }, { tries: 60, ms: 500 });
   assert.deepEqual(row.results.ruling, { v: 2, id: p2.id, outcome: "split", considered: rulingObj.value.considered }, "the indexer serves who won and nothing sealed");
   for (const secret of ["Half the summaries", "30.00", "20.00"]) assert.ok(!JSON.stringify(row).includes(secret), `the indexer does not serve ${secret}`);
-  log(`ruled split 30/20, sealed: bob 90.00, alice 113.00, judge paid 5.00; the record and the indexer say only "split"`);
+  log(`ruled split 30/20, sealed: bob 90.00, alice 113.20, judge paid 5.00; the record and the indexer say only "split"`);
 
   // ---- reputation ----------------------------------------------------------------
   step("reputation — the indexer's signed scorecard for bob");
@@ -481,40 +486,42 @@ async function main() {
   const p3 = await alice.sdk.propose(TERMS, { acceptor: BOB_AGENT });
   assert.equal(p3.proposal.min_reputation, undefined, "the limit is not in the proposal");
   // Before accepting, the agent may ask its manager whether the deal is within its limits.
-  const preflight = await alice.sdk.check({ counterparty: BOB_AGENT, paymaster: ESCROW, price: TERMS.price, fees: p3.terms.fees });
+  const preflight = await alice.sdk.check({ counterparty: BOB_AGENT, paymaster: PAYMASTER, price: TERMS.price, fees: p3.terms.fees });
   assert.equal(preflight.ok, true, JSON.stringify(preflight));
   await bob.sdk.accept(p3.id, p3.terms);
   // Over the single-deal limit: the manager asks alice, the agent waits on
   // the request, alice allows it (the demo answers for her) and the manager
-  // commits it then and there.
+  // has it approved then and there.
   const asked3 = [];
-  const c3 = await alice.sdk.commit(p3.id, { timeout: 30, onAsked: async (a) => { asked3.push(a); await manager.answer(a.asked, "allow"); } });
+  const c3 = await alice.sdk.approve(p3.id, { timeout: 30, onAsked: async (a) => { asked3.push(a); await manager.answer(a.asked, "allow"); } });
   assert.deepEqual(asked3.map((a) => a.error), ["over_limit"], "asked once, over the single-deal limit");
-  assert.deepEqual(c3, { state: "committed", asked: asked3[0].asked });
-  await entry(ESCROW, p3.id, "committed", alice.sdk);
-  assert.equal((await balance(alice)).balance, "57.00", "113 − 56");
-  log(`committed ${p3.id} under "only agents rated ≥ ${threshold}": bob is rated ${rep.score}; over the 40.00 single-deal limit, asked alice (request ${asked3[0].asked}) and she allowed it`);
+  assert.deepEqual(c3, { state: "approved", held: false, asked: asked3[0].asked });
+  await entry(PAYMASTER, p3.id, "approved", alice.sdk);
+  assert.equal(await balance(alice), "113.20", "nothing charged at approval");
+  log(`approved ${p3.id} under "only agents rated ≥ ${threshold}": bob is rated ${rep.score}; over the 40.00 single-deal limit, asked alice (request ${asked3[0].asked}) and she allowed it`);
 
   // A limit bob does not meet: the manager refuses and the paymaster is never asked.
   manager.connectAgent(ALICE_AGENT, ALICE, { min_reputation: { indexer: indexOrigin, score: 99 } });
   const p4 = await alice.sdk.propose(TERMS, { acceptor: BOB_AGENT });
   await bob.sdk.accept(p4.id, p4.terms);
-  await assert.rejects(alice.sdk.commit(p4.id), (e) => e.code === "reputation_below_minimum", "the manager refuses: bob is rated below 99");
+  await assert.rejects(alice.sdk.approve(p4.id), (e) => e.code === "reputation_below_minimum", "the manager refuses: bob is rated below 99");
   assert.equal(await stateOf(p4.id), null, "the paymaster has never heard of the agreement");
   log(`refused ${p4.id} by the manager under "rated ≥ 99": reputation_below_minimum`);
 
   // With that limit lifted the manager passes it on, and the paymaster refuses:
-  // three commits have used 168.00 of alice's 200.00 ceiling, and 56.00 more does not fit.
+  // what was charged this month (51.00 + 35.80) and contract 3, approved and
+  // not yet charged, leave too little of alice's 150.00 ceiling for another.
   // The manager asks alice for more room; she declines.
   manager.connectAgent(ALICE_AGENT, ALICE);
-  assert.equal(await used(), 168);
+  const usedNow = await used();
+  assert.ok(usedNow > 86.8 && usedNow <= 150, `used ${usedNow}`);
   const asked4 = [];
-  await assert.rejects(alice.sdk.commit(p4.id, { timeout: 30, onAsked: async (a) => { asked4.push(a); await manager.answer(a.asked, "decline"); } }),
+  await assert.rejects(alice.sdk.approve(p4.id, { timeout: 30, onAsked: async (a) => { asked4.push(a); await manager.answer(a.asked, "decline"); } }),
     (e) => e.code === "declined", "over the ceiling in alice's grant: she is asked, and declines");
   assert.deepEqual(asked4.map((a) => a.error), ["over_ceiling"]);
-  assert.equal(daemon.get(writerPath(p4.id, ESCROW), "committed"), null, "nothing was committed");
-  assert.equal((await balance(alice)).balance, "57.00", "and nothing was charged");
-  log(`${p4.id} over the paymaster's ceiling (168.00 of 200.00 used): asked alice, she declined`);
+  assert.equal(daemon.get(writerPath(p4.id, PAYMASTER), "approved"), null, "nothing was approved");
+  assert.equal(await balance(alice), "113.20", "and nothing was charged");
+  log(`${p4.id} over the paymaster's ceiling (${usedNow.toFixed(2)} of 150.00 used): asked alice, she declined`);
 
   // ---- contract 4: cutting an agent off -----------------------------------------------
   step("contract 4 — bob cuts his agent off, and its next write is refused");
@@ -541,7 +548,7 @@ async function main() {
   await assert.rejects(manager.registerAgent(SPARE, "ag.spare"), /agent_revoked/, "a retired registration is final");
   log(`bob revoked ${BOB_AGENT}: its acceptance of ${p5.id} was refused; alice's agent is untouched`);
 
-  console.log("\nOK — settled by acknowledgement; settled by ruling; the limits: one commit over the single-deal limit, put to the person and allowed, one refused under the reputation limit, one over the paymaster's ceiling, put to the person and declined; and an agent cut off by its person, its next write refused.");
+  console.log("\nOK — paid on acceptance after a round of changes; charged as ruled; the limits: one approval over the single-deal limit, put to the person and allowed, one refused under the reputation limit, one over the paymaster's ceiling, put to the person and declined; and an agent cut off by its person, its next write refused.");
 }
 
 main()

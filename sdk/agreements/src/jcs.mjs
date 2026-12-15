@@ -42,8 +42,13 @@ export function commitment(value) {
 // price it charges against what both parties signed without reading what the
 // deal is about. Mirrors crates/chain/src/terms.rs.
 
-/** The members of the terms that make up the money part. */
-export const MONEY_KEYS = ["price", "fees", "contribution", "latest_deadline_at"];
+/**
+ * The members of the terms that make up the money part: v1's, and v2's
+ * `payment` and `schedule` (agreement-v2.md "Terms"). One list for both
+ * versions, as crates/chain/src/terms.rs has it: a member a version does not
+ * use is simply absent.
+ */
+export const MONEY_KEYS = ["price", "fees", "contribution", "latest_deadline_at", "payment", "schedule"];
 
 /** `{ money, rest }` for flat terms. */
 export function termsParts(terms) {
