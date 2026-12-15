@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 /// The members of the terms that make up the money part.
-pub const MONEY_KEYS: [&str; 4] = ["price", "fees", "contribution", "latest_deadline_at"];
+pub const MONEY_KEYS: [&str; 6] = ["price", "fees", "contribution", "latest_deadline_at", "payment", "schedule"];
 
 /// JCS for the subset we produce: sorted keys, no whitespace, integral
 /// floats as integers.

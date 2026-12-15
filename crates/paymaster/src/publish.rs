@@ -1,7 +1,7 @@
 //! The paymaster on the record: its own delegated identity (provisioned once,
 //! like the judge), its provider listing, and the `Publisher` that posts its
-//! `committed` and `settled` entries and settlement attestations through the
-//! daemon.
+//! entries (`approved`, `paid`, …; v1's `committed` and `settled`) and its
+//! attestations through the daemon.
 
 use crate::config::Config;
 use crate::agreements::Publisher;
@@ -93,6 +93,15 @@ impl Publisher for ChainPublisher {
         self.post_entry(id, "adjudicator", "agreement.adjudicator.v1", payload).await;
     }
 
+    async fn entry(&self, id: &str, entry: &str, payload: Value) {
+        // agreement-v2 keeps the v1 schema names; the payload says `v: 2`.
+        self.post_entry(id, entry, &format!("agreement.{entry}.v1"), payload).await;
+    }
+
+    async fn attest(&self, subject: &str, kind: &str, value: Value) {
+        ChainPublisher::attest(self, subject, kind, value).await;
+    }
+
     async fn attest_settled(&self, contract_id: &str, parties: (&str, &str), outcome: &str, price_minor: i64, currency: &str) {
         // A ruling-driven settlement is a dispute in the reputation record.
         let kind = if outcome.starts_with("ruled:") { "agreement:disputed" } else { "agreement:settled" };
@@ -137,13 +146,13 @@ mod tests {
 }
 
 /// What the paymaster asks the approver for: its own delegated identity
-/// (handle `escrow`) and a chain warrant for its agreement entries, its
+/// (handle `paymaster`) and a chain warrant for its agreement entries, its
 /// listing and settlement attestations.
 pub fn provision_spec(cfg: &Config) -> ProvisionSpec {
     ProvisionSpec {
         handle: cfg.handle.clone(),
         label: "browserid-pay paymaster".into(),
-        message: "The escrow paymaster for browserid-pay agreements: it posts what it has committed and settled, and settlement attestations, to the dsp.fyi database. Name it (the handle it asks for is `escrow`) and pick which of your identities delegates; it acts as its own identity, attributed to you.".into(),
+        message: "The paymaster for browserid-pay agreements: it posts what it has approved, charged and settled, and settlement attestations, to the dsp.fyi database. Name it and pick which of your identities delegates; it acts as its own identity, attributed to you.".into(),
         grants: vec![browserid_agent::GrantRequest {
             audience: cfg.chain_audience.clone(),
             scopes: vec![
@@ -160,9 +169,10 @@ pub fn provision_spec(cfg: &Config) -> ProvisionSpec {
 /// `/providers/paymasters/<identity>/listing` and serves at
 /// `/.well-known/paymaster`. A client uses the paymaster only when the two
 /// agree on `identity` and `origin`. `sealing_key` is the one current key an
-/// adjudicator seals this paymaster's copy of a ruling to.
+/// adjudicator seals this paymaster's copy of a ruling to. `holds` is there
+/// only when it places holds.
 pub fn listing(cfg: &Config, me: &str, seal: &chain::seal::SealKey) -> Value {
-    json!({
+    let mut v = json!({
         "v": 1,
         "identity": me,
         "name": cfg.name,
@@ -172,6 +182,13 @@ pub fn listing(cfg: &Config, me: &str, seal: &chain::seal::SealKey) -> Value {
         "ruling_window_secs": cfg.ruling_window_secs,
         "sealing_key": seal.public_b64(),
         "sealing_scheme": chain::seal::SCHEME,
-        "conformance": "browserid-pay-paymaster-v2",
-    })
+        "conformance": "browserid-pay-paymaster-v3",
+        "card_fee": { "fixed": cfg.card_fee_fixed, "bps": cfg.card_fee_bps },
+        "deal_limit": { "base": cfg.deal_limit_base },
+        "test_credit": cfg.test_credit,
+    });
+    if cfg.hold_secs > 0 {
+        v["holds"] = json!({ "secs": cfg.hold_secs });
+    }
+    v
 }

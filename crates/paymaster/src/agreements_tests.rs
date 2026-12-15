@@ -8,32 +8,33 @@ use chrono::Duration;
 use std::sync::{Arc, Mutex};
 
 pub(crate) const ORIGIN: &str = "https://pay.test";
-const ISSUER: &str = "idp.test";
+pub(crate) const ISSUER: &str = "idp.test";
 /// This paymaster's identity on the record.
 pub(crate) const ME: &str = "paymaster@dsp.test";
 /// The two agents, and the people they act for.
-const ALICE: &str = "alice+agent@x.test";
-const BOB: &str = "bob+agent@y.test";
-const ALICE_PERSON: &str = "alice@x.test";
-const BOB_PERSON: &str = "bob@y.test";
+pub(crate) const ALICE: &str = "alice+agent@x.test";
+pub(crate) const BOB: &str = "bob+agent@y.test";
+pub(crate) const ALICE_PERSON: &str = "alice@x.test";
+pub(crate) const BOB_PERSON: &str = "bob@y.test";
 /// The manager holding Alice's grant.
 pub(crate) const MANAGER: &str = "manager@dulybound.test";
-const JUDGE: &str = "judge@dsp.test";
-const FUND: &str = "fund@dsp.test";
+pub(crate) const JUDGE: &str = "judge@dsp.test";
+pub(crate) const FUND: &str = "fund@dsp.test";
 /// The ruling window the tests run with.
-const WINDOW: i64 = 6 * 3600;
+pub(crate) const WINDOW: i64 = 6 * 3600;
 /// Where every fake record's clock starts.
-const T0: i64 = 1_800_000_000;
-const REST_HASH: &str = "sha256:rest";
+pub(crate) const T0: i64 = 1_800_000_000;
+pub(crate) const REST_HASH: &str = "sha256:rest";
 
 pub(crate) fn cfg(issuer_kp: &KeyPair) -> Config {
     Config {
         port: 0, origin: ORIGIN.into(), database_path: ":memory:".into(), admin_token: "t".into(),
-        broker: "https://idp.test".into(), accepted_fallbacks: vec![ISSUER.into()], session_secret: "s".into(),
+        broker: "https://idp.test".into(), accepted_fallbacks: vec![ISSUER.into()],
         dev: true, trust_issuers: vec![(ISSUER.into(), issuer_kp.public_key().to_typed())], currency: "USD".into(),
-        data_dir: String::new(), chain_audience: String::new(), handle: String::new(), fee: "0.50".into(), name: "Paymaster".into(), daemon: String::new(), repo: String::new(), index_origin: String::new(),
-        ruling_window_secs: WINDOW, frame_ancestors: "'none'".into(),
+        data_dir: String::new(), chain_audience: String::new(), handle: String::new(), fee: "0.50".into(), name: "Paymaster".into(), daemon: String::new(), repo: String::new(),
+        ruling_window_secs: WINDOW,
         test_credit: true, test_credit_max_minor: 50_000, test_credit_ceiling_minor: 100_000,
+        hold_secs: 604_800, card_fee_fixed: "0.00".into(), card_fee_bps: 0, deal_limit_base: "100.00".into(),
     }
 }
 
@@ -135,14 +136,14 @@ impl Default for FakeChain {
 }
 impl FakeChain {
     /// Put the record's clock at `secs` after its start.
-    fn set(&self, secs: i64) {
+    pub(crate) fn set(&self, secs: i64) {
         *self.clock.lock().unwrap() = T0 + secs;
     }
     /// Let `secs` pass on the record.
-    fn advance(&self, secs: i64) {
+    pub(crate) fn advance(&self, secs: i64) {
         *self.clock.lock().unwrap() += secs;
     }
-    fn push(&self, path: &str, id: &str, creator: &str, grantor: Option<&str>, value: Value, confirmed: bool) {
+    pub(crate) fn push(&self, path: &str, id: &str, creator: &str, grantor: Option<&str>, value: Value, confirmed: bool) {
         let time = *self.clock.lock().unwrap();
         let mut objs = self.objs.lock().unwrap();
         let block = objs.iter().filter_map(|o| o.block).max().unwrap_or(99) + 1;
@@ -152,24 +153,24 @@ impl FakeChain {
         });
     }
     /// A confirmed entry its writer wrote in its own name.
-    fn put(&self, path: &str, id: &str, creator: &str, value: Value) {
+    pub(crate) fn put(&self, path: &str, id: &str, creator: &str, value: Value) {
         self.push(path, id, creator, None, value, true);
     }
     /// A confirmed entry an agent wrote under `grantor`'s grant.
-    fn put_for(&self, path: &str, id: &str, creator: &str, grantor: &str, value: Value) {
+    pub(crate) fn put_for(&self, path: &str, id: &str, creator: &str, grantor: &str, value: Value) {
         self.push(path, id, creator, Some(grantor), value, true);
     }
     /// An entry the record has not confirmed yet.
-    fn pending(&self, path: &str, id: &str, creator: &str, value: Value) {
+    pub(crate) fn pending(&self, path: &str, id: &str, creator: &str, value: Value) {
         self.push(path, id, creator, None, value, false);
     }
-    fn remove(&self, path: &str, id: &str) {
+    pub(crate) fn remove(&self, path: &str, id: &str) {
         self.objs.lock().unwrap().retain(|o| !(o.path == path && o.id == id));
     }
-    fn count(&self, path: &str, id: &str) -> usize {
+    pub(crate) fn count(&self, path: &str, id: &str) -> usize {
         self.objs.lock().unwrap().iter().filter(|o| o.path == path && o.id == id).count()
     }
-    fn entry(&self, path: &str, id: &str) -> Option<Value> {
+    pub(crate) fn entry(&self, path: &str, id: &str) -> Option<Value> {
         self.objs.lock().unwrap().iter().rev().find(|o| o.path == path && o.id == id).map(|o| o.value.clone())
     }
 }
@@ -188,7 +189,7 @@ impl ChainReader for FakeChain {
 }
 
 /// A record that serves its entries but cannot say what time it is.
-struct NoClock<'a>(&'a FakeChain);
+pub(crate) struct NoClock<'a>(pub &'a FakeChain);
 #[async_trait::async_trait]
 impl ChainReader for NoClock<'_> {
     async fn now(&self) -> anyhow::Result<i64> {
@@ -220,9 +221,11 @@ impl ChainReader for Untouchable {
 /// A publisher that writes the paymaster's entries onto the fake record, as
 /// the real one does through the daemon, and keeps the attestations.
 pub(crate) struct OnRecord {
-    chain: Arc<FakeChain>,
+    pub chain: Arc<FakeChain>,
     /// (subject, detailed outcome) for each attestation.
-    attested: Mutex<Vec<(String, String)>>,
+    pub attested: Mutex<Vec<(String, String)>>,
+    /// (subject, kind, value) for each agreement-v2 attestation.
+    pub attestations: Mutex<Vec<(String, String, Value)>>,
 }
 #[async_trait::async_trait]
 impl Publisher for OnRecord {
@@ -240,6 +243,12 @@ impl Publisher for OnRecord {
     async fn adjudicator_replaced(&self, id: &str, from: &str, to: &str) {
         self.chain.put(&record::writer_path(id, ME), "adjudicator", ME, json!({ "v": 1, "id": id, "from": from, "to": to }));
     }
+    async fn entry(&self, id: &str, entry: &str, payload: Value) {
+        self.chain.put(&record::writer_path(id, ME), entry, ME, payload);
+    }
+    async fn attest(&self, subject: &str, kind: &str, value: Value) {
+        self.attestations.lock().unwrap().push((subject.into(), kind.into(), value));
+    }
 }
 
 /// [`commit`] with the record's clock `secs` after its start.
@@ -256,6 +265,9 @@ pub(crate) struct Setup {
     pub publisher: OnRecord,
     /// The paymaster's sealing key.
     pub seal: chain::seal::SealKey,
+    /// Ctx settings agreement-v2 tests change.
+    pub hold_secs: i64,
+    pub card_fee: (i64, i64),
 }
 
 /// Alice has 1000.00 of test credit and pays from her account; Bob, the
@@ -264,8 +276,8 @@ pub(crate) fn setup() -> Setup {
     let issuer = KeyPair::generate();
     let cfg = cfg(&issuer);
     let db = Db::open(":memory:").unwrap();
-    db.with(|c| crate::accounts::schema(c)).unwrap();
     db.with(|c| schema(c)).unwrap();
+    db.with(|c| crate::deals::schema(c)).unwrap();
     db.with(|c| Db::adjust(c, ALICE_PERSON, "USD", 100_000, "credit", None)).unwrap();
     db.with(|c| {
         set_flags(c, ALICE_PERSON, "USD", Some(true), None)?;
@@ -277,46 +289,47 @@ pub(crate) fn setup() -> Setup {
     .unwrap();
     let verify = Verify::new(&cfg).unwrap();
     let chain = Arc::new(FakeChain::default());
-    Setup { issuer, db, verify, publisher: OnRecord { chain: chain.clone(), attested: Default::default() }, chain, seal: chain::seal::SealKey::from_secret([8u8; 64]) }
+    Setup { issuer, db, verify, publisher: OnRecord { chain: chain.clone(), attested: Default::default(), attestations: Default::default() }, chain, seal: chain::seal::SealKey::from_secret([8u8; 64]), hold_secs: 604_800, card_fee: (0, 0) }
 }
 
 impl Setup {
-    fn cx(&self) -> Ctx<'_> {
+    pub(crate) fn cx(&self) -> Ctx<'_> {
         self.cx_reading(self.chain.as_ref())
     }
     /// The same paymaster reading another record.
-    fn cx_reading<'a>(&'a self, reader: &'a dyn ChainReader) -> Ctx<'a> {
-        Ctx { verify: &self.verify, db: &self.db, publisher: &self.publisher, reader, identity: ME, currency: "USD", fee_minor: 50, ruling_window_secs: WINDOW, seal: &self.seal }
+    pub(crate) fn cx_reading<'a>(&'a self, reader: &'a dyn ChainReader) -> Ctx<'a> {
+        Ctx { verify: &self.verify, db: &self.db, publisher: &self.publisher, reader, identity: ME, currency: "USD", fee_minor: 50, ruling_window_secs: WINDOW, seal: &self.seal,
+            hold_secs: self.hold_secs, card_fee_fixed_minor: self.card_fee.0, card_fee_bps: self.card_fee.1, deal_limit_base_minor: 10_000 }
     }
     /// The grant Alice gave her manager: a ceiling of 1000.00 every 30 days.
-    fn grant(&self) -> String {
+    pub(crate) fn grant(&self) -> String {
         self.grant_with(vec![ScopeEntry::Bare(SETUP_SCOPE.into()), commit_scope("1000.00", Some("P30D"))])
     }
-    fn grant_with(&self, scopes: Vec<ScopeEntry>) -> String {
+    pub(crate) fn grant_with(&self, scopes: Vec<ScopeEntry>) -> String {
         presentation(&self.issuer, ALICE_PERSON, MANAGER, scopes, 1)
     }
     /// Put the usual pair on the record: Alice's agent proposed, Bob's agent
     /// accepted, each under its own person's grant. Returns the id.
-    fn agree(&self, tag: &str) -> String {
+    pub(crate) fn agree(&self, tag: &str) -> String {
         self.agree_on(proposal(tag))
     }
-    fn agree_on(&self, proposal: Value) -> String {
+    pub(crate) fn agree_on(&self, proposal: Value) -> String {
         let id = record::agreement_id(&proposal);
         self.chain.put_for(&record::writer_path(&id, ALICE), "proposal", ALICE, ALICE_PERSON, proposal);
         self.chain.put_for(&record::writer_path(&id, BOB), "acceptance", BOB, BOB_PERSON, json!({ "v": 1, "id": id }));
         id
     }
     /// Agree and commit the usual agreement named `tag`.
-    async fn committed(&self, tag: &str) -> String {
+    pub(crate) async fn committed(&self, tag: &str) -> String {
         let id = self.agree(tag);
         commit(&self.cx(), request(&self.grant(), tag)).await.unwrap_or_else(|e| panic!("{tag}: {} {:?}", e.error, e.detail));
         id
     }
     /// A party's evidence entry of `kind`, as its agent writes it.
-    fn evidence(&self, id: &str, eid: &str, who: &str, kind: &str) {
+    pub(crate) fn evidence(&self, id: &str, eid: &str, who: &str, kind: &str) {
         self.evidence_with(id, eid, who, json!({ "kind": kind }));
     }
-    fn evidence_with(&self, id: &str, eid: &str, who: &str, mut value: Value) {
+    pub(crate) fn evidence_with(&self, id: &str, eid: &str, who: &str, mut value: Value) {
         value["v"] = json!(1);
         value["id"] = json!(id);
         value["by"] = json!(who);
@@ -324,7 +337,7 @@ impl Setup {
         self.chain.put_for(&record::evidence_path(id, who), eid, who, person, value);
     }
     /// A ruling at `by`'s own place in the agreement.
-    fn ruling(&self, id: &str, by: &str, mut ruling: Value) {
+    pub(crate) fn ruling(&self, id: &str, by: &str, mut ruling: Value) {
         ruling["v"] = json!(1);
         ruling["id"] = json!(id);
         self.chain.put(&record::writer_path(id, by), "ruling", by, ruling);
@@ -332,26 +345,26 @@ impl Setup {
     /// A sealed ruling (`v: 2`) at `by`'s own place: `plain` is what the
     /// adjudicator decided, sealed to this paymaster's key and to the
     /// parties'; only the outcome is in the clear.
-    fn sealed_ruling(&self, id: &str, by: &str, plain: Value) {
+    pub(crate) fn sealed_ruling(&self, id: &str, by: &str, plain: Value) {
         self.chain.put(&record::writer_path(id, by), "ruling", by, self.seal_ruling(id, plain));
     }
-    fn seal_ruling(&self, id: &str, mut plain: Value) -> Value {
+    pub(crate) fn seal_ruling(&self, id: &str, mut plain: Value) -> Value {
         plain["v"] = json!(2);
         plain["id"] = json!(id);
         plain["salt"] = json!("c2FsdC1mb3ItdGhlLXJ1bGluZw");
         let parties = chain::ruling::parties_key(id, &json!({ "salt": "the terms' salt" }));
         chain::ruling::compose(&plain, &json!({ "through": 1, "opened": [] }), parties.as_ref(), &self.seal.public_b64()).unwrap()
     }
-    async fn look(&self, id: &str) -> Agreement {
+    pub(crate) async fn look(&self, id: &str) -> Agreement {
         look(&self.cx(), id).await.unwrap_or_else(|e| panic!("look: {} {:?}", e.error, e.detail))
     }
-    fn state(&self, id: &str) -> String {
+    pub(crate) fn state(&self, id: &str) -> String {
         self.db.with(|c| get(c, id)).unwrap().unwrap().state
     }
-    fn bal(&self, who: &str) -> i64 {
+    pub(crate) fn bal(&self, who: &str) -> i64 {
         self.db.account(who).unwrap().map(|a| a.balance_minor).unwrap_or(0)
     }
-    fn my_entry(&self, id: &str, entry: &str) -> Option<Value> {
+    pub(crate) fn my_entry(&self, id: &str, entry: &str) -> Option<Value> {
         self.chain.entry(&record::writer_path(id, ME), entry)
     }
 }
@@ -360,7 +373,7 @@ impl Setup {
 /// name their agreements with a `tag`; it goes into the salt, so each tag is
 /// a different proposal and therefore a different id. 50.00 + 0.50 + 5.00 +
 /// 1% of 50.00 (0.50) = 56.00 in all.
-fn money_part(tag: &str, latest_deadline_at: Option<i64>) -> Value {
+pub(crate) fn money_part(tag: &str, latest_deadline_at: Option<i64>) -> Value {
     let mut m = json!({ "v": 1, "salt": format!("money-salt-{tag}"), "price": { "amount": "50.00", "currency": "USD" },
         "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
         "contribution": { "recipient": FUND, "percentage": 1.0 } });
@@ -370,16 +383,16 @@ fn money_part(tag: &str, latest_deadline_at: Option<i64>) -> Value {
     m
 }
 
-fn proposal(tag: &str) -> Value {
+pub(crate) fn proposal(tag: &str) -> Value {
     proposal_for(&money_part(tag, None))
 }
 
 /// The id of the agreement `proposal(tag)` opens.
-fn aid(tag: &str) -> String {
+pub(crate) fn aid(tag: &str) -> String {
     record::agreement_id(&proposal(tag))
 }
 
-fn proposal_for(money: &Value) -> Value {
+pub(crate) fn proposal_for(money: &Value) -> Value {
     json!({ "v": 1, "mode": "commitment",
         "commitment": chain::terms::combine(&chain::terms::hash(money), REST_HASH),
         "parties": { "proposer": ALICE, "acceptor": BOB },
@@ -390,11 +403,11 @@ fn proposal_for(money: &Value) -> Value {
 }
 
 /// The commit request for the usual agreement named `tag`.
-fn request(grant: &str, tag: &str) -> CommitRequest {
+pub(crate) fn request(grant: &str, tag: &str) -> CommitRequest {
     request_for(grant, &aid(tag), money_part(tag, None))
 }
 
-fn request_for(grant: &str, id: &str, money: Value) -> CommitRequest {
+pub(crate) fn request_for(grant: &str, id: &str, money: Value) -> CommitRequest {
     CommitRequest { presentation: grant.into(), agreement: id.into(), terms: OpenedTerms { money, rest_hash: Some(REST_HASH.into()) } }
 }
 
@@ -689,8 +702,8 @@ async fn a_managed_agents_chain_never_reaches_its_owners_money() {
     let with_commit = chain(vec![commit_scope("1000.00", Some("P30D"))], 60);
     assert_eq!(refused(&s.cx(), request(&with_commit, "m3")).await, "no_grant");
     let with_setup = chain(vec![ScopeEntry::Bare(SETUP_SCOPE.into())], 61);
-    assert_eq!(crate::accounts::setup(&s.verify, &s.db, ORIGIN, &with_setup).await.err().unwrap().error, "verification_failed");
-    assert_eq!(crate::accounts::status(&s.verify, &s.db, s.chain.as_ref(), &with_commit).await.err().unwrap().error, "verification_failed");
+    assert_eq!(crate::accounts::status(&s.verify, &s.db, s.chain.as_ref(), "USD", &with_setup).await.err().unwrap().error, "verification_failed");
+    assert_eq!(crate::accounts::status(&s.verify, &s.db, s.chain.as_ref(), "USD", &with_commit).await.err().unwrap().error, "verification_failed");
     let mut transfer = capped("20.00", "USD", None);
     if let ScopeEntry::Parameterized(p) = &mut transfer {
         p.scope = "pay:transfer".into();
@@ -714,15 +727,13 @@ async fn a_managed_agent_signed_in_is_its_own_account() {
     for c in [&chained, &direct] {
         assert_eq!((c.account.as_str(), c.actor.as_str(), c.is_itself()), (ALICE, ALICE, true));
     }
-    // Its setup link is for its own account, not the owner's or the manager's.
-    let v = crate::accounts::setup(&s.verify, &s.db, ORIGIN, &chained_presentation(&s.issuer, ALICE_PERSON, MANAGER, ALICE, login(), 72)).await.unwrap();
-    let token = v["setup_url"].as_str().unwrap().split_once("?t=").unwrap().1.to_string();
-    let (account, _) = s.db.with(|c| crate::accounts::use_setup_token(c, &token, db::now(), "USD", false, true)).unwrap().unwrap();
-    assert_eq!(account, ALICE);
+    // Its status is its own account's (empty), not the owner's.
+    let v = crate::accounts::status(&s.verify, &s.db, s.chain.as_ref(), "USD", &chained_presentation(&s.issuer, ALICE_PERSON, MANAGER, ALICE, login(), 72)).await.unwrap();
+    assert_eq!(v["balance"], "0.00");
     // With neither `login` nor a `pay:` scope it is nobody's account, as before.
     let other = crate::grant::caller(&s.verify, &chained_presentation(&s.issuer, ALICE_PERSON, MANAGER, ALICE, vec![ScopeEntry::Bare("other".into())], 73)).await.unwrap();
     assert!(!other.is_itself() && other.account == ALICE);
-    assert_eq!(crate::accounts::setup(&s.verify, &s.db, ORIGIN, &chained_presentation(&s.issuer, ALICE_PERSON, MANAGER, ALICE, vec![ScopeEntry::Bare("other".into())], 74)).await.err().unwrap().error, "no_grant");
+    assert_eq!(crate::accounts::status(&s.verify, &s.db, s.chain.as_ref(), "USD", &chained_presentation(&s.issuer, ALICE_PERSON, MANAGER, ALICE, vec![ScopeEntry::Bare("other".into())], 74)).await.err().unwrap().error, "no_grant");
 }
 
 /// When the acceptor is the one paying, its acceptance is the entry that
@@ -1186,9 +1197,9 @@ async fn a_sealed_split_is_paid_from_the_paymasters_copy_and_nothing_public_says
     assert_eq!(s.my_entry(&id, "settled"), Some(json!({ "v": 1, "id": id, "outcome": "ruled" })));
     assert_eq!(public_view(&e), json!({ "id": id, "state": "settled", "outcome": "ruled" }));
     assert_eq!(look_view(&e), json!({ "state": "settled" }));
-    // The people behind the parties are shown what it opened, on their own
-    // account page.
-    assert_eq!(e.ruling_for_the_parties(), Some(json!({ "outcome": "split", "split": { "payee": "30.00", "payer": "20.00" }, "fee": "escrow", "reasoning": "six of ten were shown" })));
+    // What it opened is kept with the agreement, never shown publicly.
+    let kept: Value = serde_json::from_str(e.ruling.as_deref().unwrap()).unwrap();
+    assert_eq!((kept["split"].clone(), kept["reasoning"].clone()), (json!({ "payee": "30.00", "payer": "20.00" }), json!("six of ten were shown")));
 }
 
 /// A sealed ruling the paymaster cannot carry out moves no money, and the

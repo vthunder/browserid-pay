@@ -18,7 +18,9 @@
 
 use crate::accounts;
 use crate::db::{self, Db, Receipt};
-use crate::grant::{caller, refuse, Refusal};
+#[cfg(test)]
+use crate::grant::caller;
+use crate::grant::{refuse, Refusal};
 use crate::verify::Verify;
 use browserid_core::device::parse_money_minor;
 use chain::agreement as record;
@@ -44,6 +46,11 @@ pub trait Publisher: Send + Sync {
     /// ruling by someone the proposal never named can be explained from the
     /// record alone.
     async fn adjudicator_replaced(&self, id: &str, from: &str, to: &str);
+    /// An agreement-v2 entry (`approved`, `paid`, `failed`, `unpaid`,
+    /// `settled`, `refunded`) under the paymaster's place, with its payload.
+    async fn entry(&self, id: &str, entry: &str, payload: Value);
+    /// One attestation (`agreement:settled`, `agreement:debt`) about `subject`.
+    async fn attest(&self, subject: &str, kind: &str, value: Value);
 }
 
 /// Everything a call needs: the services it uses and this paymaster's own
@@ -64,6 +71,14 @@ pub struct Ctx<'a> {
     pub ruling_window_secs: i64,
     /// The key this paymaster's copy of a ruling is sealed to.
     pub seal: &'a chain::seal::SealKey,
+    /// How long a hold lasts, in seconds; 0 when holds are not offered.
+    pub hold_secs: i64,
+    /// The card fee taken from what a payee receives: fixed minor units plus
+    /// basis points of the price charged.
+    pub card_fee_fixed_minor: i64,
+    pub card_fee_bps: i64,
+    /// `deal_limit.base` in minor units.
+    pub deal_limit_base_minor: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +93,7 @@ pub struct Agreement {
     pub payer_account: String,
     pub payee_account: String,
     /// The manager that asked for the commit.
+    #[allow(dead_code)]
     pub manager: String,
     /// The adjudicator the agreement currently names.
     pub adjudicator: String,
@@ -88,6 +104,7 @@ pub struct Agreement {
     pub contribution_recipient: Option<String>,
     pub currency: String,
     /// This service's own clock at the commit: bookkeeping only.
+    #[allow(dead_code)]
     pub committed_at: i64,
     /// The record's time at the commit. The agreement's length is measured
     /// from here, and the ceiling's windows run on it.
@@ -98,11 +115,13 @@ pub struct Agreement {
     /// The record's time of the first dispute entry. The adjudicator's ruling
     /// window runs from here.
     pub disputed_time: Option<i64>,
+    #[allow(dead_code)]
     pub settled_at: Option<i64>,
     /// `acknowledged`, `abandoned`, or `ruled:<payee|payer|split>`.
     pub outcome: Option<String>,
     /// The ruling it settled on, as this paymaster read it: the opened
     /// plaintext of a sealed ruling, or a `v: 1` ruling as it was written.
+    #[allow(dead_code)]
     pub ruling: Option<String>,
     /// Why the ruling on the record was not carried out, while that is so:
     /// `ruling_unreadable`, `ruling_commitment_mismatch`,
@@ -119,13 +138,6 @@ impl Agreement {
     /// `acknowledged`, `ruled` or `abandoned`.
     pub fn public_outcome(&self) -> Option<&str> {
         self.outcome.as_deref().map(|o| o.split(':').next().unwrap_or(o))
-    }
-
-    /// The reasons and amounts of the ruling this agreement settled on, for
-    /// the people behind its two parties (the account page). Never public.
-    pub fn ruling_for_the_parties(&self) -> Option<Value> {
-        let r: Value = serde_json::from_str(self.ruling.as_deref()?).ok()?;
-        Some(json!({ "outcome": r["outcome"], "split": r["split"], "fee": r["fee"], "reasoning": r["reasoning"] }))
     }
 }
 
@@ -208,13 +220,6 @@ pub fn get(c: &Connection, id: &str) -> anyhow::Result<Option<Agreement>> {
     Ok(c.query_row(&format!("SELECT {COLS} FROM agreements WHERE id=?1"), params![id], row).optional()?)
 }
 
-/// The agreements an account pays for or is paid through, newest first.
-pub fn for_account(c: &Connection, account: &str) -> anyhow::Result<Vec<Agreement>> {
-    let mut st = c.prepare(&format!("SELECT {COLS} FROM agreements WHERE payer_account=?1 OR payee_account=?1 ORDER BY committed_at DESC"))?;
-    let v = st.query_map(params![account], row)?.collect::<Result<Vec<_>, _>>()?;
-    Ok(v)
-}
-
 /// What `GET /api/agreements/<id>` says, and nothing more. `refused` is
 /// there only while a ruling on the record is not being carried out.
 pub fn public_view(e: &Agreement) -> Value {
@@ -263,7 +268,7 @@ pub fn ceiling_window(c: &Connection, account: &str, manager: &str, period: crat
 
 /// A money field: a decimal string, or `{ "amount": "50.00", "currency": … }`
 /// (the terms' own shape).
-fn money(v: &Value, what: &str) -> Result<i64, Refusal> {
+pub(crate) fn money(v: &Value, what: &str) -> Result<i64, Refusal> {
     let s = v
         .as_str()
         .or_else(|| v.get("amount").and_then(|a| a.as_str()))
@@ -276,6 +281,7 @@ fn money(v: &Value, what: &str) -> Result<i64, Refusal> {
 /// set up on first use: a fund has nobody to sign in for it, and the record
 /// is the authority on who it is. Any other recipient must have set up an
 /// account, as a payee does.
+#[cfg(test)]
 async fn recipient_payable(cx: &Ctx<'_>, c: &Value) -> Result<(), Refusal> {
     let Some(r) = c.get("recipient").and_then(|v| v.as_str()).filter(|r| !r.is_empty()) else {
         return Err(refuse("recipient_not_set_up", "the contribution names no recipient"));
@@ -292,32 +298,32 @@ async fn recipient_payable(cx: &Ctx<'_>, c: &Value) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn record_unavailable(e: impl std::fmt::Display) -> Refusal {
+pub(crate) fn record_unavailable(e: impl std::fmt::Display) -> Refusal {
     refuse("record_unavailable", e.to_string())
 }
 
-fn internal(e: impl std::fmt::Display) -> Refusal {
+pub(crate) fn internal(e: impl std::fmt::Display) -> Refusal {
     refuse("internal", e.to_string())
 }
 
 /// An entry counts once the record has confirmed it, which also gives it a
 /// place in the record's order and a time.
-fn confirmed(o: &ObjectView) -> bool {
+pub(crate) fn confirmed(o: &ObjectView) -> bool {
     o.confirmed && o.block.is_some() && o.time.is_some()
 }
 
 /// Every entry but the proposal says which agreement it is for.
-fn cites(o: &ObjectView, id: &str) -> bool {
+pub(crate) fn cites(o: &ObjectView, id: &str) -> bool {
     o.value.get("id").and_then(|v| v.as_str()) == Some(id)
 }
 
 /// A party's evidence entry that counts: confirmed, for this agreement, and
 /// saying it is by the identity the record attributes it to.
-fn counts_as_evidence(o: &ObjectView, id: &str) -> bool {
+pub(crate) fn counts_as_evidence(o: &ObjectView, id: &str) -> bool {
     confirmed(o) && cites(o, id) && o.value.get("by").and_then(|v| v.as_str()) == Some(o.creator.as_str())
 }
 
-fn kind(o: &ObjectView) -> &str {
+pub(crate) fn kind(o: &ObjectView) -> &str {
     o.value.get("kind").and_then(|v| v.as_str()).unwrap_or("")
 }
 
@@ -343,11 +349,74 @@ pub struct CommitRequest {
     pub terms: OpenedTerms,
 }
 
+/// A contract on the record (agreement-v1, "Acceptance"), naming this
+/// paymaster.
+pub(crate) struct Contract {
+    pub proposal: ObjectView,
+    pub acceptance: ObjectView,
+    pub proposer: String,
+    pub payer: String,
+    pub payee: String,
+    pub adjudicator: String,
+    pub paymaster: String,
+}
+
+impl Contract {
+    /// Check 3: the proposal names this paymaster.
+    pub fn names(&self, me: &str) -> Result<(), Refusal> {
+        if self.paymaster != me {
+            return Err(refuse("wrong_paymaster", format!("the proposal names {}", self.paymaster)));
+        }
+        Ok(())
+    }
+    fn entry_of(&self, agent: &str) -> &ObjectView {
+        if agent == self.proposer { &self.proposal } else { &self.acceptance }
+    }
+    /// The person behind the paying agent's entry.
+    pub fn payer_person(&self) -> &str {
+        self.entry_of(&self.payer).person()
+    }
+    pub fn payee_person(&self) -> &str {
+        self.entry_of(&self.payee).person()
+    }
+}
+
+/// Check 2 of a commit or an approval: a valid proposal and its acceptance,
+/// both confirmed, the acceptance not before the proposal and not after it
+/// expired. Each is read
+/// only where its writer put it, attributed to that writer; the proposal's
+/// payload hashes to the id.
+pub(crate) async fn contract(cx: &Ctx<'_>, id: &str) -> Result<Contract, Refusal> {
+    let proposal = record::find_proposal(cx.reader, id).await.map_err(record_unavailable)?
+        .filter(confirmed)
+        .ok_or_else(|| refuse("no_contract", "no confirmed proposal on the record"))?;
+    let p = &proposal.value;
+    let field = |path: &str| p.pointer(path).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from).ok_or_else(|| refuse("no_contract", format!("the proposal has no {}", path.trim_start_matches('/').replace('/', "."))));
+    let (proposer, acceptor) = (field("/parties/proposer")?, field("/parties/acceptor")?);
+    let (payer, payee) = (field("/roles/payer")?, field("/roles/payee")?);
+    let adjudicator = field("/adjudicator")?;
+    let named_paymaster = field("/paymaster")?;
+    if proposer == acceptor || !((payer == proposer && payee == acceptor) || (payer == acceptor && payee == proposer)) {
+        return Err(refuse("no_contract", "the roles must be the two parties"));
+    }
+    let expires_at = p.get("expires_at").and_then(|v| v.as_i64()).ok_or_else(|| refuse("no_contract", "the proposal has no expires_at"))?;
+    let acceptance = record::read_entry(cx.reader, id, &acceptor, "acceptance").await.map_err(record_unavailable)?
+        .filter(|a| confirmed(a) && cites(a, id))
+        .ok_or_else(|| refuse("no_contract", "no confirmed acceptance on the record"))?;
+    if acceptance.block < proposal.block {
+        return Err(refuse("no_contract", "the acceptance is before the proposal"));
+    }
+    if acceptance.time.is_none_or(|t| t > expires_at) {
+        return Err(refuse("no_contract", "the proposal had expired when it was accepted"));
+    }
+    Ok(Contract { proposal, acceptance, proposer, payer, payee, adjudicator, paymaster: named_paymaster })
+}
+
 /// The money part this commit is for, tied to what both parties signed. For a
 /// commitment proposal it is the caller's opened part, accepted only when it
 /// and `rest_hash` hash to the proposal's commitment. For a public proposal it
 /// is read from the terms on the record.
-fn agreed_money(p: &Value, terms: &OpenedTerms) -> Result<Value, Refusal> {
+pub(crate) fn agreed_money(p: &Value, terms: &OpenedTerms) -> Result<Value, Refusal> {
     let money = if let Some(public) = p.get("terms").filter(|t| t.is_object()) {
         chain::terms::money_part(public)
     } else {
@@ -364,9 +433,10 @@ fn agreed_money(p: &Value, terms: &OpenedTerms) -> Result<Value, Refusal> {
         }
         terms.money.clone()
     };
-    // Fees and contribution are also in the clear on the proposal, where a
-    // record policy can read them. They must say the same thing.
-    for k in ["fees", "contribution"] {
+    // Fees and contribution (and in v2 payment and schedule) are also in the
+    // clear on the proposal, where a record policy can read them. They must
+    // say the same thing.
+    for k in ["fees", "contribution", "payment", "schedule"] {
         if let (Some(clear), Some(agreed)) = (p.get(k), money.get(k)) {
             if chain::terms::canonical(clear) != chain::terms::canonical(agreed) {
                 return Err(refuse("terms_mismatch", format!("proposal.{k} differs from the terms")));
@@ -378,13 +448,17 @@ fn agreed_money(p: &Value, terms: &OpenedTerms) -> Result<Value, Refusal> {
 
 /// Does a contribution, as declared, ask for anything? Used before the price
 /// is known, so it errs towards yes.
+#[cfg(test)]
 fn contribution_declared(c: &Value) -> bool {
     let pct = c.get("percentage").is_some_and(|v| v.as_f64() != Some(0.0) && !v.is_null());
     let abs = c.get("amount").is_some_and(|v| !v.is_null() && money(v, "contribution.amount").ok() != Some(0));
     pct || abs
 }
 
-/// `POST /api/commit`: commit the payer's money to an agreement.
+/// What `POST /api/commit` did until agreement-v2 retired escrow: commit the
+/// payer's money to an agreement. The route now answers `escrow_retired`;
+/// this stays so tests can make the v1 rows that still settle here.
+#[cfg(test)]
 pub async fn commit(cx: &Ctx<'_>, req: CommitRequest) -> Result<Agreement, Refusal> {
     let id = req.agreement.as_str();
     if !record::valid_id(id) {
@@ -394,7 +468,7 @@ pub async fn commit(cx: &Ctx<'_>, req: CommitRequest) -> Result<Agreement, Refus
     // 1. The grant: a presentation for this origin carrying pay:commit with a
     //    cap. The account is its grantor, the manager its grantee.
     let who = caller(cx.verify, &req.presentation).await.map_err(|e| refuse("no_grant", e))?;
-    let ceiling = who.ceiling().map_err(|e| refuse("no_grant", e))?.ok_or_else(|| refuse("no_grant", "the grant carries no pay:commit"))?;
+    let ceiling = who.ceiling(crate::grant::COMMIT_SCOPE).map_err(|e| refuse("no_grant", e))?.ok_or_else(|| refuse("no_grant", "the grant carries no pay:commit"))?;
     let (account, manager) = (who.account, who.actor);
 
     // A repeat for an agreement already committed returns the first result
@@ -407,47 +481,17 @@ pub async fn commit(cx: &Ctx<'_>, req: CommitRequest) -> Result<Agreement, Refus
         return Ok(e);
     }
 
-    // 2. The contract: a valid proposal and its acceptance, both confirmed,
-    //    the acceptance not before the proposal and not after it expired.
-    //    Each is read only where its writer put it, attributed to that
-    //    writer; the proposal's payload hashes to the id.
-    let proposal = record::find_proposal(cx.reader, id).await.map_err(record_unavailable)?
-        .filter(confirmed)
-        .ok_or_else(|| refuse("no_contract", "no confirmed proposal on the record"))?;
-    let p = &proposal.value;
-    let field = |path: &str| p.pointer(path).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).ok_or_else(|| refuse("no_contract", format!("the proposal has no {}", path.trim_start_matches('/').replace('/', "."))));
-    let (proposer, acceptor) = (field("/parties/proposer")?, field("/parties/acceptor")?);
-    let (payer, payee) = (field("/roles/payer")?, field("/roles/payee")?);
-    let adjudicator = field("/adjudicator")?;
-    let named_paymaster = field("/paymaster")?;
-    if proposer == acceptor || !((payer == proposer && payee == acceptor) || (payer == acceptor && payee == proposer)) {
-        return Err(refuse("no_contract", "the roles must be the two parties"));
+    // 2–4. The contract, this paymaster, and the paying agent acting for
+    //      this account.
+    let k = contract(cx, id).await?;
+    k.names(cx.identity)?;
+    if k.payer_person() != account {
+        return Err(refuse("not_your_agent", format!("{} does not act for {account}", k.payer)));
     }
-    let expires_at = p.get("expires_at").and_then(|v| v.as_i64()).ok_or_else(|| refuse("no_contract", "the proposal has no expires_at"))?;
-    let acceptance = record::read_entry(cx.reader, id, acceptor, "acceptance").await.map_err(record_unavailable)?
-        .filter(|a| confirmed(a) && cites(a, id))
-        .ok_or_else(|| refuse("no_contract", "no confirmed acceptance on the record"))?;
-    if acceptance.block < proposal.block {
-        return Err(refuse("no_contract", "the acceptance is before the proposal"));
-    }
-    if acceptance.time.is_none_or(|t| t > expires_at) {
-        return Err(refuse("no_contract", "the proposal had expired when it was accepted"));
-    }
-
-    // 3. The proposal names this paymaster.
-    if named_paymaster != cx.identity {
-        return Err(refuse("wrong_paymaster", format!("the proposal names {named_paymaster}")));
-    }
-
-    // 4. The paying agent acts for this account: the record says whose grant
-    //    its entry was written under.
-    let entry_of = |agent: &str| if agent == proposer { &proposal } else { &acceptance };
-    if entry_of(payer).person() != account {
-        return Err(refuse("not_your_agent", format!("{payer} does not act for {account}")));
-    }
+    let (p, payer, payee, adjudicator) = (&k.proposal.value, k.payer.as_str(), k.payee.as_str(), k.adjudicator.as_str());
 
     // 5. Everyone who may be paid can be paid here.
-    let payee_account = entry_of(payee).person().to_string();
+    let payee_account = k.payee_person().to_string();
     let payable = |who: &str| cx.db.with(|c| Ok(accounts::flags(c, who)?.can_be_paid)).map_err(internal);
     if !payable(&payee_account)? {
         return Err(refuse("payee_not_set_up", format!("{payee_account} cannot be paid here yet")));
