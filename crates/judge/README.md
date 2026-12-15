@@ -72,12 +72,8 @@ is tried again after a wait that doubles from a minute to an hour.
 
 ## Being paid
 
-The paymaster pays the adjudicator's fee into the adjudicator's own account
-and refuses to commit money to an agreement whose adjudicator has none. At
-startup, and again from the timer for any that failed, the judge goes to
-each origin in `JUDGE_PAYMASTERS`: it signs in as itself,
-`POST /api/accounts/setup { presentation }`, and posts the returned
-`setup_url` with the form field `payout=on`.
+The paymaster pays the adjudicator's fee into the adjudicator's own account.
+Every account can be paid (agreement-v2.md), so the judge sets nothing up.
 
 ## What it keeps
 
@@ -101,7 +97,7 @@ warrants —
   `path:/agreements/**`, `path:/providers/adjudicators/**`,
   `path:/u/*/attestations/**` (chain writes), and
 - one warrant per paymaster origin in `JUDGE_PAYMASTERS` with scope
-  `login`, which it uses to sign in there (see "Being paid").
+  `login` (unused since accounts need no setup).
 
 The approval URL, user code, and key fingerprint are logged and served at
 `GET /api/setup`. Open the URL signed in as the identity rulings should be

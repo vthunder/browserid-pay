@@ -2,7 +2,7 @@
 //! when it rules, and what it does after.
 
 use super::*;
-use axum::extract::{Path, Query};
+use axum::extract::Path;
 use std::collections::HashMap;
 
 const ORIGIN: &str = "https://judge.test";
@@ -129,9 +129,6 @@ impl Actor for TestActor {
         self.0.put(&spec.path, &spec.id, JUDGE, serde_json::from_slice(&spec.payload)?);
         Ok("fake".into())
     }
-    async fn sign_in(&self, origin: &str) -> anyhow::Result<String> {
-        Ok(format!("{JUDGE} for {origin}"))
-    }
 }
 
 /// Answers with a canned ruling and keeps what the model would have been given.
@@ -175,7 +172,7 @@ fn app_with(chain: Arc<FakeChain>, ruling: Value, paymasters: Vec<String>) -> (A
         identity: Arc::new(Identity::new(dir.join("cred.json"))), reader: chain.clone(), writer: chain.clone(),
         actor: Arc::new(TestActor(chain)), ruler: ruler.clone(),
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
-        ruling_now: Default::default(), set_up_at: Default::default(),
+        ruling_now: Default::default(),
     };
     (app, ruler)
 }
@@ -649,29 +646,14 @@ impl Stub {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let hits: Arc<Mutex<Vec<String>>> = Default::default();
-        let (h1, h2, h3, o) = (hits.clone(), hits.clone(), hits.clone(), origin.clone());
-        let router = Router::new()
-            .route(
-                "/api/agreements/:id/look",
-                post(move |Path(id): Path<String>| async move {
-                    h1.lock().unwrap().push(format!("look {id}"));
-                    Json(json!({ "state": "settled" }))
-                }),
-            )
-            .route(
-                "/api/accounts/setup",
-                post(move |Json(b): Json<Value>| async move {
-                    h2.lock().unwrap().push(format!("setup as {}", b["presentation"].as_str().unwrap_or("?")));
-                    Json(json!({ "setup_url": format!("{o}/setup?t=tok1"), "expires_in": 600 }))
-                }),
-            )
-            .route(
-                "/setup",
-                post(move |Query(q): Query<HashMap<String, String>>, body: String| async move {
-                    h3.lock().unwrap().push(format!("form t={} {body}", q.get("t").cloned().unwrap_or_default()));
-                    "saved"
-                }),
-            );
+        let h1 = hits.clone();
+        let router = Router::new().route(
+            "/api/agreements/:id/look",
+            post(move |Path(id): Path<String>| async move {
+                h1.lock().unwrap().push(format!("look {id}"));
+                Json(json!({ "state": "settled" }))
+            }),
+        );
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Self { origin, hits }
     }
@@ -889,23 +871,6 @@ async fn a_replacement_adjudicator_opens_and_the_replaced_one_stands_down() {
     assert!(app.cases.open_ids().unwrap().is_empty());
     let (status, _) = send(&app, &d.id, json!({ "content": "anything" })).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-}
-
-/// To be paid at a paymaster the adjudicator signs in there as itself, asks
-/// for a setup link and posts the form with `payout=on`. A paymaster that
-/// cannot be reached is left for the next try.
-#[tokio::test]
-async fn it_sets_its_account_up_to_be_paid_at_each_paymaster() {
-    let stub = Stub::start().await;
-    let down = "http://127.0.0.1:1".to_string();
-    let (app, _) = app_with(FakeChain::new(), payer_wins(), vec![down.clone(), stub.origin.clone()]);
-    paymaster::set_up_everywhere(&app).await;
-    assert_eq!(stub.hits(), vec![format!("setup as {JUDGE} for {}", stub.origin), "form t=tok1 payout=on".to_string()]);
-    assert!(app.set_up_at.lock().unwrap().contains(&stub.origin));
-    assert!(!app.set_up_at.lock().unwrap().contains(&down));
-    // The retry goes only to the one still missing.
-    paymaster::set_up_everywhere(&app).await;
-    assert_eq!(stub.hits().len(), 2);
 }
 
 /// The listing on the record and the document at
