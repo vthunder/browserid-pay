@@ -17,9 +17,9 @@ pub struct Config {
     pub chain_audience: String,
     /// Daemon for reads (`/v1/*`).
     pub daemon: String,
-    /// Origins of the paymasters this adjudicator is paid at. It signs in
-    /// to each as itself and sets its account up to be paid there (a grant
-    /// for each origin is requested at provisioning).
+    /// Origins of the paymasters this adjudicator is paid at. A `login`
+    /// grant for each is still requested at provisioning; nothing uses it
+    /// since accounts need no setup (agreement-v2.md).
     pub paymasters: Vec<String>,
     /// Published price per ruling (decimal, ISO 4217).
     pub price_amount: String,

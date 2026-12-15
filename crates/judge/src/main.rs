@@ -44,22 +44,17 @@ const MODEL_CONTENT_MAX: usize = 32_000;
 const REPOST_AFTER_SECS: i64 = 600;
 /// How often the timer rechecks open cases.
 const TICK_SECS: u64 = 15;
-/// The timer retries paymaster setup every this many ticks.
-const SETUP_EVERY_TICKS: u64 = 20;
 /// How many timer ticks a ruled case keeps trying to tell its paymaster.
 const TELL_TRIES: i64 = 240;
 
-/// What the adjudicator does in its own name: write to the record, and sign
-/// in to a paymaster. Behind a trait so tests can stand in for the
-/// provisioned identity.
+/// What the adjudicator does in its own name: write to the record. Behind a
+/// trait so tests can stand in for the provisioned identity.
 #[async_trait]
 pub trait Actor: Send + Sync {
     /// Its record identity, once provisioned.
     async fn me(&self) -> Option<String>;
     /// Post one entry to the record as itself; returns the submission id.
     async fn post(&self, spec: WriteSpec) -> anyhow::Result<String>;
-    /// A presentation for `origin` in which it acts as itself.
-    async fn sign_in(&self, origin: &str) -> anyhow::Result<String>;
 }
 
 struct Provisioned {
@@ -77,9 +72,6 @@ impl Actor for Provisioned {
         let wire = self.identity.sign_write(&self.chain_audience, &spec).await?;
         self.writer.submit(wire).await
     }
-    async fn sign_in(&self, origin: &str) -> anyhow::Result<String> {
-        self.identity.presentation_for(origin).await
-    }
 }
 
 #[derive(Clone)]
@@ -95,8 +87,6 @@ pub struct App {
     http: reqwest::Client,
     /// Agreements being ruled on right now, so two looks do not rule twice.
     ruling_now: Arc<Mutex<HashSet<String>>>,
-    /// Paymaster origins where this adjudicator's account is set up to be paid.
-    set_up_at: Arc<Mutex<HashSet<String>>>,
 }
 
 #[tokio::main]
@@ -138,7 +128,6 @@ async fn main() -> anyhow::Result<()> {
         ruler,
         http: reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(20)).build()?,
         ruling_now: Default::default(),
-        set_up_at: Default::default(),
     };
 
     // Identity: load, or provision in the background (prints the approval URL).
@@ -175,21 +164,15 @@ async fn main() -> anyhow::Result<()> {
         if let Err(e) = ensure_listing(&boot).await {
             tracing::error!("provider listing: {e:#}");
         }
-        paymaster::set_up_everywhere(&boot).await;
     });
 
-    // The timer: recheck this service's own open cases, follow up rulings
-    // the paymaster has not been told about, and retry paymaster setup.
+    // The timer: recheck this service's own open cases and follow up
+    // rulings the paymaster has not been told about.
     let timer = app.clone();
     tokio::spawn(async move {
-        let mut n: u64 = 0;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(TICK_SECS)).await;
-            n += 1;
             tick(&timer).await;
-            if n % SETUP_EVERY_TICKS == 0 {
-                paymaster::set_up_everywhere(&timer).await;
-            }
         }
     });
 
@@ -432,6 +415,9 @@ struct Due {
     response: Option<ObjectView>,
     /// The record's time the evidence was read through.
     through: i64,
+    /// v2: the record's time of the paymaster's `approved`, where the
+    /// deal's clock starts.
+    approved_at: Option<i64>,
 }
 
 /// Look at one agreement on the record.
@@ -439,8 +425,8 @@ struct Due {
 /// OPENS the case, by writing `opened { v, id, window_secs }`, when the
 /// proposal and acceptance have landed and name this adjudicator, one of the
 /// two parties has a landed `dispute` entry, the named paymaster's
-/// `committed` has landed, and it holds terms that hash to the proposal's
-/// commitment (a public proposal carries its own).
+/// `committed` (v1) or `approved` (v2) has landed, and it holds terms that
+/// hash to the proposal's commitment (a public proposal carries its own).
 ///
 /// Reports a ruling DUE when its `opened` entry has landed and either the
 /// other party's `response` has landed or the record's time is past
@@ -468,10 +454,7 @@ async fn look(app: &App, id: &str) -> anyhow::Result<Look> {
     // up to `through` is then in what was read.
     let through = reader.now().await.context("the record's time")?;
     let evidence = record::evidence(reader, id, &agreement, through).await?;
-    let Some(dispute) = record::first(&evidence, "dispute", None) else { return rest(resting) };
-    if !record::committed(reader, id, &agreement).await? {
-        return rest(resting);
-    }
+    let Some(dispute) = record::case_dispute(reader, id, &agreement, &evidence).await? else { return rest(resting) };
     let terms = if agreement.public() {
         agreement.proposal["terms"].clone()
     } else {
@@ -515,7 +498,9 @@ async fn look(app: &App, id: &str) -> anyhow::Result<Look> {
     if row.as_ref().is_some_and(|c| c.failures > 0 && cases::now() < c.retry_at) {
         return rest("open");
     }
+    let approved_at = if agreement.v2() { record::approved(reader, id, &agreement).await?.and_then(|o| o.time) } else { None };
     let due = Due {
+        approved_at,
         disputed_by: dispute.creator.clone(),
         dispute_note: chain::note::read(&dispute.value, id, &terms).map(|n| n.chars().take(2000).collect()),
         agreement,
@@ -632,6 +617,7 @@ async fn rule_inner(app: &App, id: &str, due: Due) -> anyhow::Result<()> {
                 response: due.response.as_ref().map(|r| json!({ "by": r.creator, "note": chain::note::read(&r.value, id, &due.terms), "time": r.time })),
                 opened,
                 window_expired: due.response.is_none(),
+                approved_at: due.approved_at,
             };
             let raw = app.ruler.rule(&file).await?;
             let ruling = llm::validate(&raw, id, &due.terms)?;

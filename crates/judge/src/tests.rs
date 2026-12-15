@@ -2,7 +2,7 @@
 //! when it rules, and what it does after.
 
 use super::*;
-use axum::extract::{Path, Query};
+use axum::extract::Path;
 use std::collections::HashMap;
 
 const ORIGIN: &str = "https://judge.test";
@@ -129,20 +129,20 @@ impl Actor for TestActor {
         self.0.put(&spec.path, &spec.id, JUDGE, serde_json::from_slice(&spec.payload)?);
         Ok("fake".into())
     }
-    async fn sign_in(&self, origin: &str) -> anyhow::Result<String> {
-        Ok(format!("{JUDGE} for {origin}"))
-    }
 }
 
 /// Answers with a canned ruling and keeps what the model would have been given.
 struct FakeRuler {
     ruling: Value,
     seen: Mutex<Vec<Value>>,
+    /// The system prompt each case would have been given.
+    prompts: Mutex<Vec<String>>,
 }
 #[async_trait]
 impl Ruler for FakeRuler {
     async fn rule(&self, case: &CaseFile) -> anyhow::Result<Value> {
         self.seen.lock().unwrap().push(case.for_model());
+        self.prompts.lock().unwrap().push(case.instructions());
         Ok(self.ruling.clone())
     }
 }
@@ -166,13 +166,13 @@ fn app_with(chain: Arc<FakeChain>, ruling: Value, paymasters: Vec<String>) -> (A
         paymasters, price_amount: "5.00".into(), price_currency: "USD".into(), anthropic_api_key: String::new(),
         anthropic_model: "m".into(), dev: true, response_window_secs: WINDOW,
     };
-    let ruler = Arc::new(FakeRuler { ruling, seen: Mutex::new(vec![]) });
+    let ruler = Arc::new(FakeRuler { ruling, seen: Mutex::new(vec![]), prompts: Mutex::new(vec![]) });
     let app = App {
         cfg: Arc::new(cfg), cases: Cases::open(":memory:").unwrap(), seal: Arc::new(seal::SealKey::from_secret([3u8; 64])),
         identity: Arc::new(Identity::new(dir.join("cred.json"))), reader: chain.clone(), writer: chain.clone(),
         actor: Arc::new(TestActor(chain)), ruler: ruler.clone(),
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
-        ruling_now: Default::default(), set_up_at: Default::default(),
+        ruling_now: Default::default(),
     };
     (app, ruler)
 }
@@ -646,29 +646,14 @@ impl Stub {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let hits: Arc<Mutex<Vec<String>>> = Default::default();
-        let (h1, h2, h3, o) = (hits.clone(), hits.clone(), hits.clone(), origin.clone());
-        let router = Router::new()
-            .route(
-                "/api/agreements/:id/look",
-                post(move |Path(id): Path<String>| async move {
-                    h1.lock().unwrap().push(format!("look {id}"));
-                    Json(json!({ "state": "settled" }))
-                }),
-            )
-            .route(
-                "/api/accounts/setup",
-                post(move |Json(b): Json<Value>| async move {
-                    h2.lock().unwrap().push(format!("setup as {}", b["presentation"].as_str().unwrap_or("?")));
-                    Json(json!({ "setup_url": format!("{o}/setup?t=tok1"), "expires_in": 600 }))
-                }),
-            )
-            .route(
-                "/setup",
-                post(move |Query(q): Query<HashMap<String, String>>, body: String| async move {
-                    h3.lock().unwrap().push(format!("form t={} {body}", q.get("t").cloned().unwrap_or_default()));
-                    "saved"
-                }),
-            );
+        let h1 = hits.clone();
+        let router = Router::new().route(
+            "/api/agreements/:id/look",
+            post(move |Path(id): Path<String>| async move {
+                h1.lock().unwrap().push(format!("look {id}"));
+                Json(json!({ "state": "settled" }))
+            }),
+        );
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Self { origin, hits }
     }
@@ -888,23 +873,6 @@ async fn a_replacement_adjudicator_opens_and_the_replaced_one_stands_down() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
-/// To be paid at a paymaster the adjudicator signs in there as itself, asks
-/// for a setup link and posts the form with `payout=on`. A paymaster that
-/// cannot be reached is left for the next try.
-#[tokio::test]
-async fn it_sets_its_account_up_to_be_paid_at_each_paymaster() {
-    let stub = Stub::start().await;
-    let down = "http://127.0.0.1:1".to_string();
-    let (app, _) = app_with(FakeChain::new(), payer_wins(), vec![down.clone(), stub.origin.clone()]);
-    paymaster::set_up_everywhere(&app).await;
-    assert_eq!(stub.hits(), vec![format!("setup as {JUDGE} for {}", stub.origin), "form t=tok1 payout=on".to_string()]);
-    assert!(app.set_up_at.lock().unwrap().contains(&stub.origin));
-    assert!(!app.set_up_at.lock().unwrap().contains(&down));
-    // The retry goes only to the one still missing.
-    paymaster::set_up_everywhere(&app).await;
-    assert_eq!(stub.hits().len(), 2);
-}
-
 /// The listing on the record and the document at
 /// `/.well-known/adjudicator` are the same.
 #[tokio::test]
@@ -985,4 +953,124 @@ async fn sealed_notes_reach_the_model_opened() {
     assert_eq!(seen[0]["response"]["note"], json!("all of it arrived"));
     let text = seen[0].to_string();
     assert!(!text.contains("note_sealed") && text.contains("only half arrived"));
+}
+
+fn terms_v2() -> Value {
+    json!({ "v": 2, "salt": "s", "money_salt": "m", "price": { "amount": "50.00", "currency": "USD" }, "obligations": [],
+        "fees": { "paymaster": "0.50", "adjudicator": "5.00" }, "payment": "on_completion",
+        "schedule": { "deliver_secs": 21600, "review_secs": 21600, "max_revisions": 2 } })
+}
+
+/// A v2 deal: A pays B on completion.
+fn deal_v2() -> Deal {
+    let proposal = json!({ "v": 2, "mode": "commitment", "commitment": commitment(&terms_v2()),
+        "parties": { "proposer": A, "acceptor": B }, "roles": { "payer": A, "payee": B },
+        "adjudicator": JUDGE, "paymaster": PAYMASTER,
+        "fees": { "paymaster": "0.50", "adjudicator": "5.00" }, "payment": "on_completion",
+        "schedule": terms_v2()["schedule"].clone(), "expires_at": 1_900_000_000 });
+    let id = chain::agreement::agreement_id(&proposal);
+    Deal { proposal, id }
+}
+
+impl FakeChain {
+    fn put_paymasters(&self, d: &Deal, entry: &str, more: Value) {
+        let mut v = json!({ "v": 2, "id": d.id });
+        for (k, x) in more.as_object().cloned().unwrap_or_default() {
+            v[k] = x;
+        }
+        self.put(&chain::agreement::writer_path(&d.id, PAYMASTER), entry, PAYMASTER, v);
+    }
+}
+
+/// The money and the payment schedule go in the money part of v2 terms.
+#[test]
+fn v2_terms_put_payment_and_schedule_in_the_money_part() {
+    let money = chain::terms::money_part(&terms_v2());
+    assert_eq!(money["payment"], "on_completion");
+    assert_eq!(money["schedule"]["max_revisions"], 2);
+    let rest = chain::terms::rest_part(&terms_v2());
+    assert!(rest.get("payment").is_none() && rest.get("schedule").is_none() && rest.get("money_salt").is_none());
+}
+
+/// A v2 case opens on the paymaster's `approved`, not `committed`: on a
+/// dispute ordered after the approval, and only while no `paid` came first.
+#[tokio::test]
+async fn a_v2_case_opens_on_the_paymasters_approved() {
+    let chain = FakeChain::new();
+    let d = deal_v2();
+    chain.put_agreement(&d);
+    // A dispute before the approval is not one the deal's clock knows.
+    chain.put_evidence(&d, "ev_early", A, "dispute", json!({}));
+    let (app, _) = app(chain.clone(), payer_wins());
+    let (_, v) = send(&app, &d.id, json!({ "terms": terms_v2() })).await;
+    assert_eq!(v["state"], "waiting");
+    // Escrow's `committed` means nothing to a v2 deal.
+    chain.put_committed(&d);
+    assert_eq!(state(&app, &d.id).await, "waiting");
+    // Approved, not landed yet.
+    chain.put_pending(&chain::agreement::writer_path(&d.id, PAYMASTER), "approved", PAYMASTER, json!({ "v": 2, "id": d.id, "held": false }));
+    assert_eq!(state(&app, &d.id).await, "waiting");
+    chain.put_paymasters(&d, "approved", json!({ "held": false }));
+    assert_eq!(state(&app, &d.id).await, "waiting", "the only dispute came before the approval");
+    chain.put_evidence(&d, "ev_dispute", B, "dispute", json!({}));
+    assert_eq!(state(&app, &d.id).await, "open");
+    assert_eq!(chain.judges(&d, "opened").unwrap().value, json!({ "v": 1, "id": d.id, "window_secs": WINDOW }));
+
+    // Paid before any dispute: the deal is over and nobody is heard.
+    let chain = FakeChain::new();
+    let d = deal_v2();
+    chain.put_agreement(&d);
+    chain.put_paymasters(&d, "approved", json!({ "held": false }));
+    chain.put_paymasters(&d, "paid", json!({ "accepted": "silence", "late": false }));
+    chain.put_evidence(&d, "ev_dispute", A, "dispute", json!({}));
+    let (app2, _) = self::app(chain.clone(), payer_wins());
+    let (_, v) = send(&app2, &d.id, json!({ "terms": terms_v2() })).await;
+    assert_eq!(v["state"], "waiting");
+    assert!(chain.judges(&d, "opened").is_none());
+}
+
+/// A v2 ruling is the sealed v2 plaintext with `fee` naming the side ruled
+/// against (on a split, the side that gets less), whatever the model said;
+/// the model is told about paying at completion, not escrow.
+#[tokio::test]
+async fn a_v2_ruling_puts_the_fee_on_the_losing_side() {
+    let cases = [
+        (json!({ "outcome": "payee", "fee": "escrow", "reasoning": "delivered" }), "payer"),
+        (json!({ "outcome": "payer", "fee": "escrow", "reasoning": "nothing shown" }), "payee"),
+        (json!({ "outcome": "split", "split": { "payee": "30.00", "payer": "20.00" }, "fee": "payee", "reasoning": "most" }), "payer"),
+        (json!({ "outcome": "split", "split": { "payee": "10.00", "payer": "40.00" }, "fee": "payer", "reasoning": "little" }), "payee"),
+    ];
+    for (model, fee) in cases {
+        let chain = FakeChain::new();
+        let d = deal_v2();
+        chain.put_agreement(&d);
+        chain.put_paymasters(&d, "approved", json!({ "held": false }));
+        let approved_at = chain.now();
+        chain.put_evidence(&d, "ev_dispute", A, "dispute", json!({}));
+        let (app, ruler) = app(chain.clone(), model.clone());
+        let (_, v) = send(&app, &d.id, json!({ "terms": terms_v2() })).await;
+        assert_eq!(v["state"], "open");
+        chain.set_time(chain.now() + WINDOW + 1);
+        tick(&app).await;
+        let entry = chain.judges(&d, "ruling").expect("ruled").value;
+        assert_eq!((entry["v"].as_u64(), entry["outcome"].as_str()), (Some(2), model["outcome"].as_str()));
+        let key = chain::ruling::parties_key(&d.id, &terms_v2()).unwrap();
+        let plain = chain::ruling::open(&entry, &d.id, chain::ruling::Copy::Parties, &key).unwrap();
+        assert_eq!(plain["fee"], fee, "{model}");
+        assert_eq!(plain["split"], model["split"]);
+        let seen = ruler.seen();
+        assert_eq!(seen[0]["approved_at"], approved_at);
+        let prompt = &ruler.prompts.lock().unwrap()[0];
+        assert!(prompt.contains("Nothing was held in escrow") && prompt.contains("review_secs") && prompt.contains("max_revisions"), "{prompt}");
+        assert!(!prompt.contains("escrowed"), "{prompt}");
+    }
+
+    // A v1 case keeps its escrow prompt and the model's fee.
+    let (chain, app, ruler, d) = open_case(json!({ "outcome": "payee", "fee": "escrow", "reasoning": "delivered" })).await;
+    chain.set_time(chain.now() + WINDOW + 1);
+    tick(&app).await;
+    let entry = chain.judges(&d, "ruling").expect("ruled").value;
+    assert_eq!(opened_by_a_party(&d, &entry).unwrap()["fee"], "escrow");
+    assert!(ruler.prompts.lock().unwrap()[0].contains("escrowed"));
+    assert!(ruler.seen()[0].get("approved_at").is_none());
 }

@@ -94,7 +94,58 @@ pub struct Agreement {
     pub ruling_commitment: Option<String>,
     pub evidence: Vec<Value>,
     pub references: Vec<Reference>,
+    /// A `v: 2` agreement's fields (agreement-v2.md); absent on a v1 row.
+    #[serde(flatten)]
+    pub v2: Option<V2>,
 }
+
+/// What a `v: 2` row adds: paid at completion, timed by the deal's clock.
+/// Deadlines are on the record's clock and judged against the record's time
+/// as of the rebuild.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct V2 {
+    /// Always 2.
+    pub version: u64,
+    /// `on_completion` | `held`, from the proposal (or a public proposal's terms).
+    pub payment: Option<String>,
+    /// `{ deliver_secs, review_secs, max_revisions }`, as the proposal gives it.
+    pub schedule: Option<Value>,
+    /// The next deadline on the deal's clock: the round's delivery deadline,
+    /// the review window's end, the response deadline of an opened case, or
+    /// the end of a failed charge's grace period. `None` when nothing is due.
+    pub deadline: Option<i64>,
+    /// `payee` (to deliver) | `payer` (to review) | `adjudicator` | `None`.
+    pub waiting_on: Option<String>,
+    /// From the paymaster's `paid`: `acknowledged` | `silence` | `ruled`.
+    pub accepted: Option<String>,
+    /// A round passed its delivery deadline with no delivery: the deal ended.
+    pub missed_delivery: bool,
+    /// Counted requests for changes so far (the round number).
+    pub revisions: u64,
+    pub approved_block: Option<u64>,
+    pub approved_time: Option<i64>,
+    pub held: Option<bool>,
+    pub hold_expires_at: Option<i64>,
+    pub paid_block: Option<u64>,
+    pub paid_time: Option<i64>,
+    /// The `paid` entry's `late`: a `failed` came first.
+    pub late: Option<bool>,
+    pub failed_time: Option<i64>,
+    /// The `unpaid` entry's debt: `{ debtor, creditor, value_band, currency,
+    /// ruled, open }`; `open` is false once `settled` follows it.
+    pub debt: Option<Value>,
+    pub refunded_time: Option<i64>,
+    /// The latest card chargeback entry: `chargeback_opened` |
+    /// `chargeback_won` | `charged_back`.
+    pub chargeback: Option<String>,
+    /// The deal's value band and currency, from the paymaster's `paid`
+    /// entry, else its `unpaid`.
+    pub value_band: Option<String>,
+    pub currency: Option<String>,
+}
+
+/// How long a failed charge has before it becomes a debt (agreement-v2.md).
+pub const GRACE_SECS: i64 = 7 * 86_400;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Attestation {
@@ -768,8 +819,13 @@ fn ag_row(r: &rusqlite::Row) -> rusqlite::Result<Agreement> {
     serde_json::from_str(&row).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
 }
 
-/// Every agreement state, in the order an agreement moves through them.
-pub const STATES: [&str; 8] = ["proposed", "expired", "accepted", "committed", "disputed", "opened", "ruled", "settled"];
+/// Every agreement state, in the order an agreement moves through them: v1
+/// (escrow) first, then the states only a v2 agreement takes. `disputed`,
+/// `ruled` and `settled` are both versions' (a v2 `settled` is a debt paid).
+pub const STATES: [&str; 16] = [
+    "proposed", "expired", "accepted", "committed", "disputed", "opened", "ruled", "settled",
+    "approved", "delivered", "changes", "paid", "failed", "unpaid", "ended", "refunded",
+];
 /// What `role=` accepts on `/v1/agreements`. All but `grantor` are columns.
 pub const ROLES: [&str; 7] = ["proposer", "acceptor", "payer", "payee", "adjudicator", "paymaster", "grantor"];
 pub const DEFAULT_PAGE: u32 = 50;
@@ -1175,11 +1231,18 @@ fn derive(agreements: &[Obj], now: Option<i64>) -> Vec<Derived> {
         let s = |path: &[&str]| norm(&raw(path));
         let (proposer, acceptor, paymaster) = (raw(&["parties", "proposer"]), raw(&["parties", "acceptor"]), raw(&["paymaster"]));
         let acceptance = find(&acceptor, "acceptance").filter(|a| a.block >= proposal.block);
-        let committed = acceptance.and_then(|a| find(&paymaster, "committed").filter(|c| c.block >= a.block));
-        let settled = committed.and_then(|c| find(&paymaster, "settled").filter(|s| s.block >= c.block));
+        let is_v2 = p.get("v").and_then(|v| v.as_u64()) == Some(2);
+        // The money side: escrow's `committed` (v1), the approval (v2).
+        let committed = acceptance.filter(|_| !is_v2).and_then(|a| find(&paymaster, "committed").filter(|c| c.block >= a.block));
+        let approved = acceptance.filter(|_| is_v2).and_then(|a| find(&paymaster, "approved").filter(|c| c.block >= a.block));
+        let money = committed.or(approved);
+        // A paymaster entry ordered at or after `money`.
+        let after = |name: &str| money.and_then(|m| find(&paymaster, name).filter(|e| e.block >= m.block));
+        // v1: paid out. v2: a debt paid, so only after `unpaid`.
+        let unpaid = approved.and_then(|_| after("unpaid"));
+        let settled = if is_v2 { unpaid.and_then(|u| after("settled").filter(|s| s.block >= u.block)) } else { after("settled") };
         // A replacement the paymaster accepted, and whom it names.
-        let replacement = committed
-            .and_then(|c| find(&paymaster, "adjudicator").filter(|r| r.block >= c.block))
+        let replacement = after("adjudicator")
             .and_then(|r| r.json().get("to").and_then(|t| t.as_str()).filter(|t| !t.is_empty()).map(|t| (r, t.to_string())));
         let adjudicator = replacement.as_ref().map(|(_, to)| to.clone()).unwrap_or_else(|| raw(&["adjudicator"]));
         let mut evidence: Vec<&Obj> = objs
@@ -1194,24 +1257,46 @@ fn derive(agreements: &[Obj], now: Option<i64>) -> Vec<Derived> {
             .collect();
         evidence.sort_by_key(|o| (o.block, o.id.clone()));
         let kind = |o: &Obj| o.json().get("kind").and_then(|k| k.as_str()).unwrap_or("").to_string();
-        // No money, no case: a dispute means something once money is committed.
-        let dispute = committed.and_then(|_| evidence.iter().copied().find(|o| kind(o) == "dispute"));
+        let paid = approved.and_then(|_| after("paid"));
+        // v2: the deal's clock, which also decides which dispute counts.
+        let clock = approved.map(|a| walk_clock(a, &p, &evidence, paid, now));
+        // No money, no case: a dispute means something once money is
+        // committed (v1), or while the deal's clock runs (v2).
+        let dispute = match &clock {
+            Some(c) => c.dispute,
+            None => committed.and_then(|_| evidence.iter().copied().find(|o| kind(o) == "dispute")),
+        };
         let opened = dispute.and_then(|d| find(&adjudicator, "opened").filter(|o| o.block >= d.block));
         let ruling = dispute.and_then(|d| find(&adjudicator, "ruling").filter(|r| r.block >= d.block));
         let respond_by = opened.and_then(|o| Some(o.landed_at()? + o.json().get("window_secs")?.as_i64()?));
         // A time in UNIX seconds. The offer has lapsed once the record's time
         // is past it and no acceptance has landed.
         let expires_at = p.get("expires_at").and_then(|e| e.as_i64());
-        let state = if settled.is_some() {
+        let (failed, refunded) = (approved.and_then(|_| after("failed")), approved.and_then(|_| after("refunded")));
+        let chargeback = ["chargeback_opened", "chargeback_won", "charged_back"]
+            .into_iter()
+            .filter_map(|n| approved.and_then(|_| after(n)))
+            .max_by_key(|o| o.block);
+        let state = if refunded.is_some() {
+            "refunded"
+        } else if settled.is_some() {
             "settled"
+        } else if unpaid.is_some() {
+            "unpaid"
+        } else if paid.is_some() {
+            "paid"
+        } else if failed.is_some() {
+            "failed"
         } else if ruling.is_some() {
             "ruled"
-        } else if opened.is_some() {
+        } else if opened.is_some() && !is_v2 {
             "opened"
         } else if dispute.is_some() {
             "disputed"
         } else if committed.is_some() {
             "committed"
+        } else if let Some(c) = &clock {
+            c.state
         } else if acceptance.is_some() {
             "accepted"
         } else if matches!((expires_at, now), (Some(e), Some(now)) if now > e) {
@@ -1221,7 +1306,7 @@ fn derive(agreements: &[Obj], now: Option<i64>) -> Vec<Derived> {
         };
         // Every entry that counts, the proposal first.
         let mut counted: Vec<&Obj> = vec![proposal];
-        counted.extend([acceptance, committed, replacement.as_ref().map(|(r, _)| *r), opened, ruling, settled].into_iter().flatten());
+        counted.extend([acceptance, committed, approved, replacement.as_ref().map(|(r, _)| *r), opened, ruling, paid, failed, unpaid, settled, refunded, chargeback].into_iter().flatten());
         counted.extend(evidence.iter().copied());
         let references: Vec<Reference> = counted.iter().map(|o| Reference::from(*o)).collect();
         let latest = counted.iter().copied().max_by_key(|o| o.block).unwrap_or(proposal);
@@ -1262,9 +1347,140 @@ fn derive(agreements: &[Obj], now: Option<i64>) -> Vec<Derived> {
             ruling_commitment: ruling.and_then(|r| r.json().pointer("/sealed/commitment").and_then(|c| c.as_str()).map(String::from)),
             evidence: evidence.iter().map(|o| evidence_row(o.id.as_str(), o.block, o.landed_at(), &kind(o), &o.json(), public)).collect(),
             references,
+            v2: is_v2.then(|| {
+                let terms = p.get("terms").filter(|_| public);
+                let member = |k: &str| p.get(k).or_else(|| terms.and_then(|t| t.get(k))).cloned();
+                let av = approved.map(|a| a.json()).unwrap_or(Value::Null);
+                let pv = paid.map(|o| o.json()).unwrap_or(Value::Null);
+                let uv = unpaid.map(|o| o.json()).unwrap_or(Value::Null);
+                let from_paid_or_unpaid = |k: &str| -> Option<String> { [&pv, &uv].into_iter().find_map(|v| v.get(k).and_then(|b| b.as_str())).map(String::from) };
+                let c = clock.as_ref();
+                // What is due next, given the state.
+                let (deadline, waiting_on) = match state {
+                    "approved" | "changes" | "delivered" => (c.and_then(|c| c.deadline), c.and_then(|c| c.waiting_on)),
+                    "disputed" => (respond_by, Some("adjudicator")),
+                    "failed" => (failed.and_then(|f| f.landed_at()).map(|t| t + GRACE_SECS), None),
+                    _ => (None, None),
+                };
+                V2 {
+                    version: 2,
+                    payment: member("payment").and_then(|v| v.as_str().map(String::from)),
+                    schedule: member("schedule"),
+                    deadline,
+                    waiting_on: waiting_on.map(String::from),
+                    accepted: pv.get("accepted").and_then(|v| v.as_str()).map(String::from),
+                    missed_delivery: state == "ended",
+                    revisions: c.map_or(0, |c| c.revisions),
+                    approved_block: approved.map(|a| a.block),
+                    approved_time: approved.and_then(|a| a.landed_at()),
+                    held: av.get("held").and_then(|v| v.as_bool()),
+                    hold_expires_at: av.get("hold_expires_at").and_then(|v| v.as_i64()),
+                    paid_block: paid.map(|o| o.block),
+                    paid_time: paid.and_then(|o| o.landed_at()),
+                    late: pv.get("late").and_then(|v| v.as_bool()),
+                    failed_time: failed.and_then(|o| o.landed_at()),
+                    debt: unpaid.map(|u| {
+                        let d = u.json();
+                        json!({ "debtor": d.get("debtor").and_then(|x| x.as_str()).map(norm), "creditor": d.get("creditor").and_then(|x| x.as_str()).map(norm),
+                                "value_band": d.get("value_band"), "currency": d.get("currency"), "ruled": d.get("ruled"), "open": settled.is_none() })
+                    }),
+                    refunded_time: refunded.and_then(|o| o.landed_at()),
+                    chargeback: chargeback.map(|o| o.id.clone()),
+                    value_band: from_paid_or_unpaid("value_band"),
+                    currency: from_paid_or_unpaid("currency"),
+                }
+            }),
         } });
     }
     out
+}
+
+/// Where a v2 deal's clock stands (agreement-v2.md, "The deal's clock").
+struct Clock<'a> {
+    /// `approved` (waiting for the first delivery), `changes` (waiting for a
+    /// redelivery), `delivered` (in review, or accepted and not yet charged)
+    /// or `ended` (a round missed its delivery).
+    state: &'static str,
+    deadline: Option<i64>,
+    waiting_on: Option<&'static str>,
+    revisions: u64,
+    /// The dispute that stopped the clock.
+    dispute: Option<&'a Obj>,
+}
+
+/// Walk a v2 deal's rounds from the approval through the evidence (in the
+/// record's order), against the record's time `now` (with `None` no deadline
+/// has passed). An entry with no record time is skipped: it has met no
+/// deadline. A dispute counts when it lands after the approval, before the
+/// clock ends and before the paymaster's `paid`.
+fn walk_clock<'a>(approved: &Obj, p: &Value, evidence: &[&'a Obj], paid: Option<&Obj>, now: Option<i64>) -> Clock<'a> {
+    let public = p.get("mode").and_then(|m| m.as_str()) == Some("public");
+    let schedule = p.get("schedule").or_else(|| p.get("terms").filter(|_| public).and_then(|t| t.get("schedule")));
+    let secs = |k: &str| schedule.and_then(|s| s.get(k)).and_then(|v| v.as_i64()).filter(|v| *v > 0);
+    let (deliver, review) = (secs("deliver_secs"), secs("review_secs"));
+    let max_revisions = schedule.and_then(|s| s.get("max_revisions")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let side = |path: &str| p.pointer(path).and_then(|v| v.as_str()).map(norm).unwrap_or_default();
+    let (payer, payee) = (side("/roles/payer"), side("/roles/payee"));
+    let mut clock = Clock { state: "approved", deadline: None, waiting_on: Some("payee"), revisions: 0, dispute: None };
+    let Some(start_time) = approved.landed_at() else { return clock };
+    // Timed entries after the approval, with what they are and who wrote them.
+    let entries: Vec<(&'a Obj, i64, String, String)> = evidence
+        .iter()
+        .filter(|o| o.block > approved.block)
+        .filter_map(|o| {
+            let v = o.json();
+            Some((*o, o.landed_at()?, v.get("kind")?.as_str()?.to_string(), norm(v.get("by")?.as_str()?)))
+        })
+        .collect();
+    let counts_as_dispute = |o: &Obj, kind: &str, t: i64, by: i64| kind == "dispute" && t <= by && paid.map_or(true, |p| p.block > o.block);
+    let passed = |t: i64| now.is_some_and(|n| n > t);
+    let (mut start, mut start_block) = (start_time, approved.block);
+    'rounds: loop {
+        // Without a usable schedule no deadline can pass.
+        let deliver_by = deliver.map_or(i64::MAX, |d| start + d);
+        let next = entries.iter().find(|(o, t, kind, by)| {
+            o.block > start_block
+                && ((kind == "delivery" && *by == payee && *t > start && *t <= deliver_by) || counts_as_dispute(o, kind, *t, deliver_by))
+        });
+        let Some((delivery, t, kind, _)) = next else {
+            if passed(deliver_by) {
+                clock.state = "ended";
+                (clock.deadline, clock.waiting_on) = (None, None);
+            } else {
+                clock.state = if clock.revisions == 0 { "approved" } else { "changes" };
+                (clock.deadline, clock.waiting_on) = (deliver.map(|_| deliver_by), Some("payee"));
+            }
+            return clock;
+        };
+        if kind == "dispute" {
+            return Clock { state: "disputed", deadline: None, waiting_on: Some("adjudicator"), dispute: Some(*delivery), ..clock };
+        }
+        let review_by = review.map_or(i64::MAX, |r| t + r);
+        for (o, t, kind, by) in entries.iter().filter(|(o, t, ..)| o.block > delivery.block && *t <= review_by) {
+            if counts_as_dispute(o, kind, *t, review_by) {
+                return Clock { state: "disputed", deadline: None, waiting_on: Some("adjudicator"), dispute: Some(*o), ..clock };
+            }
+            if *by != payer {
+                continue;
+            }
+            match kind.as_str() {
+                "acknowledgement" if o.json().get("ok") != Some(&Value::Bool(false)) => {
+                    // Accepted: what is left is the paymaster's charge.
+                    return Clock { state: "delivered", deadline: None, waiting_on: None, ..clock };
+                }
+                "changes" if clock.revisions < max_revisions => {
+                    clock.revisions += 1;
+                    (start, start_block) = (*t, o.block);
+                    continue 'rounds;
+                }
+                _ => {}
+            }
+        }
+        // Silence: accepted once the window has passed.
+        clock.state = "delivered";
+        (clock.deadline, clock.waiting_on) = if passed(review_by) { (None, None) } else { (review.map(|_| review_by), Some("payer")) };
+        return clock;
+    }
 }
 
 /// What this index keeps and serves of a ruling entry: who won and what the
@@ -2192,7 +2408,7 @@ mod tests {
         let (ix, _) = dashboard();
         assert_eq!(ix.stats().unwrap(), json!({
             "agreements": { "total": 4, "by_status": {
-                "proposed": 1, "expired": 0, "accepted": 2, "committed": 0, "disputed": 0, "opened": 0, "ruled": 0, "settled": 1 } },
+                "proposed": 1, "expired": 0, "accepted": 2, "committed": 0, "disputed": 0, "opened": 0, "ruled": 0, "settled": 1, "approved": 0, "delivered": 0, "changes": 0, "paid": 0, "failed": 0, "unpaid": 0, "ended": 0, "refunded": 0 } },
             // a+bot, a2+bot, b+bot, the judge and the poster, for dan, eve and ops.
             "agents": 5, "grantors": 3, "identities": 7,
             "rulings": { "total": 1, "by_outcome": { "payee": 1 } },
@@ -2306,5 +2522,267 @@ mod tests {
                 reference(BOB, "evidence/", "ev_d", 13),
             ],
         }));
+    }
+
+    // --- agreement.v2: paid at completion -------------------------------
+
+    /// Ten minutes to deliver, five to review, one round of changes.
+    const DELIVER: i64 = 600;
+    const REVIEW: i64 = 300;
+
+    fn proposal_v2(tag: &str, block: u64) -> Obj {
+        let payload = json!({
+            "v": 2, "mode": "commitment", "commitment": format!("sha256:{tag}"),
+            "parties": { "proposer": ALICE, "acceptor": BOB },
+            "roles": { "payer": "alice@x.test", "payee": BOB },
+            "adjudicator": JUDGE, "paymaster": ESCROW,
+            "contribution": { "recipient": "fund@dsp.fyi", "percentage": 1.0 },
+            "fees": { "paymaster": "0.50", "adjudicator": "5.00" },
+            "payment": "on_completion",
+            "schedule": { "deliver_secs": DELIVER, "review_secs": REVIEW, "max_revisions": 1 },
+            "expires_at": T0 + 30 * 86_400 });
+        entry(&agreement_id(&payload), ALICE, "", "proposal", block, payload)
+    }
+    /// A paymaster entry of agreement-v2.
+    fn pm(id: &str, name: &str, block: u64, more: Value) -> Obj {
+        let mut v = json!({ "v": 2, "id": id });
+        for (k, x) in more.as_object().cloned().unwrap_or_default() {
+            v[k] = x;
+        }
+        entry(id, ESCROW, "", name, block, v)
+    }
+    fn ev_with(id: &str, who: &str, eid: &str, block: u64, kind: &str, more: Value) -> Obj {
+        let mut o = evidence(id, who, eid, block, kind);
+        for (k, x) in more.as_object().cloned().unwrap_or_default() {
+            o.value.as_mut().unwrap()[k] = x;
+        }
+        o
+    }
+    /// The one agreement in `objs`, as of the record's time `now`.
+    fn v2_at(objs: &[Obj], now: i64) -> Agreement {
+        derive_agreements(objs, Some(now)).remove(0)
+    }
+    fn v2(a: &Agreement) -> &V2 {
+        a.v2.as_ref().expect("a v2 row")
+    }
+    /// A v2 deal approved at block 12: proposal at 10, acceptance at 11.
+    fn approved_deal() -> (String, Vec<Obj>) {
+        let p = proposal_v2("v2", 10);
+        let id = id_of(&p);
+        let objs = vec![p, acceptance(&id, 11), pm(&id, "approved", 12, json!({ "held": false }))];
+        (id, objs)
+    }
+
+    /// Before any delivery the payee has `deliver_secs` from the approval;
+    /// a delivery opens the payer's review window; an acknowledgement (not
+    /// `ok: false`) or the window's end in silence accepts it, and then
+    /// nobody but the paymaster has anything to do.
+    #[test]
+    fn a_v2_deal_runs_on_its_clock() {
+        let p = proposal_v2("v2", 10);
+        let id = id_of(&p);
+        let a = v2_at(&[p.clone(), acceptance(&id, 11)], at(11));
+        assert_eq!(a.state, "accepted");
+        assert_eq!((v2(&a).version, v2(&a).payment.as_deref(), v2(&a).deadline), (2, Some("on_completion"), None));
+        assert_eq!(v2(&a).schedule, Some(json!({ "deliver_secs": DELIVER, "review_secs": REVIEW, "max_revisions": 1 })));
+        // Escrow's `committed` is not a v2 approval.
+        assert_eq!(v2_at(&[p, acceptance(&id, 11), committed(&id, 12)], at(12)).state, "accepted");
+
+        let (id, mut objs) = approved_deal();
+        let a = v2_at(&objs, at(12));
+        assert_eq!((a.state.as_str(), v2(&a).deadline, v2(&a).waiting_on.as_deref()), ("approved", Some(at(12) + DELIVER), Some("payee")));
+        assert_eq!((v2(&a).approved_block, v2(&a).approved_time, v2(&a).held), (Some(12), Some(at(12)), Some(false)));
+        assert!(a.committed_block.is_none());
+        // A delivery by the payer, or an acknowledgement before any delivery, moves nothing.
+        objs.push(evidence(&id, ALICE, "ev_x", 13, "delivery"));
+        assert_eq!(v2_at(&objs, at(13)).state, "approved");
+        objs.push(evidence(&id, BOB, "ev_d", 14, "delivery"));
+        let a = v2_at(&objs, at(14));
+        assert_eq!((a.state.as_str(), v2(&a).deadline, v2(&a).waiting_on.as_deref()), ("delivered", Some(at(14) + REVIEW), Some("payer")));
+        // Exactly at the end of the window it is still open; past it, accepted in silence.
+        assert_eq!(v2(&v2_at(&objs, at(14) + REVIEW)).waiting_on.as_deref(), Some("payer"));
+        let a = v2_at(&objs, at(14) + REVIEW + 1);
+        assert_eq!((a.state.as_str(), v2(&a).deadline, v2(&a).waiting_on.as_deref()), ("delivered", None, None));
+        // A refusal is ignored; an acknowledgement accepts.
+        let mut refused = objs.clone();
+        refused.push(ev_with(&id, ALICE, "ev_no", 15, "acknowledgement", json!({ "ok": false, "reason": "not_met" })));
+        assert_eq!(v2(&v2_at(&refused, at(15))).waiting_on.as_deref(), Some("payer"));
+        objs.push(evidence(&id, ALICE, "ev_ok", 15, "acknowledgement"));
+        let a = v2_at(&objs, at(15));
+        assert_eq!((a.state.as_str(), v2(&a).waiting_on.as_deref(), v2(&a).missed_delivery), ("delivered", None, false));
+        // Then the paymaster charges.
+        objs.push(pm(&id, "paid", 16, json!({ "accepted": "acknowledged", "late": false })));
+        let a = v2_at(&objs, at(16));
+        assert_eq!((a.state.as_str(), v2(&a).accepted.as_deref(), v2(&a).late, v2(&a).paid_time), ("paid", Some("acknowledged"), Some(false), Some(at(16))));
+        assert_eq!((v2(&a).value_band.as_deref(), v2(&a).currency.as_deref()), (None, None), "this `paid` names no band");
+        let mut banded = objs.clone();
+        banded.last_mut().unwrap().value.as_mut().unwrap()["value_band"] = json!("10-100");
+        banded.last_mut().unwrap().value.as_mut().unwrap()["currency"] = json!("USD");
+        let a = v2_at(&banded, at(16));
+        assert_eq!((v2(&a).value_band.as_deref(), v2(&a).currency.as_deref()), (Some("10-100"), Some("USD")));
+        assert_eq!((v2(&a).deadline, v2(&a).waiting_on.as_deref()), (None, None));
+        assert_eq!(a.references.len(), 7, "proposal, acceptance, approved, paid, three evidence");
+    }
+
+    /// A counted `changes` starts the next round from its own time; one past
+    /// `max_revisions` is ignored and the window keeps running.
+    #[test]
+    fn changes_start_a_new_round() {
+        let (id, mut objs) = approved_deal();
+        objs.push(evidence(&id, BOB, "ev_d1", 14, "delivery"));
+        objs.push(evidence(&id, ALICE, "ev_c1", 15, "changes"));
+        let a = v2_at(&objs, at(15));
+        assert_eq!((a.state.as_str(), v2(&a).revisions, v2(&a).deadline, v2(&a).waiting_on.as_deref()), ("changes", 1, Some(at(15) + DELIVER), Some("payee")));
+        objs.push(evidence(&id, BOB, "ev_d2", 17, "delivery"));
+        let a = v2_at(&objs, at(17));
+        assert_eq!((a.state.as_str(), v2(&a).deadline), ("delivered", Some(at(17) + REVIEW)));
+        // The second request is beyond max_revisions: ignored.
+        objs.push(evidence(&id, ALICE, "ev_c2", 18, "changes"));
+        let a = v2_at(&objs, at(18));
+        assert_eq!((a.state.as_str(), v2(&a).revisions, v2(&a).deadline), ("delivered", 1, Some(at(17) + REVIEW)));
+        assert_eq!(v2(&v2_at(&objs, at(17) + REVIEW + 1)).waiting_on, None, "accepted in silence");
+    }
+
+    /// Nobody writes a missed delivery: a round whose deadline has passed
+    /// with no delivery ends the deal, a late delivery does not revive it,
+    /// and a missed redelivery counts the same.
+    #[test]
+    fn a_missed_delivery_ends_the_deal() {
+        let (id, mut objs) = approved_deal();
+        assert_eq!(v2_at(&objs, at(12) + DELIVER).state, "approved", "at the deadline it is still due");
+        let a = v2_at(&objs, at(12) + DELIVER + 1);
+        assert_eq!((a.state.as_str(), v2(&a).missed_delivery, v2(&a).deadline, v2(&a).waiting_on.as_deref()), ("ended", true, None, None));
+        objs.push(evidence(&id, BOB, "ev_late", 23, "delivery"));
+        assert_eq!(v2_at(&objs, at(23)).state, "ended", "delivered after the deadline: too late");
+        // A dispute after the deal ended is not one the clock knows.
+        objs.push(evidence(&id, ALICE, "ev_dl", 24, "dispute"));
+        assert_eq!(v2_at(&objs, at(24)).state, "ended");
+
+        let (id, mut objs) = approved_deal();
+        objs.push(evidence(&id, BOB, "ev_d1", 14, "delivery"));
+        objs.push(evidence(&id, ALICE, "ev_c1", 15, "changes"));
+        assert_eq!(v2_at(&objs, at(15) + DELIVER).state, "changes");
+        let a = v2_at(&objs, at(15) + DELIVER + 1);
+        assert_eq!((a.state.as_str(), v2(&a).missed_delivery, v2(&a).revisions), ("ended", true, 1));
+        // With no record time nothing passes.
+        assert_eq!(derive_agreements(&objs, None)[0].state, "changes");
+    }
+
+    /// A dispute by either party after the approval and before a charge
+    /// stops the clock: the adjudicator is next. One before the approval, or
+    /// after `paid`, is not counted.
+    #[test]
+    fn a_v2_dispute_stops_the_clock() {
+        let p = proposal_v2("v2", 10);
+        let id = id_of(&p);
+        let early = vec![p, acceptance(&id, 11), evidence(&id, ALICE, "ev_early", 12, "dispute"), pm(&id, "approved", 13, json!({ "held": false }))];
+        assert_eq!(v2_at(&early, at(13)).state, "approved");
+
+        let (id, mut objs) = approved_deal();
+        objs.push(evidence(&id, BOB, "ev_d", 14, "delivery"));
+        objs.push(evidence(&id, BOB, "ev_disp", 15, "dispute"));
+        let a = v2_at(&objs, at(15) + 10 * DELIVER);
+        assert_eq!((a.state.as_str(), v2(&a).waiting_on.as_deref(), v2(&a).deadline), ("disputed", Some("adjudicator"), None));
+        objs.push(opened(&id, JUDGE, 16, 3600));
+        let a = v2_at(&objs, at(16));
+        assert_eq!((a.state.as_str(), v2(&a).deadline, a.opened_time), ("disputed", Some(at(16) + 3600), Some(at(16))));
+        objs.push(ruling(&id, JUDGE, 17));
+        let a = v2_at(&objs, at(17));
+        assert_eq!((a.state.as_str(), v2(&a).waiting_on.as_deref()), ("ruled", None));
+        objs.push(pm(&id, "paid", 18, json!({ "accepted": "ruled", "late": false })));
+        let a = v2_at(&objs, at(18));
+        assert_eq!((a.state.as_str(), v2(&a).accepted.as_deref()), ("paid", Some("ruled")));
+        assert_eq!(a.ruling.as_ref().unwrap()["outcome"], "payee");
+
+        // Paid first: a later dispute changes nothing.
+        let (id, mut objs) = approved_deal();
+        objs.push(evidence(&id, BOB, "ev_d", 14, "delivery"));
+        objs.push(pm(&id, "paid", 15, json!({ "accepted": "silence", "late": false })));
+        objs.push(evidence(&id, ALICE, "ev_disp", 16, "dispute"));
+        objs.push(opened(&id, JUDGE, 17, 3600));
+        let a = v2_at(&objs, at(17));
+        assert_eq!((a.state.as_str(), a.opened_time), ("paid", None));
+    }
+
+    /// The paymaster's charge entries: a failed charge has a grace period,
+    /// then a debt, which `settled` closes; a refund after a ruling for the
+    /// buyer; card chargebacks are shown and move no state.
+    #[test]
+    fn charges_debts_and_refunds() {
+        let (id, mut objs) = approved_deal();
+        objs.push(evidence(&id, BOB, "ev_d", 14, "delivery"));
+        objs.push(evidence(&id, ALICE, "ev_ok", 15, "acknowledgement"));
+        objs.push(pm(&id, "failed", 16, json!({})));
+        let a = v2_at(&objs, at(16));
+        assert_eq!((a.state.as_str(), v2(&a).deadline, v2(&a).failed_time), ("failed", Some(at(16) + GRACE_SECS), Some(at(16))));
+        let debt = json!({ "debtor": "Dan@X.test", "creditor": "eve@y.test", "value_band": "10-100", "currency": "USD", "ruled": false });
+        objs.push(pm(&id, "unpaid", 17, debt));
+        let a = v2_at(&objs, at(17));
+        assert_eq!(a.state, "unpaid");
+        assert_eq!(v2(&a).debt, Some(json!({ "debtor": "Dan@x.test", "creditor": "eve@y.test", "value_band": "10-100", "currency": "USD", "ruled": false, "open": true })));
+        // A `settled` before the debt is not about it.
+        let mut early = objs.clone();
+        early.push(pm(&id, "settled", 16, json!({})));
+        assert_eq!(v2_at(&early, at(17)).state, "unpaid");
+        objs.push(pm(&id, "paid", 18, json!({ "accepted": "acknowledged", "late": true })));
+        assert_eq!(v2_at(&objs, at(18)).state, "unpaid", "paid late, the debt not yet closed");
+        objs.push(pm(&id, "settled", 19, json!({})));
+        let a = v2_at(&objs, at(19));
+        assert_eq!((a.state.as_str(), v2(&a).late, v2(&a).debt.as_ref().unwrap()["open"].clone()), ("settled", Some(true), json!(false)));
+        objs.push(pm(&id, "chargeback_opened", 20, json!({})));
+        let a = v2_at(&objs, at(20));
+        assert_eq!((a.state.as_str(), v2(&a).chargeback.as_deref()), ("settled", Some("chargeback_opened")));
+
+        let (id, mut objs) = approved_deal();
+        objs.push(evidence(&id, ALICE, "ev_disp", 13, "dispute"));
+        objs.push(entry(&id, JUDGE, "", "ruling", 14, json!({ "v": 2, "id": id, "outcome": "payer" })));
+        assert_eq!(v2_at(&objs, at(14)).state, "ruled");
+        objs.push(pm(&id, "refunded", 15, json!({})));
+        let a = v2_at(&objs, at(15));
+        assert_eq!((a.state.as_str(), v2(&a).refunded_time), ("refunded", Some(at(15))));
+    }
+
+    /// A public proposal's schedule and payment are in its terms.
+    #[test]
+    fn a_public_v2_proposal_is_timed_by_its_terms() {
+        let payload = json!({ "v": 2, "mode": "public",
+            "terms": { "v": 2, "price": { "amount": "5.00", "currency": "USD" }, "payment": "held",
+                       "schedule": { "deliver_secs": DELIVER, "review_secs": REVIEW, "max_revisions": 0 } },
+            "parties": { "proposer": ALICE, "acceptor": BOB }, "roles": { "payer": "alice@x.test", "payee": BOB },
+            "adjudicator": JUDGE, "paymaster": ESCROW, "expires_at": T0 + 30 * 86_400 });
+        let id = agreement_id(&payload);
+        let objs = vec![entry(&id, ALICE, "", "proposal", 10, payload), acceptance(&id, 11), pm(&id, "approved", 12, json!({ "held": true, "hold_expires_at": T0 + 9 * 86_400 }))];
+        let a = v2_at(&objs, at(12));
+        assert_eq!((v2(&a).payment.as_deref(), v2(&a).deadline, v2(&a).hold_expires_at), (Some("held"), Some(at(12) + DELIVER), Some(T0 + 9 * 86_400)));
+        assert_eq!(v2_at(&objs, at(12) + DELIVER + 1).state, "ended");
+    }
+
+    /// The v2 fields survive the index (the row is stored as JSON), a v1
+    /// row gains none of them, and the agent counts include the v2 states.
+    #[test]
+    fn the_served_v2_row_and_its_counts() {
+        let ix = Index::open(":memory:").unwrap();
+        let (id, mut objs) = approved_deal();
+        objs[0].grantor = Some("dan@x.test".into());
+        objs.push(evidence(&id, BOB, "ev_d", 14, "delivery"));
+        let v1 = proposal("one", 30);
+        let v1_id = id_of(&v1);
+        objs.extend([v1, acceptance(&v1_id, 31)]);
+        ix.rebuild(&objs, &[], &[], None, &StateRoot { block: 40, state_root: "r".into(), time: Some(at(14) + 60) }).unwrap();
+        let row = json!(ix.agreement(&id).unwrap().unwrap());
+        for (k, want) in [("version", json!(2)), ("state", json!("delivered")), ("payment", json!("on_completion")), ("deadline", json!(at(14) + REVIEW)),
+                          ("waiting_on", json!("payer")), ("accepted", Value::Null), ("missed_delivery", json!(false))] {
+            assert_eq!(row[k], want, "{k}");
+        }
+        assert_eq!(ix.agreement(&id).unwrap().unwrap().v2, derive_agreements(&objs, Some(at(14) + 60)).into_iter().find(|a| a.id == id).unwrap().v2);
+        let v1_row = json!(ix.agreement(&v1_id).unwrap().unwrap());
+        for k in ["version", "payment", "schedule", "deadline", "waiting_on", "accepted", "missed_delivery"] {
+            assert!(v1_row.get(k).is_none(), "a v1 row has no {k}");
+        }
+        let agents = ix.agents_of("dan@x.test").unwrap();
+        assert_eq!(agents[0]["agreements"]["by_status"]["delivered"], 1);
+        assert_eq!(agents[0]["agreements"]["by_status"]["paid"], 0);
+        let page = ix.agreements_page(&AgreementQuery { states: vec!["delivered".into()], ..Default::default() }).unwrap();
+        assert_eq!(ids_of(&page), vec![id.as_str()]);
     }
 }

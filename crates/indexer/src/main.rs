@@ -204,7 +204,7 @@ async fn agreements(State(app): State<App>, Query(q): Query<PartyQ>) -> Response
     }
     let states: Vec<String> = q.status.as_deref().unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
     if states.iter().any(|s| !index::STATES.contains(&s.as_str())) {
-        return bad("status must be one or more of proposed, expired, accepted, committed, disputed, opened, ruled, settled");
+        return bad(&format!("status must be one or more of {}", index::STATES.join(", ")));
     }
     let before = match cursor(q.before.as_deref()) {
         Ok(c) => c,
@@ -708,7 +708,7 @@ mod tests {
         assert_eq!(body["results"], json!([{
             "identity": BOT, "grantor": DAN,
             "first_seen": { "block": 3, "time": 1_764_000_180i64 }, "last_seen": { "block": 12, "time": 1_764_000_720i64 },
-            "agreements": { "total": 3, "by_status": { "proposed": 2, "expired": 0, "accepted": 1, "committed": 0, "disputed": 0, "opened": 0, "ruled": 0, "settled": 0 } },
+            "agreements": { "total": 3, "by_status": { "proposed": 2, "expired": 0, "accepted": 1, "committed": 0, "disputed": 0, "opened": 0, "ruled": 0, "settled": 0, "approved": 0, "delivered": 0, "changes": 0, "paid": 0, "failed": 0, "unpaid": 0, "ended": 0, "refunded": 0 } },
             "has_listing": false, "listings": [],
         }]));
         assert_eq!(get_json(&base, "/v1/agents", &[("grantor", BOT)]).await.1["results"], json!([]));
@@ -754,7 +754,7 @@ mod tests {
         let (status, body) = get_json(&base, "/v1/stats", &[]).await;
         assert_eq!((status, keys(&body)), (200, ENVELOPE.to_vec()));
         assert_eq!(body["results"], json!({
-            "agreements": { "total": 3, "by_status": { "proposed": 2, "expired": 0, "accepted": 1, "committed": 0, "disputed": 0, "opened": 0, "ruled": 0, "settled": 0 } },
+            "agreements": { "total": 3, "by_status": { "proposed": 2, "expired": 0, "accepted": 1, "committed": 0, "disputed": 0, "opened": 0, "ruled": 0, "settled": 0, "approved": 0, "delivered": 0, "changes": 0, "paid": 0, "failed": 0, "unpaid": 0, "ended": 0, "refunded": 0 } },
             "agents": 1, "grantors": 1, "identities": 2,
             "rulings": { "total": 0, "by_outcome": {} },
         }));

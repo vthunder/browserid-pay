@@ -29,6 +29,10 @@ impl Agreement {
     pub fn public(&self) -> bool {
         self.proposal["mode"].as_str() == Some("public")
     }
+    /// A `v: 2` proposal: paid at completion (agreement-v2.md).
+    pub fn v2(&self) -> bool {
+        self.proposal["v"].as_u64() == Some(2)
+    }
     pub fn other_party(&self, who: &str) -> &str {
         if who == self.proposer { &self.acceptor } else { &self.proposer }
     }
@@ -69,6 +73,29 @@ pub async fn read(reader: &dyn ChainReader, id: &str) -> Result<Option<Agreement
 /// The paymaster the proposal names has written `committed`.
 pub async fn committed(reader: &dyn ChainReader, id: &str, a: &Agreement) -> Result<bool> {
     Ok(agr::read_entry(reader, id, &a.paymaster, "committed").await?.is_some_and(|o| landed(&o) && names(&o, id)))
+}
+
+/// The paymaster's landed `approved` entry (agreement-v2), if any.
+pub async fn approved(reader: &dyn ChainReader, id: &str, a: &Agreement) -> Result<Option<ObjectView>> {
+    Ok(agr::read_entry(reader, id, &a.paymaster, "approved").await?.filter(|o| landed(o) && names(o, id)))
+}
+
+/// The dispute a case is about, once the money side is in place. v1
+/// (escrow): the first landed dispute, once the paymaster's `committed` has
+/// landed. v2: the first landed dispute ordered after the paymaster's
+/// `approved`, unless its `paid` is ordered before that dispute (a charge
+/// ends the deal's clock, agreement-v2.md).
+pub async fn case_dispute<'a>(reader: &dyn ChainReader, id: &str, a: &Agreement, evidence: &'a [ObjectView]) -> Result<Option<&'a ObjectView>> {
+    if !a.v2() {
+        let Some(dispute) = first(evidence, "dispute", None) else { return Ok(None) };
+        return Ok(committed(reader, id, a).await?.then_some(dispute));
+    }
+    let Some(approved) = approved(reader, id, a).await? else { return Ok(None) };
+    let Some(dispute) = evidence.iter().find(|o| landed(o) && o.value["kind"].as_str() == Some("dispute") && o.block > approved.block) else {
+        return Ok(None);
+    };
+    let paid = agr::read_entry(reader, id, &a.paymaster, "paid").await?.filter(|o| landed(o) && names(o, id));
+    Ok(paid.map_or(true, |p| p.block > dispute.block).then_some(dispute))
 }
 
 /// Both parties' evidence in the record's order, read through the record's
