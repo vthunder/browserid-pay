@@ -100,6 +100,10 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
+      # What publish.yml fails on: a version already on npm with different
+      # content (NEEDS BUMP). First, before anything can write into the tree.
+      - name: publish drift gate
+        run: node scripts/publish-status.mjs
       - name: install (sdk/agreements)
         working-directory: sdk/agreements
         run: npm ci --ignore-scripts --no-audit --no-fund
