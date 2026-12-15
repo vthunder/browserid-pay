@@ -138,6 +138,10 @@ pub struct V2 {
     /// The latest card chargeback entry: `chargeback_opened` |
     /// `chargeback_won` | `charged_back`.
     pub chargeback: Option<String>,
+    /// The deal's value band and currency, from the paymaster's `paid`
+    /// entry, else its `unpaid`.
+    pub value_band: Option<String>,
+    pub currency: Option<String>,
 }
 
 /// How long a failed charge has before it becomes a debt (agreement-v2.md).
@@ -1348,6 +1352,8 @@ fn derive(agreements: &[Obj], now: Option<i64>) -> Vec<Derived> {
                 let member = |k: &str| p.get(k).or_else(|| terms.and_then(|t| t.get(k))).cloned();
                 let av = approved.map(|a| a.json()).unwrap_or(Value::Null);
                 let pv = paid.map(|o| o.json()).unwrap_or(Value::Null);
+                let uv = unpaid.map(|o| o.json()).unwrap_or(Value::Null);
+                let from_paid_or_unpaid = |k: &str| -> Option<String> { [&pv, &uv].into_iter().find_map(|v| v.get(k).and_then(|b| b.as_str())).map(String::from) };
                 let c = clock.as_ref();
                 // What is due next, given the state.
                 let (deadline, waiting_on) = match state {
@@ -1380,6 +1386,8 @@ fn derive(agreements: &[Obj], now: Option<i64>) -> Vec<Derived> {
                     }),
                     refunded_time: refunded.and_then(|o| o.landed_at()),
                     chargeback: chargeback.map(|o| o.id.clone()),
+                    value_band: from_paid_or_unpaid("value_band"),
+                    currency: from_paid_or_unpaid("currency"),
                 }
             }),
         } });
@@ -2606,6 +2614,12 @@ mod tests {
         objs.push(pm(&id, "paid", 16, json!({ "accepted": "acknowledged", "late": false })));
         let a = v2_at(&objs, at(16));
         assert_eq!((a.state.as_str(), v2(&a).accepted.as_deref(), v2(&a).late, v2(&a).paid_time), ("paid", Some("acknowledged"), Some(false), Some(at(16))));
+        assert_eq!((v2(&a).value_band.as_deref(), v2(&a).currency.as_deref()), (None, None), "this `paid` names no band");
+        let mut banded = objs.clone();
+        banded.last_mut().unwrap().value.as_mut().unwrap()["value_band"] = json!("10-100");
+        banded.last_mut().unwrap().value.as_mut().unwrap()["currency"] = json!("USD");
+        let a = v2_at(&banded, at(16));
+        assert_eq!((v2(&a).value_band.as_deref(), v2(&a).currency.as_deref()), (Some("10-100"), Some("USD")));
         assert_eq!((v2(&a).deadline, v2(&a).waiting_on.as_deref()), (None, None));
         assert_eq!(a.references.len(), 7, "proposal, acceptance, approved, paid, three evidence");
     }

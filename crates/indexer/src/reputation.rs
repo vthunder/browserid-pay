@@ -81,7 +81,9 @@ pub struct Input {
     pub open_debt: bool,
     /// v2, as the payee: a round missed its delivery.
     pub missed_delivery: bool,
-    /// The deal's value band, from the paymaster's attestation or its debt.
+    /// The deal's value band: v2, from the paymaster's `paid` (else
+    /// `unpaid`) entry; v1, from its `agreement:settled` attestation when
+    /// that still names this deal (it is rewritten on each deal).
     pub value_band: Option<String>,
     pub references: Vec<crate::index::Reference>,
 }
@@ -274,11 +276,10 @@ fn classify(a: &Agreement, subject: &str, ruled_att: Option<&Attestation>, settl
             d["open"] == json!(true) && d["debtor"].as_str().is_some_and(|debtor| my_grantor.as_deref() == Some(debtor))
         }),
         missed_delivery: missed && role == "payee",
-        value_band: settled_att
-            .and_then(|t| t.value.get("value_band"))
-            .or_else(|| v2.and_then(|v| v.debt.as_ref()).and_then(|d| d.get("value_band")))
-            .and_then(|b| b.as_str())
-            .map(String::from),
+        value_band: match v2 {
+            Some(v) => v.value_band.clone(),
+            None => settled_att.and_then(|t| t.value.get("value_band")).and_then(|b| b.as_str()).map(String::from),
+        },
         references: a.references.clone(),
     })
 }
@@ -362,7 +363,9 @@ pub fn scorecard(index: &Index, subject: &str, now: Option<i64>) -> Result<Value
     let paid_on_time_pct = (charged_as_payer > 0).then(|| (1000.0 * paid_on_time as f64 / charged_as_payer as f64).round() / 10.0);
     let usual_band = {
         let mut n: std::collections::BTreeMap<usize, usize> = Default::default();
-        for b in counted.iter().filter_map(|i| i.value_band.as_deref()).filter_map(|b| BANDS.iter().position(|x| *x == b)) {
+        // Counted deals and open debts (a debt names its band too).
+        let banded = inputs.iter().filter(|i| i.counted || i.open_debt).filter_map(|i| i.value_band.as_deref());
+        for b in banded.filter_map(|b| BANDS.iter().position(|x| *x == b)) {
             *n.entry(b).or_default() += 1;
         }
         // The most frequent; on a tie, the smaller band.
@@ -726,7 +729,7 @@ mod tests {
                 if late {
                     v.push(pm("failed", block + 5, json!({ "v": 2 })));
                 }
-                v.push(pm("paid", block + 6, json!({ "v": 2, "accepted": "acknowledged", "late": late })));
+                v.push(pm("paid", block + 6, json!({ "v": 2, "accepted": "acknowledged", "late": late, "value_band": band, "currency": "USD" })));
                 paid = true;
             }
             End::Debt | End::DebtSettled => {
@@ -735,7 +738,7 @@ mod tests {
                 v.push(pm("failed", block + 5, json!({ "v": 2 })));
                 v.push(pm("unpaid", block + 6, debt));
                 if matches!(end, End::DebtSettled) {
-                    v.push(pm("paid", block + 7, json!({ "v": 2, "accepted": "acknowledged", "late": true })));
+                    v.push(pm("paid", block + 7, json!({ "v": 2, "accepted": "acknowledged", "late": true, "value_band": band, "currency": "USD" })));
                     v.push(pm("settled", block + 8, json!({ "v": 2 })));
                     paid = true;
                 }
@@ -778,10 +781,13 @@ mod tests {
         assert_eq!((c["counted"].as_u64(), c["paid"].as_u64(), c["paid_on_time"].as_u64(), c["paid_late"].as_u64()), (Some(4), Some(3), Some(1), Some(1)));
         assert_eq!((c["open_debts"].as_u64(), c["missed_deliveries"].as_u64(), c["settled_ok"].as_f64()), (Some(0), Some(0), Some(4.0)));
         assert_eq!(card["components"]["promptness"], 0.9);
-        // The paymaster's `agreement:settled` attestation is one object per
-        // subject, rewritten on each deal: only the latest deal's band is on
-        // the record, so p3's is the only one read.
-        assert_eq!(card["headline"], json!({ "completed": 4, "paid_on_time_pct": 50.0, "usual_band": "100-1k" }));
+        // Each v2 deal's band is on its `paid` entry: two 10-100, one 100-1k.
+        // (The `agreement:settled` attestation is rewritten per deal and
+        // names only p3 by now; it is not what is read for v2.)
+        assert_eq!(card["headline"], json!({ "completed": 4, "paid_on_time_pct": 50.0, "usual_band": "10-100" }));
+        let bands: Vec<Value> = card["inputs"]["agreements"].as_array().unwrap().iter().map(|i| i["value_band"].clone()).collect();
+        // v1 (no attestation names it), the open deal (nothing paid yet), p3, p2, p1.
+        assert_eq!(bands, vec![Value::Null, Value::Null, json!("100-1k"), json!("10-100"), json!("10-100")]);
         assert_eq!(input(&card, &card["inputs"]["agreements"][0]["id"].as_str().unwrap().to_string())["version"], 1);
         let open = card["inputs"]["agreements"].as_array().unwrap().iter().find(|i| i["state"] == "delivered").unwrap();
         assert_eq!((open["counted"].clone(), open["why_not_counted"].clone()), (json!(false), json!("not paid yet")));
@@ -833,10 +839,16 @@ mod tests {
     fn open_debts_weigh_on_the_debtors_account() {
         let deals = || vec![
             deal_v2("ok1", 10, "bob-a@y", "c1@x", "acct-b@y", "acct-c@x", End::Paid { late: false }, "10-100"),
-            deal_v2("debt", 30, "bob-b@y", "d1@z", "acct-b@y", "acct-d@z", End::Debt, "10-100"),
+            deal_v2("debt", 30, "bob-b@y", "d1@z", "acct-b@y", "acct-d@z", End::Debt, "1k-10k"),
         ];
         let ix = build_v2(deals(), vec![]);
         let card = scorecard(&ix, "acct-b@y", NOW).unwrap();
+        // The debt's band is its `unpaid` entry's; one of each, so the smaller.
+        let debt = card["inputs"]["agreements"].as_array().unwrap().iter().find(|i| i["state"] == "unpaid").unwrap();
+        assert_eq!(debt["value_band"], "1k-10k");
+        assert_eq!(card["headline"]["usual_band"], "10-100");
+        let row = ix.agreement(debt["id"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!((row.v2.as_ref().unwrap().value_band.as_deref(), row.v2.as_ref().unwrap().currency.as_deref()), (Some("1k-10k"), Some("USD")));
         assert_eq!((card["counts"]["open_debts"].as_u64(), card["counts"]["paid"].as_u64()), (Some(1), Some(1)));
         assert_eq!(card["headline"]["paid_on_time_pct"], 50.0, "a debt is a charge not paid on time");
         let without = 100.0 * (2.0 / 3.0) * (0.5 + 0.5 * 2f64.log2() / 4.0);
