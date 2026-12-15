@@ -3,12 +3,8 @@ import assert from "node:assert/strict";
 import { writerPath, LOOK_AGAIN_SECS } from "../index.mjs";
 import { fakeWorld } from "./fakes.mjs";
 
-// Short windows so the tests exercise the real timing paths in milliseconds.
-// Local config, never a negotiated term.
-let WINDOWS = {};
-
 async function world() {
-  const w = await fakeWorld({ windows: WINDOWS });
+  const w = await fakeWorld();
   return { ...w, alice: w.alice.sdk, bob: w.bob.sdk };
 }
 
@@ -17,13 +13,13 @@ const TERMS = {
   title: "Summarize 10 papers",
   obligations: [
     { by: "alice@x.test", what: "the ten papers", kind: "input" },
-    { by: "bob@y.test", what: "deliver summaries", kind: "deliverable", depends_on: 0, deadline_at: 1_900_000_000 },
+    { by: "bob@y.test", what: "deliver summaries", kind: "deliverable", depends_on: 0 },
   ],
   price: { amount: "50.00", currency: "USD" },
   evidence: "a delivery commitment plus the summaries sent off-chain",
 };
 
-test("next_step walks both agents through the whole settle path", async () => {
+test("next_step walks both agents through the whole path, to paid", async () => {
   const w = await world();
   try {
 
@@ -55,12 +51,15 @@ test("next_step walks both agents through the whole settle path", async () => {
     // Terms arrive off-chain; now bob accepts.
     await w.bob.accept(p.id, p.terms);
     s = await w.alice.nextStep();
-    assert.equal(s.action, "commit", s.why);
+    assert.equal(s.action, "approve", s.why);
     assert.equal(s.agreement, p.id);
-    // Bob has nothing to do until the money is committed.
-    assert.equal((await w.bob.nextStep()).action, "none");
+    assert.match(s.then, /Nothing is charged now/);
+    // Bob has nothing to do until the deal is approved: his clock starts then.
+    s = await w.bob.nextStep();
+    assert.equal(s.action, "none");
+    assert.match(s.also_waiting[0].why, /Do not start the work before it/);
 
-    await w.alice.commit(p.id);
+    await w.alice.approve(p.id);
 
     // Alice owes the input first; bob's deliverable is blocked on it.
     s = await w.alice.nextStep();
@@ -78,20 +77,25 @@ test("next_step walks both agents through the whole settle path", async () => {
     // With the input met, bob's deliverable unblocks.
     s = await w.bob.nextStep();
     assert.equal(s.action, "deliver", s.why);
-    assert.equal(s.obligation, 1);
+    assert.equal(s.round, 0);
+    assert.ok(s.deliver_by > 0, "with the round's deadline");
     await w.bob.deliver(p.id, { content: "summaries" });
 
-    // Alice settles as payer; bob waits.
-    assert.equal((await w.bob.nextStep()).action, "none");
+    // Alice reviews as payer; bob waits, and is told silence pays him.
+    s = await w.bob.nextStep();
+    assert.equal(s.action, "none");
+    assert.match(s.also_waiting[0].why, /silence until then means it is accepted/);
     s = await w.alice.nextStep();
-    assert.equal(s.action, "settle", s.why);
-    await w.alice.settle(p.id);
+    assert.equal(s.action, "review", s.why);
+    assert.equal(s.revisions_left, 2);
+    assert.match(s.then, /accept_delivery/);
+    await w.alice.acceptDelivery(p.id);
 
     // Finished: both idle, and the goal is closed out by its agreement
-    // settling rather than proposing all over again.
+    // being paid rather than proposing all over again.
     assert.equal((await w.alice.nextStep()).action, "none");
     assert.equal((await w.bob.nextStep()).action, "none");
-    assert.equal(w.alice.listGoals().length, 0, "a settled agreement completes its goal");
+    assert.equal(w.alice.listGoals().length, 0, "a paid agreement completes its goal");
     assert.equal(w.alice.listGoals({ all: true })[0].state, "done");
   } finally {
     await w.close();
@@ -115,6 +119,11 @@ test("the accept step carries enough to judge the work before accepting", async 
     assert.equal(r.i_am_paid.amount, "50.00");
     assert.equal(r.i_pay, null, "bob is the payee, not the payer");
     assert.ok(r.adjudicator, "the adjudicator is named before accepting");
+    // How and when: paid at completion, on the schedule, in words too.
+    assert.equal(r.payment, "on_completion");
+    assert.deepEqual(r.schedule, { deliver_secs: 21600, review_secs: 21600, max_revisions: 2 });
+    assert.match(r.when, /^You are paid when the work is done\. The seller has 6h for each delivery/);
+    assert.match(r.when, /silence means accepted/);
   } finally {
     await w.close();
   }
@@ -125,7 +134,7 @@ test("next_step sends the disputed party to respond", async () => {
   try {
     const p = await w.alice.propose(TERMS, { acceptor: "bob@y.test" });
     await w.bob.accept(p.id, p.terms);
-    await w.alice.commit(p.id);
+    await w.alice.approve(p.id);
     const h = await w.alice.handoff(p.id, { content: "ten papers", obligation: 0 });
     await w.bob.acknowledgeReceipt(p.id, { handoff_id: h.evidence_id, content: "ten papers" });
     await w.bob.deliver(p.id, { content: "summaries" });
@@ -144,10 +153,10 @@ test("next_step sends the disputed party to respond", async () => {
 test("next_step says to look again while an entry a service owes has not appeared", async () => {
   const w = await world();
   try {
-    const T = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable", deadline_at: 1_900_000_000 }] };
+    const T = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable" }] };
     const p = await w.alice.propose(T, { acceptor: "bob@y.test" });
     await w.bob.accept(p.id, p.terms);
-    await w.alice.commit(p.id);
+    await w.alice.approve(p.id);
     await w.bob.deliver(p.id, { content: "the work" });
 
     // The paymaster is unreachable when alice acknowledges: her look fails,
@@ -155,15 +164,15 @@ test("next_step says to look again while an entry a service owes has not appeare
     const real = w.alice.http;
     const down = async (url, o) => (String(url).includes("/look") ? Promise.reject(new Error("connection refused")) : real(url, o));
     w.alice.http = down;
-    const s = await w.alice.settle(p.id);
+    const s = await w.alice.acceptDelivery(p.id);
     assert.equal(s.look.error, "failed");
-    assert.equal((await w.bob.status(p.id)).stage, "acknowledged", "acknowledged, not yet settled");
+    assert.equal((await w.bob.status(p.id)).stage, "accepted", "accepted, not yet charged");
 
     // Bob is owed the price and has not asked yet: he is told to look.
     let b = await w.bob.nextStep();
     assert.equal(b.action, "look", b.why);
     assert.equal(b.agreement, p.id);
-    assert.match(b.why, /paymaster has not settled/);
+    assert.match(b.why, /acknowledged and the paymaster has not charged yet/);
     // Alice asked a moment ago, so she waits rather than hammering it...
     assert.equal((await w.alice.nextStep()).action, "none");
     // ...and is told again once the wait has passed on the record's clock.
@@ -173,11 +182,11 @@ test("next_step says to look again while an entry a service owes has not appeare
     // Bob's look gets through; the paymaster reads the record and settles.
     const looked = await w.bob.look(p.id);
     assert.equal(looked.asked, "paymaster");
-    assert.deepEqual(looked.result, { state: "settled" });
-    assert.equal((await w.bob.status(p.id)).stage, "settled");
+    assert.deepEqual(looked.result, { state: "paid" });
+    assert.equal((await w.bob.status(p.id)).stage, "paid");
     assert.equal((await w.bob.nextStep()).action, "none");
     assert.equal((await w.alice.nextStep()).action, "none");
-    assert.deepEqual(await w.bob.look(p.id), { id: p.id, stage: "settled", asked: null }, "nothing is owed any more");
+    assert.deepEqual(await w.bob.look(p.id), { id: p.id, stage: "paid", asked: null }, "nothing is owed any more");
   } finally {
     await w.close();
   }
@@ -187,15 +196,15 @@ test("a stuck agreement does not block a new goal, and goals run in parallel", a
   const w = await world();
   try {
 
-    // Reproduce the live situation: accepted and committed, then alice stops
-    // before handing over the input. The money sits committed.
+    // Reproduce the live situation: accepted and approved, then alice stops
+    // before handing over the input. The seller's clock is running.
     const g1 = w.alice.addGoal({ summary: "first job", counterparty: "bob@y.test", terms: TERMS });
     const p1 = await w.alice.propose(TERMS, { acceptor: "bob@y.test", goal: g1.id });
     await w.bob.accept(p1.id, p1.terms);
-    await w.alice.commit(p1.id);
+    await w.alice.approve(p1.id);
 
     // Alice is told to hand off — the stuck agreement is the priority, since
-    // real money is committed to it.
+    // it is approved and on the clock.
     let s = await w.alice.nextStep();
     assert.equal(s.action, "handoff");
     assert.equal(s.agreement, p1.id);
@@ -262,11 +271,11 @@ test("a standing inbound policy never sources or proposes, and rides on accept d
     assert.equal(s.policy[0].accept_if, "short-form writing I can do myself");
     assert.ok(s.review, "and the review block is still there to judge against");
 
-    // Settling the agreement does not finish the standing policy.
+    // A paid agreement does not finish the standing policy.
     await w.bob.accept(p.id, p.terms);
-    await w.alice.commit(p.id);
+    await w.alice.approve(p.id);
     await w.bob.deliver(p.id, { content: "x" });
-    await w.alice.settle(p.id);
+    await w.alice.acceptDelivery(p.id);
     const still = w.bob.listGoals();
     assert.equal(still.length, 1, "the policy outlives the agreement");
     assert.equal(still[0].state, "standing");
@@ -290,115 +299,145 @@ test("updating a standing policy does not drag it into the errand pipeline", asy
   }
 });
 
-test("next_step drives the response window from both sides", async () => {
-  WINDOWS = { response: "PT1H" };
+test("next_step drives the rounds: changes go back to the seller with the note, the next delivery back to the buyer", async () => {
   const w = await world();
   try {
-    const TERMS_D = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable", deadline_at: 1_900_000_000 }] };
-    const p = await w.alice.propose(TERMS_D, { acceptor: "bob@y.test" });
+    const T = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable" }] };
+    const p = await w.alice.propose(T, { acceptor: "bob@y.test", schedule: { max_revisions: 1 } });
     await w.bob.accept(p.id, p.terms);
-    await w.alice.commit(p.id);
+    await w.alice.approve(p.id);
     await w.bob.deliver(p.id, { content: "the work" });
 
-    // Alice is on the clock and is told what her three options are.
+    // Alice is on the clock and is told her options.
     let s = await w.alice.nextStep();
-    assert.equal(s.action, "settle");
-    assert.ok(s.response_due_at > 0, "with a deadline attached");
-    assert.match(s.then, /not_received/);
-    // Bob has nothing to do while her window runs — he cannot claim a lapse yet.
+    assert.equal(s.action, "review");
+    assert.ok(s.review_by > 0, "with a deadline attached");
+    assert.match(s.then, /request_changes says what to fix and starts another round \(1 left\)/);
     assert.equal((await w.bob.nextStep()).action, "none");
 
-    // She says it never arrived. That stops the clock and hands it back to him.
-    await w.alice.settle(p.id, { ok: false, reason: "not_received" });
+    // She asks for changes: the note is sealed on the record, and the deal goes back to him.
+    const ch = await w.alice.requestChanges(p.id, "the second section is missing");
+    assert.equal(ch.evidence.kind, "changes");
+    assert.equal(ch.evidence.note, undefined, "the note is not in the clear on a private deal");
+    assert.ok(ch.evidence.note_sealed);
+    const st = await w.bob.status(p.id);
+    assert.deepEqual([st.stage, st.clock.round, st.clock.revisions_left, st.turn], ["changes", 1, 0, "payee"]);
+    assert.equal(st.next_deadline, st.evidence.find((e) => e.kind === "changes").time + p.terms.schedule.deliver_secs, "the next round runs from the request on the record");
     s = await w.bob.nextStep();
     assert.equal(s.action, "deliver", s.why);
-    assert.match(s.then, /restarts their window/);
-    // And she is not asked to answer again until he cures.
+    assert.equal(s.round, 1);
+    assert.equal(s.changes_asked, "the second section is missing", "the seller reads what to fix");
     assert.equal((await w.alice.nextStep()).action, "none");
 
-    // He cures; her clock restarts.
-    await w.bob.deliver(p.id, { content: "the work, actually sent" });
-    assert.equal((await w.alice.nextStep()).action, "settle");
+    // He delivers again; her review restarts, with no rounds of changes left.
+    await w.bob.deliver(p.id, { content: "the work, complete" });
+    s = await w.alice.nextStep();
+    assert.equal(s.action, "review");
+    assert.equal(s.revisions_left, 0);
+    assert.match(s.then, /no rounds of changes are left/);
+    await assert.rejects(w.alice.requestChanges(p.id, "and another thing"), (e) => e.code === "no_revisions_left");
+    await assert.rejects(w.alice.requestChanges(p.id, ""), (e) => e.code === "bad_request");
+    await assert.rejects(w.bob.requestChanges(p.id, "me too"), (e) => e.code === "not_payer");
 
-    // She accepts: settled, and neither side has anything left.
-    await w.alice.settle(p.id);
+    await w.alice.acceptDelivery(p.id);
     assert.equal((await w.alice.nextStep()).action, "none");
     assert.equal((await w.bob.nextStep()).action, "none");
+    assert.deepEqual((await w.bob.status(p.id)).clock.rounds.map((r) => r.ended), ["changes", "accepted"]);
   } finally {
     await w.close();
   }
 });
 
-test("refusing a delivery pays nobody", async () => {
-  WINDOWS = { response: "PT1H" };
+test("silence past the review window is acceptance: the paymaster charges on a look", async () => {
   const w = await world();
   try {
-    const TERMS_D = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable", deadline_at: 1_900_000_000 }] };
-    const p = await w.alice.propose(TERMS_D, { acceptor: "bob@y.test" });
-    await w.bob.accept(p.id, p.terms);
-    await w.alice.commit(p.id);
-    await w.bob.deliver(p.id, { content: "x" });
-
-    const refusal = await w.alice.settle(p.id, { ok: false, reason: "not_received" });
-    assert.equal(refusal.look, undefined, "a refusal is evidence only: the paymaster is not told to look");
-    assert.equal((await w.alice.status(p.id)).stage, "delivered");
-    assert.equal(refusal.evidence.ok, false);
-    assert.equal(refusal.evidence.reason, "not_received");
-    // And a refusal has to say which kind it is.
-    await assert.rejects(w.alice.settle(p.id, { ok: false }), /bad_request/);
-    await assert.rejects(w.alice.settle(p.id, { ok: false, reason: "dunno" }), /bad_request/);
-  } finally {
-    await w.close();
-  }
-});
-
-test("an unanswered delivery sends the deliverer to the adjudicator, and the recipient can still answer", async () => {
-  WINDOWS = { response: "PT1M" };
-  const w = await world();
-  try {
-    const T = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable", deadline_at: 1_900_000_000 }] };
+    const T = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable" }] };
     const p = await w.alice.propose(T, { acceptor: "bob@y.test" });
     await w.bob.accept(p.id, p.terms);
-    await w.alice.commit(p.id);
+    await w.alice.approve(p.id);
     await w.bob.deliver(p.id, { content: "the work" });
     // The window lapses because the RECORD's clock moved, not this machine's.
-    // Sleeping would prove nothing: deadlines are read against the record.
-    w.chain.advance(61);
+    w.chain.advance(p.terms.schedule.review_secs + 1);
 
-    const obs = await w.bob.obligations(p.id);
-    assert.equal(obs[0].state, "unanswered", "silence settles nothing");
-    assert.equal(obs[0].met_at, null);
-
-    // Bob is not handed the money — he is pointed at the adjudicator.
+    let st = await w.bob.status(p.id);
+    assert.deepEqual([st.stage, st.clock.accepted, st.payment_state, st.turn], ["accepted", "silence", "due", "paymaster"]);
+    // It is too late to answer: the delivery is accepted.
+    await assert.rejects(w.alice.acceptDelivery(p.id), (e) => e.code === "not_in_review" && /accepted in silence/.test(e.message));
+    await assert.rejects(w.alice.requestChanges(p.id, "late"), (e) => e.code === "not_in_review");
+    // Bob is owed and tells the paymaster to look.
     const b = await w.bob.nextStep();
-    assert.equal(b.action, "dispute", b.why);
-    assert.match(b.then, /unopened commitment counts as undelivered/);
-    assert.match(b.then, /cheaper than a ruling/);
+    assert.equal(b.action, "look", b.why);
+    assert.match(b.why, /accepted in silence/);
+    await w.bob.look(p.id);
+    st = await w.alice.status(p.id);
+    assert.deepEqual([st.stage, st.outcome, st.done], ["paid", "silence", true]);
+    assert.deepEqual(st.paid, { v: 2, id: p.id, accepted: "silence", late: false });
+  } finally {
+    await w.close();
+  }
+});
 
-    // Alice has not lost her say by being slow: she is still told to answer.
-    const a = await w.alice.nextStep();
-    assert.equal(a.action, "settle");
-    assert.equal(a.overdue, true);
-    assert.match(a.then, /still answer/);
+test("a missed delivery ends the deal: nothing is charged and nobody writes anything", async () => {
+  const w = await world();
+  try {
+    const T = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable" }] };
+    const p = await w.alice.propose(T, { acceptor: "bob@y.test", schedule: { deliver_secs: 600 } });
+    await w.bob.accept(p.id, p.terms);
+    await w.alice.approve(p.id);
+    w.chain.advance(601);
+    // A delivery after the deadline does not count.
+    await w.bob.deliver(p.id, { content: "too late" });
+    const st = await w.alice.status(p.id);
+    assert.deepEqual([st.stage, st.done, st.outcome, st.payment_state, st.clock.missed_delivery], ["ended", true, "missed_delivery", "none", true]);
+    assert.equal(st.clock.rounds[0].ended, "missed");
+    assert.equal((await w.alice.nextStep()).action, "none");
+    assert.equal((await w.bob.nextStep()).action, "none");
+    assert.deepEqual(await w.alice.look(p.id), { id: p.id, stage: "ended", asked: null });
+    assert.equal(w.paymaster.accounts.get("al@people.test").balance, 100000);
+  } finally {
+    await w.close();
+  }
+});
 
-    // And answering late still works and settles it properly.
-    await w.alice.settle(p.id);
-    assert.equal((await w.bob.obligations(p.id))[0].state, "met");
+test("a failed charge: the payer is told to add funds, funding retries it, and a week unpaid is a debt", async () => {
+  const w = await world();
+  try {
+    const T = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable" }] };
+    const p = await w.alice.propose(T, { acceptor: "bob@y.test" });
+    await w.bob.accept(p.id, p.terms);
+    await w.alice.approve(p.id);
+    await w.bob.deliver(p.id, { content: "the work" });
+    w.paymaster.account("al@people.test", { balance: 1000 }); // 10.00: not enough
+    await w.alice.acceptDelivery(p.id);
+    let st = await w.alice.status(p.id);
+    assert.deepEqual([st.stage, st.payment_state, st.turn, st.next_deadline_is], ["failed", "failed", "payer", "debt"]);
+    let s = await w.alice.nextStep();
+    assert.equal(s.action, "add_funds", s.why);
+    assert.equal((await w.bob.nextStep()).action, "none");
+
+    // A week on, unpaid: a debt. Funding then pays it, late, and settles it.
+    w.chain.advance(7 * 86400 + 1);
+    await w.bob.look(p.id);
+    st = await w.alice.status(p.id);
+    assert.deepEqual([st.stage, st.unpaid.debtor, st.unpaid.creditor], ["unpaid", "al@people.test", "bo@people.test"]);
+    const fund = await fetch(`${w.paymaster.origin}/api/accounts/fund`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ presentation: w.manager.grantOf("al@people.test"), amount: "100.00" }) });
+    assert.equal(fund.status, 200);
+    st = await w.alice.status(p.id);
+    assert.deepEqual([st.stage, st.done, st.payment_state, st.paid.late], ["settled", true, "settled", true]);
   } finally {
     await w.close();
   }
 });
 
 test("a dispute the adjudicator never ruled on sends both parties to replace it", async () => {
-  WINDOWS = {};
   const w = await world();
   try {
     w.judge.rules = false; // it opens the case, then never rules
     await w.addAdjudicator("judge2@dsp.fyi");
-    const T = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable", deadline_at: 1_900_000_000 }] };
+    const T = { ...TERMS, obligations: [{ by: "bob@y.test", what: "the work", kind: "deliverable" }] };
     const p = await w.alice.propose(T, { acceptor: "bob@y.test" });
     await w.bob.accept(p.id, p.terms);
-    await w.alice.commit(p.id);
+    await w.alice.approve(p.id);
     await w.bob.deliver(p.id, { content: "x" });
     await w.alice.dispute(p.id, { note: "not what I asked for" });
     await w.bob.respond(p.id, { reveal: true });

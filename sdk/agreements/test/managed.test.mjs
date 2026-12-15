@@ -11,7 +11,7 @@ import { FakeAgent, fakeWorld, fakePresentation, fakeManagedGrant, fakeVerify, R
 
 const TERMS = {
   title: "Summarize 10 papers",
-  obligations: [{ by: "bob@y.test", what: "deliver summaries", deadline_at: 1_900_000_000 }],
+  obligations: [{ by: "bob@y.test", what: "deliver summaries" }],
   price: { amount: "50.00", currency: "USD" },
 };
 const refusedWith = (code) => (e) => e.code === code;
@@ -118,7 +118,7 @@ test("a managed agent holding no usable grant asks its manager, not its person",
   assert.equal(plain.cards.length, 1, "asked its person, as an ordinary agent is");
 });
 
-test("managed agents go through the whole flow; commit still goes through the manager on the person's own grant", async () => {
+test("managed agents go through the whole flow; approval still goes through the manager on the person's own grant", async () => {
   const w = await fakeWorld({ managed: true });
   try {
     const p = await w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test" });
@@ -131,18 +131,18 @@ test("managed agents go through the whole flow; commit still goes through the ma
     assert.deepEqual([acc.author, acc.grantor], ["bob@y.test", "bo@people.test"]);
     assert.deepEqual([w.alice.agent.cards, w.bob.agent.cards], [[], []], "neither person was asked for a grant");
 
-    // Commit: the agent signs in to the manager as itself (four objects, its
+    // Approval: the agent signs in to the manager as itself (four objects, its
     // own grant); the manager presents the PERSON's pay: grant (four objects).
-    assert.deepEqual(await w.alice.sdk.commit(p.id), { state: "committed" });
+    assert.deepEqual(await w.alice.sdk.approve(p.id), { state: "approved", held: false });
     assert.deepEqual(w.alice.agent.cards, [[{ audience: w.manager.origin, scopes: ["login"], self: true }]], "the one ask is the agent's own sign-in to its manager");
-    const asked = w.manager.calls.find((x) => x.path === "/api/commit").body.presentation;
-    const paid = w.paymaster.calls.find((x) => x.path === "/api/commit").body.presentation;
+    const asked = w.manager.calls.find((x) => x.path === "/api/approve").body.presentation;
+    const paid = w.paymaster.calls.find((x) => x.path === "/api/approve").body.presentation;
     assert.deepEqual([asked.split("~").length, paid.split("~").length], [4, 4]);
     const grant = presentationRecords(paid);
     assert.deepEqual([grant.managed, grant.root.grantor, grant.root.grantee], [false, "al@people.test", MANAGER]);
-    assert.equal((await w.chain.get(writerPath(p.id, PAYMASTER), "committed")).author, PAYMASTER);
+    assert.equal((await w.chain.get(writerPath(p.id, PAYMASTER), "approved")).author, PAYMASTER);
 
-    // Deliver, dispute, respond, ruling, settled: all on chains.
+    // Deliver, dispute, respond, ruling, paid: all on chains.
     const d = await w.bob.sdk.deliver(p.id, { content: { summaries: ["five of ten"] } });
     const disp = await w.alice.sdk.dispute(p.id, { note: "only half delivered" });
     assert.deepEqual(disp.material, { matched: ["terms"], state: "open" });
@@ -150,15 +150,17 @@ test("managed agents go through the whole flow; commit still goes through the ma
     const resp = await w.bob.sdk.respond(p.id, { note: "here are the five", reveal: true });
     assert.deepEqual(resp.material.map((m) => m.matched), [[d.evidence_id]]);
     const st = await w.alice.sdk.status(p.id);
-    assert.deepEqual([st.stage, st.outcome], ["settled", "ruled"]);
+    assert.deepEqual([st.stage, st.outcome], ["paid", "ruled"]);
 
-    // And the acknowledged path.
+    // And the accepted path, with a round of changes on the way.
     const p2 = await w.alice.sdk.propose({ ...TERMS, title: "second" }, { acceptor: "bob@y.test" });
     await w.bob.sdk.accept(p2.id, p2.terms);
-    await w.alice.sdk.commit(p2.id);
+    await w.alice.sdk.approve(p2.id);
+    await w.bob.sdk.deliver(p2.id, { content: "nine of ten" });
+    await w.alice.sdk.requestChanges(p2.id, "the tenth is missing");
     await w.bob.sdk.deliver(p2.id, { content: "all ten" });
-    await w.alice.sdk.settle(p2.id, { note: "great" });
-    assert.equal((await w.alice.sdk.status(p2.id)).stage, "settled");
+    await w.alice.sdk.acceptDelivery(p2.id, { note: "great" });
+    assert.equal((await w.alice.sdk.status(p2.id)).stage, "paid");
     for (const o of w.chain.objects.filter((x) => x.headers?.["Auth-Cert"])) {
       assert.equal(o.headers["Auth-Cert"].split("~").length, 7, `${o.path}${o.id} was written on a chain`);
     }
@@ -174,11 +176,11 @@ test("not_your_agent is unchanged for a chained write: the owner behind the agen
     w.manager.connectAgent("alice@x.test", "da@people.test");
     const p = await w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test" });
     await w.bob.sdk.accept(p.id, p.terms);
-    await assert.rejects(w.alice.sdk.commit(p.id), refusedWith("not_your_agent"));
+    await assert.rejects(w.alice.sdk.approve(p.id), refusedWith("not_your_agent"));
     // The manager is not the person behind the entry either.
     assert.notEqual((await w.chain.get(writerPath(p.id, "alice@x.test"), "proposal")).grantor, MANAGER);
     w.manager.connectAgent("alice@x.test", "al@people.test");
-    assert.deepEqual(await w.alice.sdk.commit(p.id), { state: "committed" });
+    assert.deepEqual(await w.alice.sdk.approve(p.id), { state: "approved", held: false });
   } finally { await w.close(); }
 });
 
@@ -195,16 +197,17 @@ test("a chain presented to the paymaster reaches the agent's own account at most
       const r = await fetch(`${w.paymaster.origin}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       return [r.status, await r.json()];
     };
-    // A `pay:commit` passed down the chain commits nothing.
+    // A `pay:charge` passed down the chain approves nothing.
     const cap = { amount: "1000.00", currency: "USD", window: "P1M" };
-    const [status, body] = await post("/api/commit", { presentation: chainFor([{ scope: "pay:commit", cap }]), agreement: p.id, terms: {} });
+    const [status, body] = await post("/api/approve", { presentation: chainFor([{ scope: "pay:charge", cap }]), agreement: p.id, terms: {} });
     assert.deepEqual([status, body.error], [403, "no_grant"]);
-    assert.equal(await w.chain.get(writerPath(p.id, PAYMASTER), "committed"), null);
-    assert.equal((await post("/api/accounts/setup", { presentation: chainFor(["pay:setup"]) }))[0], 403);
+    assert.equal(await w.chain.get(writerPath(p.id, PAYMASTER), "approved"), null);
+    assert.equal((await post("/api/accounts/status", { presentation: chainFor(["pay:read"]) }))[0], 403);
+    assert.equal((await post("/api/accounts/fund", { presentation: chainFor(["pay:fund"]), amount: "5.00" }))[0], 403);
     // Signed in (`login`, no `pay:`): its own account, not al's.
-    const [ok, own] = await post("/api/accounts/setup", { presentation: chainFor(["login"]) });
-    assert.equal(ok, 200);
-    await fetch(own.setup_url, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "payout=on" });
-    assert.equal(w.paymaster.accounts.get("alice@x.test").can_be_paid, true);
+    w.paymaster.account("alice@x.test", { balance: 700 });
+    const [ok, own] = await post("/api/accounts/status", { presentation: chainFor(["login"]) });
+    assert.deepEqual([ok, own.balance], [200, "7.00"]);
+    assert.equal(w.paymaster.accounts.get("al@people.test").balance, 100000, "al's money was never reachable");
   } finally { await w.close(); }
 });

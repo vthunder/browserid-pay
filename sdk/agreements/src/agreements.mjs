@@ -1,9 +1,12 @@
-// The verbs: propose, accept, commit, deliver, settle, dispute, respond, look,
-// and status. Wire shapes: docs/specs/agreement-v1.md.
+// The verbs: propose, accept, approve, deliver, acceptDelivery,
+// requestChanges, dispute, respond, look, and status. Wire shapes:
+// docs/specs/agreement-v2.md (paying at completion), on top of
+// docs/specs/agreement-v1.md.
 //
 // An agent makes the deal on the record under its record-write grant. It never
-// signs in to the paymaster: its manager commits the money, and the paymaster
-// and the adjudicator act on what the record shows when told to look.
+// signs in to the paymaster: its manager asks the paymaster to approve the
+// deal, nothing is charged until the work is accepted, and the paymaster and
+// the adjudicator act on what the record shows when told to look.
 import { randomBytes, createHash } from "node:crypto";
 import { canonicalize, commitment, sha256hex, termsParts, termsCommitment, agreementId, isAgreementId } from "./jcs.mjs";
 import { buildEnvelope, chainKey } from "./envelope.mjs";
@@ -43,6 +46,41 @@ export const DEFAULT_OBLIGATION_DEADLINE = "P7D";
 /** How long a proposal stands before it can no longer be accepted. */
 export const DEFAULT_PROPOSAL_EXPIRY = "PT6H";
 
+// ---- agreement.v2: payment and schedule (agreement-v2.md "Terms") ------------
+
+/** How the buyer pays: when the work is done, or against a card hold placed at approval. */
+export const PAYMENTS = ["on_completion", "held"];
+/** The schedule a deal gets when the proposer names none, per payment kind. */
+export const DEFAULT_SCHEDULES = {
+  on_completion: { deliver_secs: 21600, review_secs: 21600, max_revisions: 2 },
+  held: { deliver_secs: 21600, review_secs: 21600, max_revisions: 1 },
+};
+/** A grace day: a held deal must end at least this long before its hold expires. */
+export const HOLD_MARGIN_SECS = 86400;
+
+/**
+ * The full schedule for `payment`: the members given, the defaults for the
+ * rest. Throws `bad_schedule` for a payment kind or a member out of range
+ * (whole seconds > 0; `max_revisions` 0 to 10).
+ */
+export function scheduleFor(payment = "on_completion", schedule = {}) {
+  if (!PAYMENTS.includes(payment)) throw new AgreementError("bad_schedule", `payment must be one of ${PAYMENTS.join(", ")}`);
+  const s = { ...DEFAULT_SCHEDULES[payment], ...Object.fromEntries(Object.entries(schedule || {}).filter(([, v]) => v != null)) };
+  checkSchedule(s);
+  return { deliver_secs: s.deliver_secs, review_secs: s.review_secs, max_revisions: s.max_revisions };
+}
+
+function checkSchedule(s) {
+  const whole = (x) => Number.isInteger(x) && x > 0;
+  if (!s || typeof s !== "object") throw new AgreementError("bad_schedule", "no schedule");
+  if (!whole(s.deliver_secs)) throw new AgreementError("bad_schedule", "deliver_secs must be whole seconds > 0");
+  if (!whole(s.review_secs)) throw new AgreementError("bad_schedule", "review_secs must be whole seconds > 0");
+  if (!Number.isInteger(s.max_revisions) || s.max_revisions < 0 || s.max_revisions > 10) throw new AgreementError("bad_schedule", "max_revisions must be 0 to 10");
+}
+
+/** The longest a deal can run: `(deliver_secs + review_secs) × (1 + max_revisions)`. */
+export const longestRun = (s) => (s.deliver_secs + s.review_secs) * (1 + s.max_revisions);
+
 /** ISO-8601 duration → seconds. Days/hours/minutes/seconds only. */
 export function windowSecs(iso) {
   const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(String(iso || ""));
@@ -68,7 +106,7 @@ export function agreementPath(id) {
  * One writer's own place in an agreement. `writer` is its record identity,
  * used as one path segment. Only that writer may create here, so an entry is
  * read at its writer's place and nowhere else: the proposal and acceptance at
- * their party's, `committed` and `settled` at the paymaster's, `opened` and the
+ * their party's, `approved`, `paid` and the rest at the paymaster's, `opened` and the
  * ruling at the adjudicator's.
  */
 export function writerPath(id, writer) {
@@ -123,7 +161,7 @@ export class AgreementError extends Error {
  * @param {DeviceAgent} o.agent     from @browserid-ng/agent (email, deviceCert, addGrant, assertionFor, assertionWithAccessKey). A MANAGED agent is one that already holds the grants its manager handed it (`agent.addManagedGrant(bundle)` for the record, and for the relay if it messages): it then writes on a chain of seven objects, is never asked to obtain a grant for those audiences, and everything else is the same.
  * @param {function} [o.renewGrant] async (audience) => grant | null — a fresh grant from its manager for `audience`, when the held one is about to run out: for a managed agent the five objects of a managed grant (an agent record lasts a day), and for the manager's own origin the agent's sign-in there (`warrant~config_cert`).
  * @param {object} [o.chain]        { get, list, now, submit } — default DaemonChain
- * @param {string} [o.manager]      origin of the manager that commits money for this agent's person (needed by `check` and `commit`)
+ * @param {string} [o.manager]      origin of the manager that has deals approved for this agent's person (needed by `check` and `approve`)
  * @param {function} [o.sleep]      async (ms) => void — how the agent waits between polls of a request (default: a timer)
  * @param {function} [o.obtainWarrants] async (grants: [{audience, scopes, self?}]) => void — file ONE consent request for all of them (default: requestWarrants at the broker + onApproveUrl). `self: true` marks a sign-in as the agent itself, not a grant from its person.
  * @param {function} [o.obtainWarrant] single-grant variant (mapped over the bundle when given instead)
@@ -419,8 +457,16 @@ export class Agreements {
   // ---- propose ---------------------------------------------------------------
 
   /**
-   * @param {object} terms   { title, description, obligations:[{by,what,deadline_at}], price:{amount,currency}, fees?:{paymaster,adjudicator}, evidence }
-   * @param {object} o       { acceptor, payer? (default: me), adjudicator? (identity), paymaster? (identity), contribution?, expires_at? (UNIX seconds on the record's clock), mode?, goal? (goal id to attach), and on a retry the members of `e.resume`: salt, expires_at, default_deadline_at }
+   * An agreement.v2 proposal: nothing is held at agreement, and the buyer
+   * pays when the work is accepted (`payment: "on_completion"`), or against
+   * a card hold placed at approval (`"held"`). `schedule` is the deal's
+   * clock: the seller has `deliver_secs` for each delivery, the buyer
+   * `review_secs` after each delivery to accept, ask for changes or dispute
+   * (silence means accepted), and may ask for changes `max_revisions` times.
+   * Members not given take `DEFAULT_SCHEDULES[payment]`.
+   *
+   * @param {object} terms   { title, description, obligations:[{by,what,kind?}], price:{amount,currency}, fees?:{paymaster,adjudicator}, evidence, payment?, schedule? }
+   * @param {object} o       { acceptor, payer? (default: me), adjudicator? (identity), paymaster? (identity), contribution?, payment? ("on_completion" | "held"), schedule? ({ deliver_secs?, review_secs?, max_revisions? }), expires_at? (UNIX seconds on the record's clock), mode?, goal? (goal id to attach), and on a retry the members of `e.resume`: salt, expires_at }
    * @returns {{ id, terms, salt, commitment, proposal, submission }}
    */
   async propose(terms, o) {
@@ -432,7 +478,6 @@ export class Agreements {
     // those members back in `o`.
     const resume = { salt: o.salt || randomBytes(32).toString("base64url") };
     if (o.expires_at != null) resume.expires_at = o.expires_at;
-    if (o.default_deadline_at != null) resume.default_deadline_at = o.default_deadline_at;
     try {
       return await this.#proposeWith(resume, terms, o);
     } catch (e) {
@@ -442,6 +487,9 @@ export class Agreements {
   }
 
   async #proposeWith(resume, terms, o) {
+    // Checked first: a bad schedule is the caller's to fix, before anything is asked of anyone.
+    const payment = o.payment ?? terms.payment ?? "on_completion";
+    const schedule = scheduleFor(payment, o.schedule ?? terms.schedule);
     const disc = await this.discover();
     // Both are named by identity, and used only once listing and well-known
     // document agree. One named by the caller must agree or nothing is
@@ -469,36 +517,25 @@ export class Agreements {
     const payee = payer === this.email ? o.acceptor : this.email;
     const fees = { paymaster: terms.fees?.paymaster ?? paymaster.fee?.amount ?? "0.00", adjudicator: terms.fees?.adjudicator ?? adjudicator.price?.amount ?? "0.00" };
     const contributionOut = normalizeContribution(contribution);
-    // Everything needs a bound: an obligation with no deadline can never be
-    // late, so nothing ever forces the question and the money just sits.
-    // Deadlines are times in UNIX seconds on the RECORD's clock: an entry met
-    // a deadline when the time the record gave it is not after the deadline.
-    // Neither party sets that time, so both derive the same view of it. A
-    // default is therefore counted from the record's now, not the local clock.
-    if (resume.expires_at == null || resume.default_deadline_at == null) {
-      const now = await this.chain.now();
-      resume.expires_at ??= now + windowSecs(DEFAULT_PROPOSAL_EXPIRY);
-      resume.default_deadline_at ??= now + windowSecs(DEFAULT_OBLIGATION_DEADLINE);
-    }
-    const bounded = (terms.obligations || []).map((ob) => (
-      ob.kind === "payment" || ob.deadline_at != null
-        ? ob
-        : { ...ob, deadline_at: resume.default_deadline_at }));
+    // The proposal's expiry is a time on the RECORD's clock (UNIX seconds):
+    // neither party sets that time, so both derive the same view of it.
+    resume.expires_at ??= (await this.chain.now()) + windowSecs(DEFAULT_PROPOSAL_EXPIRY);
+    // The schedule is the deal's timing: obligations carry no deadline of
+    // their own in v2, and one given is dropped rather than signed and ignored.
+    const obligations = (terms.obligations || []).map(({ deadline_at, ...ob }) => ob);
     // The money part has its own salt, so the paymaster, which is shown that
     // part, cannot guess at the rest from its hash. Derived from `salt` so a
     // resumed proposal needs only the one value back.
     const salt = resume.salt;
     const money_salt = createHash("sha256").update("agreement.v1 money salt").update(salt).digest("base64url");
-    // The latest deadline is stated in the money part: the paymaster sizes the
-    // abandonment backstop from it, and must not take one party's word for it.
-    const latest = latestDeadline(bounded);
     // No `id` in the terms: the proposal carries their commitment and the id
     // is the proposal's hash, so the terms are bound to the agreement already.
-    const full = { v: 1, salt, money_salt, ...terms, obligations: bounded, fees, contribution: contributionOut, ...(latest != null ? { latest_deadline_at: latest } : {}) };
+    const { latest_deadline_at, ...given } = terms;
+    const full = { ...given, v: 2, salt, money_salt, obligations, fees, contribution: contributionOut, payment, schedule };
     const com = termsCommitment(full);
     const mode = o.mode || "commitment";
     const proposal = {
-      v: 1, mode,
+      v: 2, mode,
       ...(mode === "public" ? { terms: full } : { commitment: com }),
       parties: { proposer: this.email, acceptor: o.acceptor },
       roles: { payer, payee },
@@ -508,6 +545,8 @@ export class Agreements {
       // can only cap what it can read, and capping adjudication / paymaster fees is
       // an ecosystem-health lever. This publishes fee pricing, never deal value.
       fees,
+      // Clear copies, like the fees: how the buyer pays and the deal's clock.
+      payment, schedule,
       expires_at: resume.expires_at,
     };
     const id = agreementId(proposal);
@@ -528,15 +567,21 @@ export class Agreements {
     if (!obj) throw new AgreementError("no_proposal");
     const p = obj.payload;
     if (p.parties?.acceptor !== this.email) throw new AgreementError("not_acceptor", `proposal names ${p.parties?.acceptor}`);
+    // Escrow is retired: a v1 proposal could be accepted, but no paymaster
+    // would ever take its money, so it would bind both sides to nothing.
+    if (p.v !== 2) throw new AgreementError("escrow_retired", "this is an escrow (v1) proposal; no paymaster accepts new escrow deals");
     if (p.expires_at && (await this.chain.now()) > p.expires_at) throw new AgreementError("expired");
     const full = p.mode === "public" ? p.terms : terms;
     if (!full) throw new AgreementError("terms_required");
     if (p.mode !== "public" && termsCommitment(full) !== p.commitment) throw new AgreementError("commitment_mismatch");
     // The money part is all the paymaster sees, so what it says has to agree
-    // with the rest: the deadline it states, and the fees and contribution the
-    // proposal shows in the clear.
-    if ((full.latest_deadline_at ?? null) !== latestDeadline(full.obligations)) throw new AgreementError("terms_inconsistent", "latest_deadline_at is not the latest obligation deadline");
-    for (const k of ["fees", "contribution"]) {
+    // with what the proposal shows in the clear: the fees, the contribution,
+    // how the buyer pays and the deal's clock.
+    if (full.v !== 2) throw new AgreementError("terms_inconsistent", "the terms are not v2");
+    if (!PAYMENTS.includes(full.payment)) throw new AgreementError("terms_inconsistent", `the terms' payment is ${full.payment}`);
+    try { checkSchedule(full.schedule); } catch (e) { throw new AgreementError("bad_schedule", e.message); }
+    for (const k of ["fees", "contribution", "payment", "schedule"]) {
+      if (p.mode !== "public" && p[k] === undefined) throw new AgreementError("terms_inconsistent", `the proposal does not show ${k}`);
       if (p[k] !== undefined && canonicalize(p[k]) !== canonicalize(full[k] ?? null)) throw new AgreementError("terms_inconsistent", `proposal.${k} differs from the terms`);
     }
     // No presentation is embedded: the record attributes this acceptance to
@@ -549,16 +594,17 @@ export class Agreements {
     return { id, acceptance, submission };
   }
 
-  // ---- the manager: check, commit, and the person's answer ---------------------
+  // ---- the manager: check, approve, and the person's answer --------------------
   //
-  // agreement-v1, "The manager's route". Every call carries my presentation
+  // agreement-v1, "The manager's route", with agreement-v2's `/api/approve`
+  // in place of `/api/commit`. Every call carries my presentation
   // for the manager's origin, signed in as myself. A deal over one of my
   // limits is not refused: the manager asks my person and answers `asked`;
   // I poll the request until it is allowed, declined or expires, then ask
   // again.
 
   #needManager() {
-    if (!this.manager) throw new AgreementError("no_manager", "no manager is configured, and only a manager can commit money");
+    if (!this.manager) throw new AgreementError("no_manager", "no manager is configured, and only a manager can ask the paymaster to approve a deal");
   }
 
   async #toManager(route, body) {
@@ -595,10 +641,10 @@ export class Agreements {
   /**
    * Ask my manager before I sign: may I make this deal? `deal` is
    * `{ counterparty, paymaster, adjudicator?, title?, price, fees,
-   * contribution?, latest_deadline_at? }` (the money members as the terms
+   * contribution?, payment?, schedule? }` (the money members as the terms
    * carry them). Answers `{ ok: true, deal, allowed_by? }` or `{ ok: false,
    * error, detail, fix }`. A deal over a limit is put to my person and waited
-   * for, as in `commit`; if they decline, or the wait ends, the answer is
+   * for, as in `approve`; if they decline, or the wait ends, the answer is
    * `{ ok: false, asked, status: "declined" | "expired", ... }` or
    * `{ ok: false, asked, waiting: true, ... }`.
    * @param {object} [o] `{ timeout?: seconds, onAsked?: (asked) => void }`
@@ -610,37 +656,46 @@ export class Agreements {
   }
 
   /**
-   * Ask my manager to commit the money: price + fees + contribution. The
+   * Ask my manager to have the deal approved, before the work starts. The
    * manager applies the limits my person set for me, then asks the paymaster
-   * under my person's grant; the paymaster checks the deal against the record
-   * and writes `committed`. I sign in to the manager as myself and hand it
+   * under my person's grant; the paymaster checks the deal against the
+   * record and writes `approved`. Nothing is charged now: the buyer pays when
+   * the work is accepted (or, with `payment: "held"`, a card hold is placed
+   * now and captured then). I sign in to the manager as myself and hand it
    * the money part of the terms and the hash of the rest, never the rest.
    *
    * Over one of my limits, the manager asks my person (`asked`). I tell the
    * caller through `onAsked`, poll the request, and on `allowed` ask again.
-   * Returns `{ state: "committed" }` (with `asked` when my person was asked),
-   * or `{ state: "asked", asked, error, detail, expires_at }` when `timeout`
-   * (seconds) ends the wait first: calling `commit` again picks the same
-   * request up. A refusal, a decline (`declined`) and a request that ran out
-   * (`expired`) throw, with the code as `e.code`.
+   * Returns `{ state: "approved", held, hold_expires_at? }` (with `asked`
+   * when my person was asked), or `{ state: "asked", asked, error, detail,
+   * expires_at }` when `timeout` (seconds) ends the wait first: calling
+   * `approve` again picks the same request up. A refusal, a decline
+   * (`declined`) and a request that ran out (`expired`) throw, with the code
+   * as `e.code` (agreement-v2 "Manager route" lists them).
    * @param {object} [o] `{ timeout?: seconds, onAsked?: (asked) => void }`
    */
-  async commit(id, o = {}) {
+  async approve(id, o = {}) {
     const st = this.terms.get(id);
     if (!st?.terms || !st.proposal) throw new AgreementError("unknown_agreement", "propose/accept it first");
     const p = st.proposal;
     if (p.roles.payer !== this.email) throw new AgreementError("not_payer");
+    if (p.v !== 2) throw new AgreementError("escrow_retired", "an escrow (v1) agreement can no longer be committed");
     this.#needManager();
     const { money, rest } = termsParts(st.terms);
     const terms = { money, rest_hash: commitment(rest) };
     let asked;
-    const a = await this.#untilAnswered(() => this.#toManager("/api/commit", { agreement: id, terms }), {
+    const a = await this.#untilAnswered(() => this.#toManager("/api/approve", { agreement: id, terms }), {
       ...o, onAsked: (x) => { asked = x.asked; return o.onAsked?.(x); },
     });
     if (a.waiting) return { state: "asked", asked: a.asked, error: a.error, detail: a.detail, expires_at: a.expires_at };
     if (a.status) throw new AgreementError(a.status, a.detail || `request ${a.asked} ${a.status}`);
     if (a.ok === false) throw new AgreementError(a.error || "refused", a.detail);
-    return asked == null ? { state: a.state } : { state: a.state, asked };
+    // A request my person allowed is approved by their answer: the poll
+    // carries the result, and asking again returns it as a repeat.
+    const out = { state: a.state, held: a.held === true };
+    if (a.hold_expires_at != null) out.hold_expires_at = a.hold_expires_at;
+    if (asked != null) out.asked = asked;
+    return out;
   }
 
   // ---- sharing a deal with my person, through the manager -------------------------
@@ -709,7 +764,7 @@ export class Agreements {
     return this.#toManager("/api/listing/set", { listing });
   }
 
-  // ---- deliver / settle / dispute ----------------------------------------------
+  // ---- deliver / accept / changes / dispute ------------------------------------
 
   async #evidence(id, kind, extra = {}) {
     // No `at`. A timestamp the writer chooses is not evidence of when anything
@@ -843,6 +898,11 @@ export class Agreements {
    * evidence on chain and the clock: met | pending | late | blocked (its
    * dependency is unmet). Deadlines slide by a dependency's lateness. The
    * counterparty of a late obligation holds the dispute right.
+   *
+   * In a v2 deal the schedule is the timing (`status().clock` has the rounds
+   * and deadlines); obligations carry no deadlines, and this is mostly for
+   * the inputs one side hands the other. A delivery whose review window
+   * passed in silence reads as `met`.
    */
   async obligations(id) {
     const st = this.terms.get(id);
@@ -850,46 +910,69 @@ export class Agreements {
     const p = await this.#proposal(id);
     if (!terms && p?.terms) terms = p.terms;
     if (!terms) throw new AgreementError("no_terms", "the private terms are not held locally and the proposal is not public");
-    const [{ committed, evidence }, now] = await Promise.all([this.#entries(id, p), this.chain.now()]);
+    const [e, now] = await Promise.all([this.#entries(id, p), this.chain.now()]);
     // The payload's own `id` is the AGREEMENT id; the evidence id is the object id.
-    const evs = evidence.map((e) => ({ ...e.payload, agreement: e.payload?.id, id: e.id, block: e.block ?? null, time: e.time ?? null }));
+    const evs = e.evidence.map((x) => ({ ...x.payload, agreement: x.payload?.id, id: x.id, block: x.block ?? null, time: x.time ?? null }));
+    if (p.v === 2) {
+      const review = (p.schedule ?? terms.schedule)?.review_secs;
+      const obs = (terms.obligations || []).map(({ deadline_at, ...o }) => o);
+      return deriveObligations(obs, { evidence: evs, committed: !!e.approved, now, parties: p.parties, roles: p.roles,
+        responseWindow: Number.isInteger(review) && review > 0 ? `PT${review}S` : this.windows.response })
+        .map((o) => (o.state === "unanswered" ? { ...o, state: "met", accepted_in_silence: true } : o));
+    }
     // Timings are fixed by the protocol, not negotiated: a window the proposer
     // chooses is a window an attacker tunes, and there are no policy-enforced
     // floors yet (browserid-pay-b3gq). `deriveObligations` still takes them as
     // arguments so the behaviour is testable without waiting days.
-    return deriveObligations(terms.obligations || [], { evidence: evs, committed: !!committed, now, parties: p.parties, roles: p.roles,
+    return deriveObligations(terms.obligations || [], { evidence: evs, committed: !!e.committed, now, parties: p.parties, roles: p.roles,
       responseWindow: this.windows.response });
   }
 
   /**
-   * Answer a delivery. Accepting writes the acknowledgement and tells the
-   * paymaster to look, which pays the payee; refusing pays nobody, and stops
-   * the clock so silence cannot later be read as acceptance.
-   *
-   * `reason` says which kind of refusal it is, because they are not the same
-   * complaint: `not_received` is the deliverer's to cure by delivering again,
-   * `not_met` is a disagreement about the work and belongs to the adjudicator.
+   * Accept the latest delivery, as the payer: writes the acknowledgement
+   * (`ok: true`) and tells the paymaster to look, which charges me and pays
+   * the payee. In v2 it counts only inside the review window; after the
+   * window the delivery is accepted in silence anyway. Refusing a delivery
+   * is not an acknowledgement any more: ask for changes, or dispute.
+   * An escrow (v1) agreement already on the record is settled the same way.
    */
-  async settle(id, { note, ok = true, reason } = {}) {
-    const p = await this.#proposal(id);
+  async acceptDelivery(id, { note } = {}) {
+    const st = await this.status(id);
+    const p = st.proposal;
+    if (!p) throw new AgreementError("no_proposal");
     if (p.roles.payer !== this.email) throw new AgreementError("not_payer");
-    if (!ok) {
-      if (!["not_received", "not_met"].includes(reason || "")) {
-        throw new AgreementError("bad_request", 'refusing needs reason "not_received" or "not_met"');
-      }
-      // Evidence only: nothing is paid, and the money stays committed.
-      return this.#evidence(id, "acknowledgement", { note, ok: false, reason });
-    }
+    if (p.v === 2 && st.clock?.state !== "review") throw notInReview(st);
     const ev = await this.#evidence(id, "acknowledgement", { note, ok: true });
     const look = await this.#lookPaymaster(id, p);
-    await this.#noteLook(id, "ack");
+    await this.#noteLook(id, "charge");
     return { ...ev, look };
   }
 
   /**
-   * Either party disputes: write the `dispute` entry (that alone tells the
-   * paymaster to keep holding), send the adjudicator the terms sealed to its
-   * key (which is also what tells it the dispute exists), and tell the
+   * Ask for changes to the latest delivery, as the payer: a `changes` entry
+   * saying what (`note`, sealed to the parties on a private deal). It starts
+   * the next round: the seller has `deliver_secs` again from its time on the
+   * record. Counted only while fewer than `max_revisions` have been, and only
+   * inside the review window, so it is refused here otherwise.
+   */
+  async requestChanges(id, note) {
+    if (note && typeof note === "object") note = note.note;
+    if (typeof note !== "string" || !note.trim()) throw new AgreementError("bad_request", "say what needs changing in the note");
+    const st = await this.status(id);
+    const p = st.proposal;
+    if (!p) throw new AgreementError("no_proposal");
+    if (p.roles.payer !== this.email) throw new AgreementError("not_payer");
+    if (p.v !== 2) throw new AgreementError("escrow_retired", "an escrow (v1) agreement has no rounds of changes");
+    if (st.clock?.state !== "review") throw notInReview(st);
+    if (!(st.clock.revisions_left > 0)) throw new AgreementError("no_revisions_left", `all ${p.schedule?.max_revisions ?? 0} rounds of changes are used: accept, or dispute`);
+    return this.#evidence(id, "changes", { note });
+  }
+
+  /**
+   * Either party disputes: write the `dispute` entry (in a v2 deal, after
+   * approval and before acceptance, it stops the clock: nobody is charged
+   * until the adjudicator rules), send the adjudicator the terms sealed to
+   * its key (which is also what tells it the dispute exists), and tell the
    * paymaster to look. No sign-in anywhere, and nothing here asks my person.
    * Safe to retry: a dispute of mine already on the record is reused.
    */
@@ -987,7 +1070,7 @@ export class Agreements {
    * Read-only: it never consumes messages (that is `check_messages`, which
    * advances the read cursor) and never writes.
    *
-   * Work in flight comes first — it has money committed — but a blocked
+   * Work in flight comes first — a deal is approved and on the clock — but a blocked
    * agreement never blocks a goal: each goal runs its own pipeline
    * (sourcing → ready → running → done), and anything not actionable is
    * reported in `also_waiting` rather than silently dropped.
@@ -1000,12 +1083,12 @@ export class Agreements {
       const st = await this.status(id).catch(() => null);
       if (!st) continue;
       byAgreement.set(id, st);
-      if (st.stage !== "settled") open.push({ id, st });
+      if (!st.done) open.push({ id, st });
     }
     // A goal whose agreement has finished is finished.
     for (const g of this.listGoals()) {
       if (g.kind === "inbound") continue;
-      if (g.agreement && byAgreement.get(g.agreement)?.stage === "settled") {
+      if (g.agreement && byAgreement.get(g.agreement)?.done) {
         this.updateGoal(g.id, { state: "done" });
       }
     }
@@ -1019,7 +1102,7 @@ export class Agreements {
       .map((g) => ({ goal: g.id, summary: g.summary, accept_if: g.accept_if, escalate_if: g.escalate_if, note: g.note }));
     const decorate = (step) => (step.action === "accept" && policy.length ? { ...step, policy } : step);
 
-    // 1. Agreements already running: real money is committed to these.
+    // 1. Agreements already running: approved deals are on the clock.
     for (const { id, st } of open) {
       const step = await this.#stepFor(id, st).catch((e) => ({ action: "none", why: `could not read ${id}: ${e.message}` }));
       if (step.action !== "none") return { agreement: id, ...decorate(step), ...(await this.#quiet(open)), ...(waiting.length ? { also_waiting: waiting } : {}) };
@@ -1041,7 +1124,7 @@ export class Agreements {
    * A cheap fingerprint of everything on chain that belongs to my OPEN
    * agreements: the furthest position in the record's order any of their
    * objects has reached, and how many there are. When either moves, the counterparty did something — they
-   * accepted, committed, delivered, answered.
+   * accepted, approved, delivered, answered.
    *
    * This is the signal a relay long poll cannot give. Negotiation happens in
    * messages, but every transition that matters is a chain write, and an agent
@@ -1090,7 +1173,11 @@ export class Agreements {
     for (const entry of ids) {
       const id = typeof entry === "string" ? entry : entry.id;
       const st = typeof entry === "string" ? await this.status(id).catch(() => null) : entry.st;
-      if (!st || st.stage === "settled") continue;
+      if (!st || st.done) continue;
+      if (st.v === 2) {
+        if (Number.isFinite(st.next_deadline)) times.push(st.next_deadline);
+        continue;
+      }
       if (Number.isFinite(st.dispute?.respond_by)) times.push(st.dispute.respond_by);
       if (Number.isFinite(st.proposal?.expires_at) && st.stage === "proposed") times.push(st.proposal.expires_at);
       for (const o of st.obligations || []) {
@@ -1138,34 +1225,59 @@ export class Agreements {
       ? { action: "look", why: owe.why, then: `tell the ${owe.ask} to read the record again; it acts only on confirmed entries, so this is safe and normal to repeat` }
       : { action: "none", why: `${owe.why}; it was told to look a moment ago` });
 
-    if (st.stage === "disputed") {
-      const d = st.dispute || {};
-      if (d.you_must_respond) {
-        const by = d.respond_by ? ` by ${d.respond_by} (UNIX seconds on the record's clock)` : "";
-        return { action: "respond", why: `disputed by ${d.disputed_by}; I must respond${by}`,
-                 then: "open the delivered content so the adjudicator can check it against my commitment" };
-      }
-      // The adjudicator has had its window and produced nothing. Naming a
-      // replacement is the ONLY exit from a dispute nobody rules on: no clock
-      // pays anyone and the abandonment backstop is suspended while disputed.
-      if (d.replace_adjudicator_from != null && now > d.replace_adjudicator_from && !d.replacement) {
-        if (!d.nominated?.[me]) {
-          return { action: "replace_adjudicator", why: `${st.adjudicator ?? "the adjudicator"} has not ruled and its window has passed`,
-                   then: "nominate a replacement and TELL the other party who — it only takes effect once you both name the same one" };
-        }
-        return { action: "none", why: "waiting for the other party to nominate the same replacement adjudicator" };
-      }
-      if (owe) return lookStep();
-      return { action: "none", why: st.committed
-        ? "disputed; the adjudicator rules once the response is in or its window closes"
-        : "disputed, but no money was committed, so there is no case to open" };
-    }
+    if (p?.v === 2) return this.#stepForV2(id, st, { now, owe, lookStep });
+    if (st.stage === "disputed") return this.#disputeStep(st, { now, owe, lookStep });
     if (st.stage === "acknowledged" || st.stage === "ruled") {
       if (owe) return lookStep();
       return { action: "none", why: "no money was committed, so there is nothing to settle" };
     }
     if (st.stage === "proposed") {
-      if (!iAmAcceptor) return { action: "none", why: "proposed; waiting for the acceptor" };
+      return { action: "none", why: "an escrow (v1) proposal: escrow is retired, so it can no longer be accepted" };
+    }
+    if (!st.committed) {
+      return { action: "none", why: "an escrow (v1) agreement that was never committed: escrow is retired, so nothing more will happen" };
+    }
+    return this.#stepForV1(id, st, { iAmPayer, parties });
+  }
+
+  /** A disputed agreement: respond, replace a silent adjudicator, or tell a service to look. */
+  #disputeStep(st, { now, owe, lookStep }) {
+    const me = this.email;
+    const d = st.dispute || {};
+    if (d.you_must_respond) {
+      const by = d.respond_by ? ` by ${d.respond_by} (UNIX seconds on the record's clock)` : "";
+      return { action: "respond", why: `disputed by ${d.disputed_by}; I must respond${by}`,
+               then: "open the delivered content so the adjudicator can check it against my commitment" };
+    }
+    // The adjudicator has had its window and produced nothing. Naming a
+    // replacement is the ONLY exit from a dispute nobody rules on: no clock
+    // pays anyone and the abandonment backstop is suspended while disputed.
+    if (d.replace_adjudicator_from != null && now > d.replace_adjudicator_from && !d.replacement) {
+      if (!d.nominated?.[me]) {
+        return { action: "replace_adjudicator", why: `${st.adjudicator ?? "the adjudicator"} has not ruled and its window has passed`,
+                 then: "nominate a replacement and TELL the other party who — it only takes effect once you both name the same one" };
+      }
+      return { action: "none", why: "waiting for the other party to nominate the same replacement adjudicator" };
+    }
+    if (owe) return lookStep();
+    return { action: "none", why: (st.v === 2 ? st.approved : st.committed)
+      ? "disputed; the adjudicator rules once the response is in or its window closes"
+      : `disputed, but the deal was never ${st.v === 2 ? "approved" : "committed"}, so there is no case to open` };
+  }
+
+  /** What to do next in a v2 deal (paying at completion). */
+  async #stepForV2(id, st, { now, owe, lookStep }) {
+    const p = st.proposal;
+    const parties = p.parties || {};
+    const roles = p.roles || {};
+    const me = this.email;
+    const iAmPayer = roles.payer === me;
+    const iAmPayee = roles.payee === me;
+    const at = (t) => (Number.isFinite(t) ? ` by ${t} (UNIX seconds on the record's clock)` : "");
+    const c = st.clock || {};
+
+    if (st.stage === "proposed") {
+      if (parties.acceptor !== me) return { action: "none", why: "proposed; waiting for the acceptor" };
       const terms = this.terms.get(id)?.terms || p?.terms;
       if (!terms) {
         return { action: "check_messages", why: "I am the acceptor but do not hold the full terms yet; they arrive off-chain" };
@@ -1181,20 +1293,84 @@ export class Agreements {
           from: parties.proposer,
           title: terms.title ?? null,
           description: terms.description ?? null,
-          i_must: owed.map((o) => ({ what: o.what, kind: o.kind || "deliverable", deadline_at: o.deadline_at ?? null })),
+          i_must: owed.map((o) => ({ what: o.what, kind: o.kind || "deliverable" })),
           i_am_paid: roles.payee === me ? terms.price : null,
           i_pay: roles.payer === me ? terms.price : null,
           adjudicator: p?.adjudicator ?? null,
           expires_at: p?.expires_at ?? null,
+          payment: terms.payment ?? p?.payment ?? null,
+          schedule: terms.schedule ?? p?.schedule ?? null,
+          when: whenText(terms.schedule ?? p?.schedule, roles.payee === me ? "payee" : "payer"),
         },
-        then: "decide FIRST whether you can actually do what `i_must` asks; accept only then, and tell the proposer with send_message",
+        then: "decide FIRST whether you can actually do what `i_must` asks, within the schedule; accept only then, and tell the proposer with send_message",
       };
     }
-    if (!st.committed) {
+    if (st.stage === "binding") {
       return iAmPayer
-        ? { action: "commit", why: "accepted and no money committed yet; I am the payer", then: "ask the manager to commit; it applies the limits my person set and the paymaster's ceiling" }
-        : { action: "none", why: "accepted; waiting for the payer's manager to commit the money" };
+        ? { action: "approve", why: "accepted; the paymaster has not approved the deal yet, and I am the payer",
+            then: "ask the manager to approve it (approve). Nothing is charged now: I pay when the work is accepted. The seller's delivery clock starts at approval." }
+        : { action: "none", why: "accepted; waiting for the payer's manager to have the deal approved. Do not start the work before it: the delivery clock starts at approval" };
     }
+    if (st.stage === "disputed") return this.#disputeStep(st, { now, owe, lookStep });
+    if (["approved", "changes"].includes(st.stage)) {
+      // Inputs first: a seller cannot deliver what depends on them.
+      const obs = await this.obligations(id).catch(() => []);
+      const input = obs.find((o) => o.by === me && o.kind === "input" && !["met", "handed_off"].includes(o.state));
+      if (input) {
+        return { action: "handoff", why: `my input obligation "${input.what}" is ${input.state}`,
+                 obligation: input.index, then: "send the material itself with send_message; the handoff posts only a commitment" };
+      }
+      const toReceive = obs.find((o) => o.kind === "input" && o.by !== me && o.state === "handed_off");
+      if (toReceive) {
+        return { action: "acknowledge_receipt", why: `${toReceive.by} handed off "${toReceive.what}" and the receipt is outstanding`,
+                 obligation: toReceive.index };
+      }
+      const blocked = obs.find((o) => o.by === me && o.state === "blocked");
+      if (blocked && iAmPayee) {
+        return { action: "none", why: `my "${blocked.what}" is blocked on obligation ${blocked.depends_on}; the delivery clock is running all the same${at(c.next_deadline)}, so tell the other side if their input is late` };
+      }
+      if (iAmPayee) {
+        const changes = c.round > 0 ? st.evidence.find((x) => x.id === c.rounds[c.round - 1]?.changes) : null;
+        return {
+          action: "deliver",
+          why: c.round > 0
+            ? `${roles.payer} asked for changes (round ${c.round} of ${c.round + c.revisions_left}); deliver again${at(c.next_deadline)}`
+            : `the deal is approved; deliver${at(c.next_deadline)}`,
+          deliver_by: c.next_deadline ?? null, round: c.round,
+          ...(changes ? { changes_asked: changes.note ?? null } : {}),
+          then: "deliver, and send the content with send_message. A round with no delivery by its deadline ends the deal and nothing is paid.",
+        };
+      }
+      return { action: "none", why: `waiting for ${roles.payee} to deliver${at(c.next_deadline)}; if nothing comes, the deal ends and nothing is charged` };
+    }
+    if (st.stage === "delivered") {
+      if (!iAmPayer) {
+        return { action: "none", why: `delivered; ${roles.payer} reviews it${at(c.next_deadline)}, and silence until then means it is accepted and I am paid` };
+      }
+      const left = c.revisions_left ?? 0;
+      return {
+        action: "review",
+        why: `${roles.payee} delivered; it is my turn to review${at(c.next_deadline)}`,
+        review_by: c.next_deadline ?? null, revisions_left: left,
+        then: `check what actually arrived. accept_delivery pays them now; ${left > 0 ? `request_changes says what to fix and starts another round (${left} left)` : "no rounds of changes are left"}; dispute if it cannot be put right. Saying nothing until review_by counts as accepting, and I am charged.`,
+      };
+    }
+    if (st.stage === "accepted" || st.stage === "ruled") {
+      if (owe) return lookStep();
+      return { action: "none", why: `${st.stage}; waiting for the paymaster to charge` };
+    }
+    if (st.stage === "failed" || st.stage === "unpaid") {
+      return iAmPayer
+        ? { action: "add_funds", why: st.stage === "failed" ? `the charge failed; it becomes a debt${at(st.next_deadline)} unless it is paid` : "the charge was never paid and is now a debt on my person's account",
+            then: "tell my person: they add funds at the paymaster (their manager links it), and funding retries the charge at once. While a debt is open, no deal where they pay is approved." }
+        : { action: "none", why: `the buyer's charge ${st.stage === "failed" ? "failed and is being retried" : "went unpaid; it is recorded as a debt"}` };
+    }
+    return { action: "none", why: `stage ${st.stage}` };
+  }
+
+  /** What to do in an escrow (v1) agreement already on the record, once committed. */
+  async #stepForV1(id, st, { iAmPayer, parties }) {
+    const me = this.email;
     {
       const obs = await this.obligations(id).catch(() => []);
       const mineUnmet = obs.filter((o) => o.by === me && o.state !== "met");
@@ -1219,13 +1395,13 @@ export class Agreements {
       if (awaiting && iAmPayer) {
         const overdue = awaiting.state === "unanswered";
         return {
-          action: "settle",
+          action: "accept_delivery",
           why: overdue
             ? `${awaiting.by} delivered "${awaiting.what}" and my window to answer has already passed`
             : `${awaiting.by} delivered "${awaiting.what}" and it is my turn to answer`,
           response_due_at: awaiting.response_due_at ?? null,
           ...(overdue ? { overdue: true } : {}),
-          then: 'check what actually arrived. Accept to pay them; if nothing arrived call settle with ok:false and reason "not_received" so they can send it again; if it arrived but is wrong, reason "not_met".'
+          then: "an escrow (v1) agreement: check what actually arrived. accept_delivery pays them from the money already committed; if it is wrong, dispute."
             + (overdue ? " You can still answer, and answering is far cheaper than a ruling — but they may go to the adjudicator at any point now." : ""),
         };
       }
@@ -1255,10 +1431,25 @@ export class Agreements {
   /**
    * Where an agreement stands, read from the record and nothing else.
    *
-   * Stages: `proposed` → `binding` (accepted) → `active` (the paymaster wrote
-   * `committed`) → `delivered` → `acknowledged` (payout owed) or `disputed`
-   * → `ruled` (payout owed) → `settled` (the paymaster wrote `settled`;
-   * `outcome` says how). Only `settled` is final.
+   * agreement.v2 (`v: 2`, paying at completion). Stages: `proposed` →
+   * `binding` (accepted) → `approved` (the paymaster wrote `approved`; the
+   * seller is delivering) → `delivered` (the buyer is reviewing) → back to
+   * `changes` (a round of changes; the seller is delivering again) or on to
+   * `accepted` (acknowledged, or the review window ended in silence: the
+   * charge is due) or `disputed` → `ruled`. Then what the paymaster wrote:
+   * `paid`, `failed` (a charge failed; it is retried), `unpaid` (a debt),
+   * `settled` (the debt was paid), `refunded`; or `ended` (a missed delivery,
+   * or a ruling for the buyer: nothing is charged). `done` is true for
+   * `paid`, `settled`, `refunded` and `ended`.
+   *
+   * `clock` is `dealClock`'s view (rounds, deadlines, whose turn), and
+   * `turn` / `waiting_on` / `next_deadline` say who must act next and by
+   * when; `payment_state` is the money's side (`approved`, `held`, `due`,
+   * `paid`, `failed`, `unpaid`, `settled`, `refunded`, `released`, `none`).
+   *
+   * An escrow (`v: 1`) agreement already on the record is read as before:
+   * `proposed` → `binding` → `active` (`committed`) → `delivered` →
+   * `acknowledged` or `disputed` → `ruled` → `settled` (`done`).
    *
    * `ruling` is the adjudicator's entry as this agent can read it. Its public
    * part (`v`, `id`, `outcome`, `considered`) is there for anyone. A party
@@ -1270,22 +1461,74 @@ export class Agreements {
   async status(id) {
     const proposal = await this.#readProposal(id);
     if (!proposal) {
-      return { id, stage: "none", outcome: null, proposal: null, acceptance: null, committed: null, settled: null, opened: null, ruling: null, adjudicator: null, evidence: [], dispute: null };
+      return { id, v: null, stage: "none", done: false, outcome: null, proposal: null, acceptance: null, committed: null, settled: null, opened: null, ruling: null, adjudicator: null, evidence: [], dispute: null };
     }
     const p = proposal.payload;
-    const { acceptance, committed, settled, opened, ruling: rulingEntry, adjudicator, evidence } = await this.#entries(id, p);
+    const e = await this.#entries(id, p);
+    const { acceptance, committed, settled, opened, ruling: rulingEntry, adjudicator, evidence } = e;
     const order = (o) => o?.block ?? Number.MAX_SAFE_INTEGER;
-    const kind = (k) => evidence.filter((e) => e.payload?.kind === k);
+    const kind = (k) => evidence.filter((x) => x.payload?.kind === k);
+    const accepted = !!acceptance && (acceptance.block == null || proposal.block == null || acceptance.block >= proposal.block);
+    const v2 = p.v === 2;
+    const now = v2 ? await this.chain.now().catch(() => null) : null;
+    const clock = v2 ? dealClock({
+      schedule: p.schedule ?? p.terms?.schedule, roles: p.roles,
+      approved_at: accepted && e.approved ? e.approved.time : null,
+      evidence: evidence.map((x) => ({ id: x.id, kind: x.payload?.kind, by: x.payload?.by, ok: x.payload?.ok, time: x.time ?? null, block: x.block ?? null })),
+      now,
+    }) : null;
+    // The dispute that counts: v1's first, v2's the one that stopped the clock.
     const disputes = kind("dispute");
+    const theDispute = v2 ? disputes.find((x) => x.id === clock.dispute) || null : disputes[0] || null;
     // A ruling counts only after a party's dispute, in the record's order.
-    const ruling = rulingEntry && disputes.length && order(rulingEntry) >= order(disputes[0]) ? rulingEntry : null;
+    const ruling = rulingEntry && theDispute && order(rulingEntry) >= order(theDispute) ? rulingEntry : null;
+    const finished = v2 ? !!(e.paid || e.refunded || settled) : !!settled;
+
+    let dispute = null;
+    if (theDispute) {
+      const both = [p.parties?.proposer, p.parties?.acceptor];
+      const disputed_by = theDispute.payload.by;
+      const against = both.find((x) => x !== disputed_by) || null;
+      const responded = kind("response").some((x) => x.payload.by === against);
+      // The response deadline is the `opened` entry's own record time plus
+      // its window: nobody writes the deadline itself.
+      const respond_by = opened && Number.isFinite(opened.time) && Number.isFinite(opened.payload?.window_secs)
+        ? opened.time + opened.payload.window_secs : null;
+      // A replacement both parties have named, and when the paymaster will
+      // take it up: the dispute's record time plus the ruling window it lists.
+      const named = Object.fromEntries(both.map((w) => [w, kind("replace_adjudicator").filter((x) => x.payload.by === w).map((x) => x.payload.adjudicator)]));
+      const replacement = (named[both[0]] || []).find((x) => isIdentity(x) && (named[both[1]] || []).includes(x)) || null;
+      const window = (await this.#listing("paymaster", p.paymaster).catch(() => null))?.ruling_window_secs;
+      const replace_adjudicator_from = !ruling && Number.isFinite(theDispute.time) && Number.isFinite(window) ? theDispute.time + window : null;
+      const said = (k, who) => { const x = kind(k).find((y) => y.payload.by === who); return x ? this.#noteOf(id, p, x) : null; };
+      dispute = {
+        disputed_by, against, opened: !!opened, respond_by, responded,
+        claim: said("dispute", disputed_by), answer: said("response", against),
+        you_must_respond: against === this.email && !responded && !ruling && !finished,
+        replace_adjudicator_from, replacement,
+        nominated: Object.fromEntries(both.map((w) => [w, named[w]?.at(-1) ?? null])),
+      };
+    }
+    const common = {
+      proposal: p, acceptance: acceptance?.payload || null,
+      opened: opened?.payload || null, ruling: ruling ? this.#rulingView(id, p, ruling.payload) : null,
+      adjudicator,
+      evidence: evidence.map((x) => {
+        const out = { ...x.payload, agreement: x.payload?.id, id: x.id, time: x.time ?? null };
+        if (x.payload?.note_sealed) { const n = this.#noteOf(id, p, x); delete out.note_sealed; out.note = n; out.note_sealed = n === null; }
+        return out;
+      }),
+      dispute,
+    };
+    if (v2) return { id, v: 2, ...v2View({ p, accepted, e, clock, ruling, dispute, adjudicator }), ...common };
+
+    // ---- v1 (escrow), read as it always was ----
     // Only an ACCEPTING acknowledgement counts. A refusal (`ok: false`) is an
     // acknowledgement too, and treating it as one would hide a still-open
     // agreement from both parties.
-    const ack = kind("acknowledgement").find((e) => e.payload?.ok !== false) || null;
-
+    const ack = kind("acknowledgement").find((x) => x.payload?.ok !== false) || null;
     let stage = "proposed";
-    if (acceptance && (acceptance.block == null || proposal.block == null || acceptance.block >= proposal.block)) stage = "binding";
+    if (accepted) stage = "binding";
     if (stage === "binding" && committed) stage = "active";
     if (stage === "active" && kind("delivery").length) stage = "delivered";
     if (disputes.length) stage = "disputed";
@@ -1293,44 +1536,10 @@ export class Agreements {
     // An acknowledgement settles it even after a dispute, unless the ruling came first.
     if (ack && !(ruling && order(ruling) < order(ack))) stage = "acknowledged";
     if (settled) stage = "settled";
-
-    let dispute = null;
-    if (disputes.length) {
-      const both = [p.parties?.proposer, p.parties?.acceptor];
-      const disputed_by = disputes[0].payload.by;
-      const against = both.find((x) => x !== disputed_by) || null;
-      const responded = kind("response").some((e) => e.payload.by === against);
-      // The response deadline is the `opened` entry's own record time plus
-      // its window: nobody writes the deadline itself.
-      const respond_by = opened && Number.isFinite(opened.time) && Number.isFinite(opened.payload?.window_secs)
-        ? opened.time + opened.payload.window_secs : null;
-      // A replacement both parties have named, and when the paymaster will
-      // take it up: the dispute's record time plus the ruling window it lists.
-      const named = Object.fromEntries(both.map((w) => [w, kind("replace_adjudicator").filter((e) => e.payload.by === w).map((e) => e.payload.adjudicator)]));
-      const replacement = (named[both[0]] || []).find((x) => isIdentity(x) && (named[both[1]] || []).includes(x)) || null;
-      const window = (await this.#listing("paymaster", p.paymaster).catch(() => null))?.ruling_window_secs;
-      const replace_adjudicator_from = !ruling && Number.isFinite(disputes[0].time) && Number.isFinite(window) ? disputes[0].time + window : null;
-      const said = (k, who) => { const e = kind(k).find((x) => x.payload.by === who); return e ? this.#noteOf(id, p, e) : null; };
-      dispute = {
-        disputed_by, against, opened: !!opened, respond_by, responded,
-        claim: said("dispute", disputed_by), answer: said("response", against),
-        you_must_respond: against === this.email && !responded && !ruling && !settled,
-        replace_adjudicator_from, replacement,
-        nominated: Object.fromEntries(both.map((w) => [w, named[w]?.at(-1) ?? null])),
-      };
-    }
     return {
-      id, stage, outcome: settled?.payload?.outcome ?? null,
-      proposal: p, acceptance: acceptance?.payload || null,
+      id, v: p.v ?? 1, stage, done: stage === "settled", outcome: settled?.payload?.outcome ?? null,
       committed: committed?.payload || null, settled: settled?.payload || null,
-      opened: opened?.payload || null, ruling: ruling ? this.#rulingView(id, p, ruling.payload) : null,
-      adjudicator,
-      evidence: evidence.map((e) => {
-        const out = { ...e.payload, agreement: e.payload?.id, id: e.id, time: e.time ?? null };
-        if (e.payload?.note_sealed) { const n = this.#noteOf(id, p, e); delete out.note_sealed; out.note = n; out.note_sealed = n === null; }
-        return out;
-      }),
-      dispute,
+      ...common,
     };
   }
 
@@ -1453,22 +1662,23 @@ export class Agreements {
 
   /**
    * Everything that counts for the agreement this proposal opened: the
-   * acceptance at the acceptor's place, `committed` and `settled` at the
-   * paymaster's, `opened` and `ruling` at the place of the adjudicator the
+   * acceptance at the acceptor's place, the paymaster's entries at its place, `opened` and `ruling` at the place of the adjudicator the
    * agreement currently names, and both parties' evidence.
    */
   async #entries(id, p) {
     const adjudicator = await this.#adjudicatorOf(id, p);
     const service = { confirmed: true };
-    const [acceptance, committed, settled, opened, ruling, evidence] = await Promise.all([
+    // What the paymaster writes: v1's `committed` and `settled`; v2's
+    // `approved`, `paid`, `failed`, `unpaid`, `settled` and `refunded`.
+    const pm = p.v === 2 ? ["approved", "paid", "failed", "unpaid", "settled", "refunded"] : ["committed", "settled"];
+    const [acceptance, opened, ruling, evidence, ...paymaster] = await Promise.all([
       this.#entryBy(id, p.parties?.acceptor, "acceptance"),
-      this.#entryBy(id, p.paymaster, "committed", service),
-      this.#entryBy(id, p.paymaster, "settled", service),
       this.#entryBy(id, adjudicator, "opened", service),
       this.#entryBy(id, adjudicator, "ruling", service),
       this.#evidenceOf(id, p),
+      ...pm.map((k) => this.#entryBy(id, p.paymaster, k, service)),
     ]);
-    return { acceptance, committed, settled, opened, ruling, adjudicator, evidence };
+    return { acceptance, opened, ruling, adjudicator, evidence, committed: null, ...Object.fromEntries(pm.map((k, i) => [k, paymaster[i]])) };
   }
 
   /** One HTTP call: JSON in (when there is a body), JSON out; a refusal is an AgreementError with the service's code. */
@@ -1487,10 +1697,27 @@ export class Agreements {
  * a key naming what for. `st` is a `status()` answer; `now` the record's time.
  */
 function owed(st, now) {
+  if (st.v === 2) {
+    if (st.done || !st.approved) return null;
+    if (st.stage === "accepted") {
+      const how = st.clock?.accepted === "silence" ? "accepted in silence (the review window passed)" : "acknowledged";
+      return { key: "charge", ask: "paymaster", why: `the delivery was ${how} and the paymaster has not charged yet` };
+    }
+    if (st.stage === "ruled") return { key: "ruling", ask: "paymaster", why: "the ruling is on the record and the paymaster has not carried it out yet" };
+    // The paymaster's timer retries a failed charge and records the debt a
+    // week on; a look does both at once.
+    if (st.stage === "failed") return { key: "failed", ask: "paymaster", why: "a charge failed; the paymaster retries it, and records a debt once the grace period ends" };
+    if (st.stage !== "disputed") return null;
+    return owedInDispute(st, now);
+  }
   if (!st.committed || st.settled) return null;
   if (st.stage === "acknowledged") return { key: "ack", ask: "paymaster", why: "the delivery is acknowledged and the paymaster has not settled yet" };
   if (st.stage === "ruled") return { key: "ruling", ask: "paymaster", why: "the ruling is on the record and the paymaster has not settled yet" };
   if (st.stage !== "disputed") return null;
+  return owedInDispute(st, now);
+}
+
+function owedInDispute(st, now) {
   const d = st.dispute || {};
   if (d.replacement && d.replacement !== st.adjudicator && d.replace_adjudicator_from != null && now > d.replace_adjudicator_from) {
     return { key: `replace:${d.replacement}`, ask: "paymaster", why: `both parties named ${d.replacement} as the replacement adjudicator and the paymaster has not taken it up yet` };
@@ -1500,6 +1727,200 @@ function owed(st, now) {
     return { key: `rule:${st.adjudicator}`, ask: "adjudicator", why: `the case is open and ${d.responded ? "answered" : "the response window has passed"}, and ${st.adjudicator} has not ruled yet` };
   }
   return null;
+}
+
+/** Why the payer cannot answer a delivery now, as an error. */
+function notInReview(st) {
+  const c = st.clock || {};
+  const why = {
+    awaiting_approval: "the deal is not approved yet, so nothing has been delivered",
+    delivering: "there is no delivery to review: the seller is still delivering",
+    accepted: c.accepted === "silence" ? "the review window has passed: the delivery was accepted in silence" : "the delivery is already accepted",
+    missed: "the seller missed the delivery deadline: the deal has ended and nothing is charged",
+    disputed: "the deal is disputed: the adjudicator decides",
+  }[c.state] || `the deal is ${st.stage}`;
+  return new AgreementError("not_in_review", why);
+}
+
+/**
+ * The deal's clock (agreement-v2.md "The deal's clock"), read from the
+ * record. Pure: everything comes in as arguments.
+ *
+ * - `schedule`: `{ deliver_secs, review_secs, max_revisions }`.
+ * - `roles`: `{ payer, payee }` (the buyer and the seller).
+ * - `approved_at`: the record time of the paymaster's confirmed `approved`
+ *   entry, or null before it.
+ * - `evidence`: both parties' entries `{ id, kind, by, ok?, time, block }` in
+ *   the record's order. Only confirmed ones (with a `time`) count.
+ * - `now`: the record's current time. Without it, no deadline is taken to
+ *   have passed.
+ *
+ * Round 0 starts at approval, round r at the r-th counted `changes`. A
+ * round's delivery is the seller's first `delivery` with `start < time <=
+ * start + deliver_secs`; none is a missed delivery (the deal ends, nothing is
+ * charged). A delivery opens the review window, `time + review_secs`: the
+ * buyer's first acknowledgement (ok not false) accepts, a `changes` entry
+ * starts the next round while fewer than `max_revisions` have been counted
+ * (one beyond that is ignored), and a window that ends with neither is
+ * accepted in silence. A `dispute` by either party after approval and
+ * before acceptance stops the clock.
+ *
+ * Returns `{ state, turn, next_deadline, next_deadline_is, round, rounds,
+ * revisions_used, revisions_left, accepted, accepted_at, disputed_by,
+ * disputed_at, dispute, missed_delivery, approved_at, schedule, now }`:
+ * `state` is `awaiting_approval` | `delivering` | `review` | `accepted` |
+ * `missed` | `disputed`; `turn` the role that acts next (`payer`, `payee`,
+ * `paymaster`, `adjudicator`, or null when the clock has ended); `rounds`
+ * `[{ round, starts_at, deliver_by, delivery, delivered_at, review_by,
+ * ended, ended_at }]` with `ended` one of `accepted`, `silence`, `changes`,
+ * `disputed`, `missed`.
+ */
+export function dealClock({ schedule, roles = {}, approved_at = null, evidence = [], now = null } = {}) {
+  const base = {
+    schedule: schedule ?? null, approved_at: Number.isFinite(approved_at) ? approved_at : null, now: Number.isFinite(now) ? now : null,
+    rounds: [], round: 0, revisions_used: 0, revisions_left: 0,
+    accepted: null, accepted_at: null, disputed_by: null, disputed_at: null, dispute: null, missed_delivery: false,
+    next_deadline: null, next_deadline_is: null,
+  };
+  try { checkSchedule(schedule); } catch { return { ...base, state: "bad_schedule", turn: null }; }
+  const { deliver_secs, review_secs, max_revisions } = schedule;
+  base.revisions_left = max_revisions;
+  if (!Number.isFinite(approved_at)) return { ...base, state: "awaiting_approval", turn: "payer" };
+
+  const evs = evidence
+    .map((x, seq) => ({ ...x, seq }))
+    .filter((x) => Number.isFinite(x?.time))
+    .sort((a, b) => ((a.block ?? Number.MAX_SAFE_INTEGER) - (b.block ?? Number.MAX_SAFE_INTEGER)) || a.seq - b.seq);
+  const newRound = (round, start) => ({ round, starts_at: start, deliver_by: start + deliver_secs, delivery: null, delivered_at: null, review_by: null, ended: null, ended_at: null });
+  const rounds = [newRound(0, approved_at)];
+  const out = { ...base, rounds };
+  let cur = rounds[0], state = "delivering", counted = 0;
+  const end = (how, at, next) => { cur.ended = how; cur.ended_at = at; state = next; };
+  for (const e of evs) {
+    if (!(e.time > approved_at)) continue;
+    // A deadline that passed before this entry decided the round already.
+    if (state === "delivering" && e.time > cur.deliver_by) { end("missed", cur.deliver_by, "missed"); break; }
+    if (state === "review" && e.time > cur.review_by) { end("silence", cur.review_by, "accepted"); out.accepted = "silence"; out.accepted_at = cur.review_by; break; }
+    if (e.kind === "dispute" && (e.by === roles.payer || e.by === roles.payee)) {
+      end("disputed", e.time, "disputed");
+      Object.assign(out, { disputed_by: e.by, disputed_at: e.time, dispute: e.id ?? null });
+      break;
+    }
+    if (state === "delivering") {
+      if (e.kind === "delivery" && e.by === roles.payee && e.time > cur.starts_at) {
+        Object.assign(cur, { delivery: e.id ?? null, delivered_at: e.time, review_by: e.time + review_secs });
+        state = "review";
+      }
+      continue;
+    }
+    if (e.by !== roles.payer) continue;
+    if (e.kind === "acknowledgement" && e.ok !== false) {
+      end("accepted", e.time, "accepted"); out.accepted = "acknowledged"; out.accepted_at = e.time; break;
+    }
+    if (e.kind === "changes" && counted < max_revisions) {
+      counted++;
+      end("changes", e.time, "delivering");
+      cur.changes = e.id ?? null;
+      cur = newRound(rounds.length, e.time);
+      rounds.push(cur);
+    }
+  }
+  // A deadline that has passed since the last entry.
+  if (Number.isFinite(now)) {
+    if (state === "delivering" && now > cur.deliver_by) end("missed", cur.deliver_by, "missed");
+    else if (state === "review" && now > cur.review_by) { end("silence", cur.review_by, "accepted"); out.accepted = "silence"; out.accepted_at = cur.review_by; }
+  }
+  out.state = state;
+  out.round = rounds.length - 1;
+  out.revisions_used = counted;
+  out.revisions_left = max_revisions - counted;
+  out.missed_delivery = state === "missed";
+  out.turn = { delivering: "payee", review: "payer", accepted: "paymaster", disputed: "adjudicator", missed: null }[state];
+  if (state === "delivering") Object.assign(out, { next_deadline: cur.deliver_by, next_deadline_is: "delivery" });
+  if (state === "review") Object.assign(out, { next_deadline: cur.review_by, next_deadline_is: "review" });
+  return out;
+}
+
+/** Seconds as a short duration: "6h", "90m", "2d 3h". */
+export function durationText(secs) {
+  if (!Number.isFinite(secs)) return "?";
+  const d = Math.floor(secs / 86400), h = Math.floor((secs % 86400) / 3600), m = Math.floor((secs % 3600) / 60), s = secs % 60;
+  return [d && `${d}d`, h && `${h}h`, m && `${m}m`, s && `${s}s`].filter(Boolean).join(" ") || "0s";
+}
+
+/** A v2 schedule in plain words, for whoever is deciding whether to take the deal. */
+export function whenText(schedule, side) {
+  if (!schedule) return null;
+  const { deliver_secs: d, review_secs: r, max_revisions: n } = schedule;
+  const changes = n === 0 ? "no rounds of changes" : `up to ${n} round${n === 1 ? "" : "s"} of changes`;
+  return `${side === "payee" ? "You are paid" : "The buyer pays"} when the work is done. The seller has ${durationText(d)} for each delivery, counted from approval or from a request for changes; `
+    + `after each delivery the buyer has ${durationText(r)} to accept, ask for changes (${changes}) or dispute, and silence means accepted. A missed delivery ends the deal with nothing paid.`;
+}
+
+/** Days after a failed charge before the paymaster writes `unpaid` (agreement-v2 "Failed charges and debts"). */
+export const UNPAID_AFTER_SECS = 7 * 86400;
+
+/**
+ * The v2 members of a `status()` answer, from the record's entries and the
+ * clock: stage, done, outcome, payment state, whose turn and by when.
+ */
+function v2View({ p, accepted, e, clock, ruling, dispute, adjudicator }) {
+  const payment = p.payment ?? p.terms?.payment ?? null;
+  const schedule = p.schedule ?? p.terms?.schedule ?? null;
+  const approved = accepted ? e.approved : null;
+  const held = approved?.payload?.held === true;
+  const hold_expires_at = approved?.payload?.hold_expires_at ?? null;
+  const ruledFor = ruling?.payload?.outcome ?? null;
+  let stage;
+  if (!accepted) stage = "proposed";
+  else if (!approved) stage = "binding";
+  else stage = { delivering: clock.round > 0 ? "changes" : "approved", review: "delivered", accepted: "accepted", missed: "ended", disputed: ruling ? "ruled" : "disputed" }[clock.state] || "approved";
+  let outcome = null;
+  if (stage === "ended") outcome = "missed_delivery";
+  // A ruling for the buyer charges nothing. Only a hold captured while the
+  // dispute ran (a day before it expired) is still owed back, as `refunded`.
+  if (stage === "ruled" && ruledFor === "payer") {
+    const captured = held && Number.isFinite(hold_expires_at) && Number.isFinite(ruling.time) && ruling.time > hold_expires_at - HOLD_MARGIN_SECS;
+    if (!captured) { stage = "ended"; outcome = "ruled_for_payer"; }
+  }
+  if (e.refunded) { stage = "refunded"; outcome = "refunded"; }
+  else if (e.settled) stage = "settled";
+  else if (e.paid) stage = "paid";
+  else if (e.unpaid) stage = "unpaid";
+  else if (e.failed) stage = "failed";
+  if (e.paid && !e.refunded) outcome = e.paid.payload?.accepted ?? outcome;
+  const done = ["paid", "settled", "refunded", "ended"].includes(stage);
+
+  const payment_state = e.refunded ? "refunded" : e.settled ? "settled" : e.paid ? "paid" : e.unpaid ? "unpaid" : e.failed ? "failed"
+    : !approved ? "not_approved"
+    : stage === "ended" ? (held ? "released" : "none")
+    : ["accepted", "ruled"].includes(stage) ? "due"
+    : held ? "held" : "approved";
+
+  // Who acts next, and by when.
+  let turn = null, next_deadline = null, next_deadline_is = null;
+  if (stage === "proposed") { turn = "acceptor"; next_deadline = p.expires_at ?? null; next_deadline_is = "acceptance"; }
+  else if (stage === "binding") turn = "payer";
+  else if (["approved", "changes", "delivered"].includes(stage)) { turn = clock.turn; next_deadline = clock.next_deadline; next_deadline_is = clock.next_deadline_is; }
+  else if (stage === "accepted" || stage === "ruled") turn = "paymaster";
+  else if (stage === "disputed") {
+    const d = dispute || {};
+    const answering = d.opened && !d.responded && Number.isFinite(d.respond_by);
+    turn = answering ? "respondent" : "adjudicator";
+    if (answering) { next_deadline = d.respond_by; next_deadline_is = "response"; }
+  } else if (stage === "failed" || stage === "unpaid") {
+    turn = "payer";
+    if (stage === "failed" && Number.isFinite(e.failed.time)) { next_deadline = e.failed.time + UNPAID_AFTER_SECS; next_deadline_is = "debt"; }
+  }
+  const who = { payer: p.roles?.payer, payee: p.roles?.payee, acceptor: p.parties?.acceptor, paymaster: p.paymaster, adjudicator, respondent: dispute?.against }[turn] ?? null;
+  return {
+    stage, done, outcome, payment, schedule, payment_state, held, hold_expires_at,
+    turn: done ? null : turn, waiting_on: done ? null : who, next_deadline: done ? null : next_deadline, next_deadline_is: done ? null : next_deadline_is,
+    clock,
+    approved: approved?.payload || null, paid: e.paid?.payload || null, failed: e.failed?.payload || null,
+    unpaid: e.unpaid?.payload || null, settled: e.settled?.payload || null, refunded: e.refunded?.payload || null,
+    committed: null,
+  };
 }
 
 /** Is `o` the proposal that opens agreement `id`, written by `writer` at its own place? */

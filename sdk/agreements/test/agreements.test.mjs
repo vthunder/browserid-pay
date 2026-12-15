@@ -7,12 +7,12 @@ const world = fakeWorld;
 
 const TERMS = {
   title: "Summarize 10 papers",
-  obligations: [{ by: "bob@y.test", what: "deliver summaries", deadline_at: 1_900_000_000 }],
+  obligations: [{ by: "bob@y.test", what: "deliver summaries" }],
   price: { amount: "50.00", currency: "USD" },
   evidence: "a delivery commitment plus the summaries sent off-chain",
 };
 
-test("propose → accept → commit → deliver → settle", async () => {
+test("propose → accept → approve → deliver → accept the delivery: paid at completion", async () => {
   const w = await world();
   try {
     const p = await w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test" });
@@ -20,7 +20,14 @@ test("propose → accept → commit → deliver → settle", async () => {
     assert.equal(p.id, agreementId(p.proposal), "the id is the proposal's hash");
     assert.equal(p.proposal.id, undefined, "the proposal carries no id");
     assert.equal(p.terms.id, undefined, "nor do the terms");
-    assert.deepEqual(Object.keys(termsParts(p.terms).money).sort(), ["contribution", "fees", "latest_deadline_at", "price", "salt", "v"]);
+    assert.deepEqual(Object.keys(termsParts(p.terms).money).sort(), ["contribution", "fees", "payment", "price", "salt", "schedule", "v"]);
+    assert.equal(p.terms.v, 2);
+    assert.equal(p.proposal.v, 2);
+    // Paid when the work is done, on the default schedule, shown in the clear too.
+    assert.equal(p.terms.payment, "on_completion");
+    assert.deepEqual(p.terms.schedule, { deliver_secs: 21600, review_secs: 21600, max_revisions: 2 });
+    assert.deepEqual([p.proposal.payment, p.proposal.schedule], [p.terms.payment, p.terms.schedule]);
+    assert.equal(p.terms.latest_deadline_at, undefined, "the schedule is the deal's timing");
     assert.equal(p.terms.fees.paymaster, "0.50", "the paymaster's listed fee");
     assert.equal(p.terms.fees.adjudicator, "5.00");
     assert.equal(p.terms.contribution.percentage, 1);
@@ -61,42 +68,51 @@ test("propose → accept → commit → deliver → settle", async () => {
     assert.equal(w.bob.agent.cards.length, 1, "bob's person was asked for the record-write grant and nothing else");
 
     // Alice (payer) asks her manager; the manager asks the paymaster under her
-    // person's grant; the paymaster writes `committed`.
-    const c = await w.alice.sdk.commit(p.id);
-    assert.deepEqual(c, { state: "committed" });
-    const asked = w.manager.calls.find((x) => x.path === "/api/commit");
+    // person's grant; the paymaster writes `approved`. Nothing is charged.
+    const c = await w.alice.sdk.approve(p.id);
+    assert.deepEqual(c, { state: "approved", held: false });
+    assert.equal(w.paymaster.accounts.get("al@people.test").balance, 100000, "approval charges nothing");
+    const asked = w.manager.calls.find((x) => x.path === "/api/approve");
     assert.deepEqual(Object.keys(asked.body).sort(), ["agreement", "presentation", "terms"]);
     assert.equal(asked.body.agreement, p.id);
     assert.deepEqual(asked.body.terms, { money: termsParts(p.terms).money, rest_hash: commitment(termsParts(p.terms).rest) }, "the manager is shown the money part and the hash of the rest");
     const signIn = JSON.parse(Buffer.from(asked.body.presentation.split("~")[2].split(".")[1], "base64url").toString());
     assert.deepEqual([signIn.grantor, signIn.grantee, signIn.audience], ["alice@x.test", "alice@x.test", w.manager.origin], "the agent is signed in to the manager as itself");
-    const paid = w.paymaster.calls.find((x) => x.path === "/api/commit");
+    const paid = w.paymaster.calls.find((x) => x.path === "/api/approve");
     const grant = JSON.parse(Buffer.from(paid.body.presentation.split("~")[2].split(".")[1], "base64url").toString());
     assert.deepEqual([grant.grantor, grant.grantee, grant.audience], ["al@people.test", w.manager.identity, w.paymaster.origin], "the paymaster is shown the person's grant to the manager");
-    assert.equal((await w.chain.get(writerPath(p.id, PAYMASTER), "committed")).author, PAYMASTER);
+    assert.equal((await w.chain.get(writerPath(p.id, PAYMASTER), "approved")).author, PAYMASTER);
     const active = await w.alice.sdk.status(p.id);
-    assert.equal(active.stage, "active");
-    assert.deepEqual(active.committed, { v: 1, id: p.id });
-    assert.deepEqual((await w.alice.sdk.commit(p.id)), { state: "committed" }, "a repeat returns the first result");
-    await assert.rejects(w.bob.sdk.commit(p.id), /not_payer/);
+    assert.equal(active.stage, "approved");
+    assert.deepEqual(active.approved, { v: 2, id: p.id, held: false });
+    assert.deepEqual([active.turn, active.waiting_on, active.payment_state], ["payee", "bob@y.test", "approved"]);
+    assert.equal(active.next_deadline, active.clock.approved_at + 21600, "the seller has deliver_secs from approval");
+    assert.deepEqual((await w.alice.sdk.approve(p.id)), { state: "approved", held: false }, "a repeat returns the first result");
+    await assert.rejects(w.bob.sdk.approve(p.id), /not_payer/);
+    await assert.rejects(w.alice.sdk.acceptDelivery(p.id), (e) => e.code === "not_in_review", "nothing to accept before a delivery");
 
-    // Bob delivers, alice settles: the acknowledgement goes on the record and
-    // the paymaster is told to look.
+    // Bob delivers, alice accepts: the acknowledgement goes on the record and
+    // the paymaster is told to look, which charges her.
     const d = await w.bob.sdk.deliver(p.id, { content: { summaries: ["…"] }, note: "done" });
     assert.match(d.evidence.commitment, /^sha256:/);
     assert.equal((await w.chain.get(evidencePath(p.id, "bob@y.test"), d.evidence_id)).author, "bob@y.test", "evidence sits at its writer's place");
     assert.equal(d.evidence.content, undefined);
-    assert.equal((await w.alice.sdk.status(p.id)).stage, "delivered");
-    const s = await w.alice.sdk.settle(p.id, { note: "thanks" });
-    assert.deepEqual(s.look, { state: "settled" });
+    const delivered = await w.alice.sdk.status(p.id);
+    assert.equal(delivered.stage, "delivered");
+    assert.deepEqual([delivered.turn, delivered.waiting_on, delivered.next_deadline_is], ["payer", "alice@x.test", "review"]);
+    const s = await w.alice.sdk.acceptDelivery(p.id, { note: "thanks" });
+    assert.deepEqual(s.look, { state: "paid" });
+    assert.equal(s.evidence.ok, true);
     const looked = w.paymaster.calls.find((x) => x.path === `/api/agreements/${p.id}/look`);
     assert.equal(looked.method, "POST");
     assert.equal(looked.body, null, "the look carries no body and no sign-in");
     const st = await w.bob.sdk.status(p.id);
-    assert.equal(st.stage, "settled");
-    assert.equal(st.outcome, "acknowledged");
-    assert.deepEqual(st.settled, { v: 1, id: p.id, outcome: "acknowledged" });
+    assert.deepEqual([st.stage, st.done, st.outcome, st.payment_state, st.turn], ["paid", true, "acknowledged", "paid", null]);
+    assert.deepEqual(st.paid, { v: 2, id: p.id, accepted: "acknowledged", late: false });
     assert.deepEqual(st.evidence.map((e) => e.kind), ["delivery", "acknowledgement"]);
+    // The price, the paymaster's fee and the 1% contribution; no adjudicator's fee without a ruling.
+    assert.equal(w.paymaster.accounts.get("al@people.test").balance, 100000 - 5000 - 50 - 50);
+    assert.equal(w.paymaster.accounts.get("bo@people.test").balance, 100000 + 5000);
     assert.equal(w.alice.agent.cards.filter((card) => !card[0].self).length, 1, "the whole agreement asked alice's person for one card");
   } finally { await w.close(); }
 });
@@ -122,14 +138,14 @@ test("by default the first listed service that checks out is used; one left behi
   } finally { await w.close(); }
 });
 
-test("payment runs either direction, and the payer's manager is the one that commits", async () => {
+test("payment runs either direction, and the payer's manager is the one that has it approved", async () => {
   const w = await world();
   try {
     const p = await w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test", payer: "bob@y.test" });
     assert.deepEqual(p.proposal.roles, { payer: "bob@y.test", payee: "alice@x.test" });
     await w.bob.sdk.accept(p.id, p.terms);
-    await assert.rejects(w.alice.sdk.commit(p.id), /not_payer/);
-    assert.deepEqual(await w.bob.sdk.commit(p.id), { state: "committed" });
+    await assert.rejects(w.alice.sdk.approve(p.id), /not_payer/);
+    assert.deepEqual(await w.bob.sdk.approve(p.id), { state: "approved", held: false });
   } finally { await w.close(); }
 });
 
@@ -158,7 +174,7 @@ test("accept refuses a bad commitment and a wrong party, and embeds no credentia
     await assert.rejects(carol.sdk.accept(p.id, p.terms), /not_acceptor/);
     // Nothing that expires is published: neither entry carries a presentation,
     // so an acceptance long after the proposal still stands. Whether the payer
-    // can pay is settled where the money moves, at the commit.
+    // can pay is settled where the money moves, at the approval.
     const onChain = await w.chain.get(writerPath(p.id, "alice@x.test"), "proposal");
     assert.equal(onChain.payload.bundle, undefined, "no presentation embedded in the proposal");
     w.chain.advance(3600);
@@ -171,6 +187,40 @@ test("accept refuses a bad commitment and a wrong party, and embeds no credentia
   } finally { await w.close(); }
 });
 
+test("propose takes payment and schedule; accept checks the clear copies agree with the terms; escrow is retired", async () => {
+  const w = await world();
+  try {
+    // Defaults per payment kind, and the members given win.
+    const held = await w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test", payment: "held" });
+    assert.deepEqual([held.terms.payment, held.terms.schedule], ["held", { deliver_secs: 21600, review_secs: 21600, max_revisions: 1 }]);
+    const quick = await w.alice.sdk.propose({ ...TERMS, title: "quick" }, { acceptor: "bob@y.test", schedule: { deliver_secs: 3600, max_revisions: 0 } });
+    assert.deepEqual(quick.proposal.schedule, { deliver_secs: 3600, review_secs: 21600, max_revisions: 0 });
+    // Out of range: refused before anything is written.
+    const before = w.chain.objects.length;
+    for (const bad of [{ deliver_secs: 0 }, { review_secs: 1.5 }, { max_revisions: 11 }, { max_revisions: -1 }]) {
+      await assert.rejects(w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test", schedule: bad }), (e) => e.code === "bad_schedule", JSON.stringify(bad));
+    }
+    await assert.rejects(w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test", payment: "escrow" }), (e) => e.code === "bad_schedule");
+    assert.equal(w.chain.objects.length, before);
+    // An obligation's deadline is dropped, not signed and ignored.
+    const dated = await w.alice.sdk.propose({ ...TERMS, title: "dated", obligations: [{ by: "bob@y.test", what: "x", deadline_at: 5 }] }, { acceptor: "bob@y.test" });
+    assert.deepEqual(dated.terms.obligations, [{ by: "bob@y.test", what: "x" }]);
+
+    // A proposal whose clear schedule differs from the terms it committed to.
+    const lying = { ...quick.proposal, schedule: { deliver_secs: 3600, review_secs: 60, max_revisions: 0 }, expires_at: quick.proposal.expires_at + 1 };
+    const lid = agreementId(lying);
+    await w.alice.sdk.post(writerPath(lid, "alice@x.test"), "proposal", lying, "agreement.proposal.v1");
+    await assert.rejects(w.bob.sdk.accept(lid, quick.terms), (e) => e.code === "terms_inconsistent" && /schedule/.test(e.message));
+    // An escrow (v1) proposal can no longer be accepted.
+    const v1 = { ...quick.proposal, v: 1, payment: undefined, schedule: undefined, expires_at: quick.proposal.expires_at + 2 };
+    const vid = agreementId(JSON.parse(JSON.stringify(v1)));
+    await w.alice.sdk.post(writerPath(vid, "alice@x.test"), "proposal", JSON.parse(JSON.stringify(v1)), "agreement.proposal.v1");
+    await assert.rejects(w.bob.sdk.accept(vid, quick.terms), (e) => e.code === "escrow_retired");
+    // The honest one is accepted.
+    await w.bob.sdk.accept(quick.id, quick.terms);
+  } finally { await w.close(); }
+});
+
 test("each writer has its own place: junk elsewhere is refused or ignored", async () => {
   const w = await world();
   try {
@@ -180,15 +230,15 @@ test("each writer has its own place: junk elsewhere is refused or ignored", asyn
     // The record refuses a write into someone else's place, and one straight under the id.
     await assert.rejects(msdk.post(writerPath(p.id, "bob@y.test"), "acceptance", { v: 1, id: p.id }), /policy/);
     await assert.rejects(msdk.post(`/agreements/${p.id}/`, "acceptance", { v: 1, id: p.id }), /policy/);
-    assert.throws(() => w.chain.put(writerPath(p.id, PAYMASTER), "committed", { v: 1, id: p.id }, "mallory@z.test"), /policy/);
+    assert.throws(() => w.chain.put(writerPath(p.id, PAYMASTER), "approved", { v: 2, id: p.id, held: false }, "mallory@z.test"), /policy/);
 
     // Under its own name a stranger may write anything; none of it counts.
     const at = writerPath(p.id, "mallory@z.test");
     await msdk.post(at, "proposal", { ...p.proposal, parties: { proposer: "mallory@z.test", acceptor: "bob@y.test" } });
     await msdk.post(at, "proposal2", p.proposal);
     await msdk.post(at, "acceptance", { v: 1, id: p.id });
-    await msdk.post(at, "committed", { v: 1, id: p.id });
-    await msdk.post(at, "settled", { v: 1, id: p.id, outcome: "acknowledged" });
+    await msdk.post(at, "approved", { v: 2, id: p.id, held: false });
+    await msdk.post(at, "paid", { v: 2, id: p.id, accepted: "acknowledged", late: false });
     await msdk.post(at, "opened", { v: 1, id: p.id, window_secs: 1 });
     await msdk.post(at, "ruling", { v: 1, id: p.id });
     await msdk.post(at, "adjudicator", { v: 1, id: p.id, from: JUDGE, to: "mallory@z.test" });
@@ -202,11 +252,11 @@ test("each writer has its own place: junk elsewhere is refused or ignored", asyn
 
     // A party's own place holds only what that party may say.
     await w.bob.sdk.post(writerPath(p.id, "bob@y.test"), "ruling", { v: 1, id: p.id });
-    await w.bob.sdk.post(writerPath(p.id, "bob@y.test"), "committed", { v: 1, id: p.id });
+    await w.bob.sdk.post(writerPath(p.id, "bob@y.test"), "approved", { v: 2, id: p.id, held: false });
     await w.bob.sdk.post(evidencePath(p.id, "bob@y.test"), "ev_other", { v: 1, id: p.id, kind: "dispute", by: "alice@x.test" });
     st = await w.bob.sdk.status(p.id);
     assert.equal(st.ruling, null);
-    assert.equal(st.committed, null);
+    assert.equal(st.approved, null);
     assert.equal(st.stage, "proposed");
 
     // And the right party is not blocked by any of it.
@@ -223,21 +273,20 @@ test("each writer has its own place: junk elsewhere is refused or ignored", asyn
 test("a retried propose rebuilds the same payload, so the id does not move", async () => {
   const w = await world();
   try {
-    const terms = { ...TERMS, obligations: [{ by: "bob@y.test", what: "deliver summaries" }] }; // deadline defaulted from the clock
+    const terms = TERMS; // expiry defaulted from the record's clock
     // The person has not approved the record-write grant yet: the first call stops at the consent card.
     const real = w.alice.sdk.obtainWarrants;
     let asked;
     w.alice.sdk.obtainWarrants = async (grants) => { asked = grants; throw new Error("needs approval"); };
     const err = await w.alice.sdk.propose(terms, { acceptor: "bob@y.test" }).catch((e) => e);
     assert.match(err.message, /needs approval/);
-    assert.deepEqual(Object.keys(err.resume).sort(), ["default_deadline_at", "expires_at", "salt"]);
+    assert.deepEqual(Object.keys(err.resume).sort(), ["expires_at", "salt"]);
     // Time passes on the record before the retry.
     w.chain.advance(500);
     w.alice.sdk.obtainWarrants = real;
     const p = await w.alice.sdk.propose(terms, { acceptor: "bob@y.test", ...err.resume });
     assert.equal(asked[0].audience, REPO, "what was asked for is the record-write grant");
     assert.equal(p.proposal.expires_at, err.resume.expires_at);
-    assert.equal(p.terms.obligations[0].deadline_at, err.resume.default_deadline_at);
     await w.bob.sdk.accept(p.id, p.terms);
   } finally { await w.close(); }
 });

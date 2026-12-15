@@ -1,15 +1,26 @@
 export type ScopeEntry = string | { scope: string; mode?: "auto" | "prompt"; cap?: { amount: string; currency: string; window?: string } };
 
+/** How the buyer pays (agreement-v2): when the work is done, or against a card hold placed at approval. */
+export type Payment = "on_completion" | "held";
+/**
+ * The deal's clock: the seller has `deliver_secs` for each delivery (from
+ * approval, or from a request for changes); the buyer has `review_secs` after
+ * each delivery to accept, ask for changes or dispute (silence means
+ * accepted); `max_revisions` rounds of changes, 0 to 10.
+ */
+export interface Schedule { deliver_secs: number; review_secs: number; max_revisions: number }
+
 export interface Terms {
   title?: string; description?: string;
-  /** `deadline_at`: UNIX seconds on the record's clock. Defaulted from the record's now when absent. */
-  obligations: { by: string; what: string; deadline_at?: number }[];
+  /** No deadlines: the schedule is the deal's timing (a `deadline_at` given is dropped). */
+  obligations: { by: string; what: string; kind?: ObligationKind; depends_on?: number }[];
   price: { amount: string; currency: string };
   fees?: { paymaster?: string; adjudicator?: string };
   evidence?: string;
+  payment?: Payment; schedule?: Partial<Schedule>;
 }
 /** The terms carry no id: the proposal carries their commitment, and the agreement id is the proposal's hash. */
-export interface FullTerms extends Terms { v: 1; salt: string; money_salt: string; latest_deadline_at?: number; fees: { paymaster: string; adjudicator: string }; contribution: { recipient: string | null; percentage: number } }
+export interface FullTerms extends Terms { v: 2; salt: string; money_salt: string; fees: { paymaster: string; adjudicator: string }; contribution: { recipient: string | null; percentage: number }; payment: Payment; schedule: Schedule }
 
 /** `block` is the object's place in the record's order (sort by it, nothing else). `time` is when the record included it (UNIX seconds); null until confirmed. */
 /** `grantor`: whose grant the entry was written under, when that is not the writer (`author`); null otherwise. */
@@ -23,7 +34,7 @@ export interface Chain {
 }
 
 /** A paymaster's listing, as on the record and at `<origin>/.well-known/paymaster`. */
-export interface PaymasterListing { v: 1; identity: string; origin: string; fee: { amount: string; currency: string }; currencies: string[]; ruling_window_secs: number; /** The key an adjudicator seals this paymaster's copy of a ruling to. */ sealing_key: string; sealing_scheme: string; conformance: string }
+export interface PaymasterListing { v: 1; identity: string; origin: string; fee: { amount: string; currency: string }; currencies: string[]; ruling_window_secs: number; /** The key an adjudicator seals this paymaster's copy of a ruling to. */ sealing_key: string; sealing_scheme: string; conformance: string; /** Present when it offers card holds. */ holds?: { secs: number }; card_fee?: { fixed: string; bps: number }; deal_limit?: { base: string } }
 /** An adjudicator's listing, as on the record and at `<origin>/.well-known/adjudicator`. */
 export interface AdjudicatorListing { v: 1; identity: string; origin: string; price: { amount: string; currency: string }; sealing_key: string; response_window_secs: number; conformance: string }
 
@@ -33,7 +44,7 @@ export interface GrantRequest { audience: string; scopes: ScopeEntry[]; self?: b
 export interface AgreementsOptions {
   agent: any; // DeviceAgent from @browserid-ng/agent
   chain?: Chain; repo?: string;
-  /** Origin of the manager that commits money for this agent's person. Needed by `check` and `commit`. */
+  /** Origin of the manager that has deals approved for this agent's person. Needed by `check` and `approve`. */
   manager?: string;
   /** How the agent waits between polls of a request to its person (default: a timer). */
   sleep?: (ms: number) => Promise<void>;
@@ -59,19 +70,54 @@ export class AgreementError extends Error { code: string }
 /** A deal the manager has put to the agent's person (agreement-v1, "The manager's route"). */
 export interface Asked { ok: false; asked: number; error: "over_limit" | "over_budget" | "over_ceiling"; detail: string; poll: string; interval: number; expires_at: number }
 /** The deal a `check` is about: the money members as the terms carry them. */
-export interface Deal { counterparty: string; paymaster: string; adjudicator?: string; title?: string; price: { amount: string; currency: string }; fees: { paymaster: string; adjudicator: string }; contribution?: { percentage?: number; amount?: string; fn?: string }; latest_deadline_at?: number }
+export interface Deal { counterparty: string; paymaster: string; adjudicator?: string; title?: string; price: { amount: string; currency: string }; fees: { paymaster: string; adjudicator: string }; contribution?: { percentage?: number; amount?: string; fn?: string }; payment?: Payment; schedule?: Schedule }
 /** How long to wait for the person, in seconds (default: until the request runs out), and who to tell that it is waiting. */
 export interface WaitOptions { timeout?: number; onAsked?: (asked: Asked) => void | Promise<void> }
 
 /** A best-effort call that failed. */
 export interface Soft { error: string; detail: string }
-export type Stage = "none" | "proposed" | "binding" | "active" | "delivered" | "acknowledged" | "disputed" | "ruled" | "settled";
-/** Read from the record only. `settled` is the one final stage; `outcome` then says how. */
+/**
+ * v2: proposed → binding → approved → delivered → changes (another round) …
+ * → accepted | disputed → ruled; then paid | failed → unpaid → settled |
+ * refunded, or ended (a missed delivery, or a ruling for the buyer).
+ * v1 (escrow, read only): proposed → binding → active → delivered →
+ * acknowledged | disputed → ruled → settled.
+ */
+export type Stage = "none" | "proposed" | "binding" | "approved" | "delivered" | "changes" | "accepted" | "disputed" | "ruled"
+  | "paid" | "failed" | "unpaid" | "settled" | "refunded" | "ended" | "active" | "acknowledged";
+
+/** `dealClock`'s view of a v2 deal (agreement-v2 "The deal's clock"). */
+export interface DealClock {
+  state: "awaiting_approval" | "delivering" | "review" | "accepted" | "missed" | "disputed" | "bad_schedule";
+  /** The role that acts next on the clock; null once it has ended. */
+  turn: "payer" | "payee" | "paymaster" | "adjudicator" | null;
+  next_deadline: number | null; next_deadline_is: "delivery" | "review" | null;
+  round: number; revisions_used: number; revisions_left: number;
+  rounds: { round: number; starts_at: number; deliver_by: number; delivery: string | null; delivered_at: number | null; review_by: number | null; ended: "accepted" | "silence" | "changes" | "disputed" | "missed" | null; ended_at: number | null; changes?: string | null }[];
+  accepted: "acknowledged" | "silence" | null; accepted_at: number | null;
+  disputed_by: string | null; disputed_at: number | null; dispute: string | null;
+  missed_delivery: boolean; approved_at: number | null; schedule: Schedule | null; now: number | null;
+}
+
+/** Read from the record only. `done` is true once nothing more will happen (v2: paid, settled, refunded, ended; v1: settled). */
 export interface Status {
-  id: string; stage: Stage; outcome: "acknowledged" | "ruled" | "abandoned" | null;
+  id: string; v: 1 | 2 | null; stage: Stage; done: boolean;
+  /** v2: how the deal was accepted (`acknowledged`, `silence`, `ruled`), or `missed_delivery`, `ruled_for_payer`, `refunded`. v1: the `settled` outcome. */
+  outcome: string | null;
   proposal: any; acceptance: any;
-  /** The paymaster's entries at its own place. */
-  committed: { v: 1; id: string } | null; settled: { v: 1; id: string; outcome: string } | null;
+  /** v2 only. */
+  payment?: Payment; schedule?: Schedule; held?: boolean; hold_expires_at?: number | null; clock?: DealClock;
+  payment_state?: "not_approved" | "approved" | "held" | "due" | "paid" | "failed" | "unpaid" | "settled" | "refunded" | "released" | "none";
+  /** Who acts next (a role, and its identity), and by when (UNIX seconds on the record's clock). */
+  turn?: "acceptor" | "payer" | "payee" | "paymaster" | "adjudicator" | "respondent" | null; waiting_on?: string | null;
+  next_deadline?: number | null; next_deadline_is?: "acceptance" | "delivery" | "review" | "response" | "debt" | null;
+  /** The paymaster's entries at its own place: v2's, and v1's `committed`. */
+  approved?: { v: 2; id: string; held: boolean; hold_expires_at?: number } | null;
+  paid?: { v: 2; id: string; accepted: "acknowledged" | "silence" | "ruled"; late: boolean } | null;
+  failed?: { v: 2; id: string } | null;
+  unpaid?: { v: 2; id: string; debtor: string; creditor: string; value_band: string; currency: string; ruled: boolean } | null;
+  refunded?: { v: 2; id: string } | null;
+  committed: { v: 1; id: string } | null; settled: { v: 1 | 2; id: string; outcome?: string } | null;
   /** The entries of the adjudicator the agreement currently names. */
   opened: { v: 1; id: string; window_secs: number } | null;
   /** The ruling as this agent can read it: opened for a party that holds the terms, the public part for anyone else. A `v: 1` ruling is returned as it was written. */
@@ -94,20 +140,23 @@ export class Agreements {
   constructor(o: AgreementsOptions);
   readonly email: string;
   discover(): Promise<{ paymasters: PaymasterListing[]; adjudicators: AdjudicatorListing[]; contribution: { recipient: string; percentage: number } | null; index: string; my_reputation: any }>;
-  /** Names the paymaster and the adjudicator by identity, after checking each listing against its well-known document. The id is derived from the proposal. A failure carries `e.resume` (`{ salt, expires_at?, default_deadline_at? }`); pass its members back to retry the SAME proposal. */
-  propose(terms: Terms, o: { acceptor: string; payer?: string; adjudicator?: string; paymaster?: string; contribution?: any; expires_at?: number; mode?: "commitment" | "public"; salt?: string; default_deadline_at?: number; goal?: string }): Promise<{ id: string; terms: FullTerms; salt: string; commitment: string; proposal: any; submission: string }>;
+  /** An agreement.v2 proposal. `payment` defaults to `on_completion`, and each schedule member not given to `DEFAULT_SCHEDULES[payment]` (`bad_schedule` when out of range). Names the paymaster and the adjudicator by identity, after checking each listing against its well-known document. The id is derived from the proposal. A failure carries `e.resume` (`{ salt, expires_at? }`); pass its members back to retry the SAME proposal. */
+  propose(terms: Terms, o: { acceptor: string; payer?: string; adjudicator?: string; paymaster?: string; contribution?: any; payment?: Payment; schedule?: Partial<Schedule>; expires_at?: number; mode?: "commitment" | "public"; salt?: string; goal?: string }): Promise<{ id: string; terms: FullTerms; salt: string; commitment: string; proposal: any; submission: string }>;
+  /** Accept a proposal: checks the commitment, and that the clear fees, contribution, payment and schedule equal the terms (`terms_inconsistent`). A v1 (escrow) proposal is refused (`escrow_retired`). */
   accept(id: string, terms?: FullTerms): Promise<{ id: string; acceptance: any; submission: string }>;
-  /** Before signing: `POST <manager>/api/agents/check`, signed in as itself. A deal over a limit is put to the person and waited for, as in `commit`. */
+  /** Before signing: `POST <manager>/api/agents/check`, signed in as itself. A deal over a limit is put to the person and waited for, as in `approve`. */
   check(deal: Deal, o?: WaitOptions): Promise<
     | { ok: true; deal: { currency: string; price: string; paymaster_fee: string; adjudicator_fee: string; contribution: string; total: string }; allowed_by?: number }
     | { ok: false; error: string; detail: string; fix?: string }
     | (Asked & { waiting: true })
     | { ok: false; asked: number; error: string; status: "declined" | "expired"; detail?: string }>;
-  /** Payer only: `POST <manager>/api/commit`, signed in as itself; over a limit, waits for the person (`POST <manager>/api/requests/poll`). `state: "asked"` when `timeout` ended the wait: call again to pick it up. A refusal's code is `e.code` (`declined`, `expired` when the person said no or never answered). */
-  commit(id: string, o?: WaitOptions): Promise<{ state: "committed"; asked?: number } | { state: "asked"; asked: number; error: string; detail: string; expires_at: number }>;
+  /** Payer only: `POST <manager>/api/approve`, signed in as itself; the paymaster writes `approved` and charges nothing (a `held` deal places a card hold). Over a limit, waits for the person (`POST <manager>/api/requests/poll`). `state: "asked"` when `timeout` ended the wait: call again to pick it up. A refusal's code is `e.code`: `declined`, `expired`, and the manager's and paymaster's (`does_not_fit_hold`, `holds_not_offered`, `bad_schedule`, `over_deal_limit`, `open_debt`, `counterparty_open_debt`, `over_ceiling`, `payment_failed`, `escrow_retired`, …). */
+  approve(id: string, o?: WaitOptions): Promise<{ state: "approved"; held: boolean; hold_expires_at?: number; asked?: number } | { state: "asked"; asked: number; error: string; detail: string; expires_at: number }>;
   deliver(id: string, o?: { content?: any; commitment?: string; note?: string; public?: boolean; obligation?: number }): Promise<any>;
-  /** Accepting writes the acknowledgement, then tells the paymaster to look (`look`). */
-  settle(id: string, o?: { note?: string; ok?: boolean; reason?: "not_received" | "not_met" }): Promise<any>;
+  /** Payer only, inside the review window (`not_in_review` otherwise): writes the acknowledgement (`ok: true`), then tells the paymaster to look, which charges (`look`). Also settles an escrow (v1) agreement already on the record. */
+  acceptDelivery(id: string, o?: { note?: string }): Promise<any>;
+  /** Payer only, inside the review window: a `changes` entry saying what to fix (`note`, sealed on a private deal); the seller's next round starts at its record time. `no_revisions_left` once `max_revisions` are used. */
+  requestChanges(id: string, note: string): Promise<any>;
   /** Writes the dispute, sends the adjudicator the sealed terms (`material`), tells the paymaster to look (`look`). */
   dispute(id: string, o?: { note?: string }): Promise<any>;
   /** Writes the response, sends each opened delivery (`material[]`), tells the adjudicator to look (`look`). */
@@ -218,6 +267,22 @@ export function contentCommitment(content: unknown): string;
 export function deriveObligations(obligations: Obligation[], ctx: { evidence?: any[]; committed?: boolean; now: number; parties?: any; roles?: any; responseWindow?: string }): ObligationState[];
 /** ISO-8601 duration (days/hours/minutes/seconds) → seconds, or null. */
 export function windowSecs(iso: string): number | null;
+
+export const PAYMENTS: Payment[];
+export const DEFAULT_SCHEDULES: Record<Payment, Schedule>;
+/** A held deal must end this long before its hold expires (a day). */
+export const HOLD_MARGIN_SECS: number;
+/** After a failed charge, how long before the paymaster records a debt (seven days). */
+export const UNPAID_AFTER_SECS: number;
+/** The full schedule for `payment`: the members given, defaults for the rest; throws `bad_schedule`. */
+export function scheduleFor(payment?: Payment, schedule?: Partial<Schedule>): Schedule;
+/** `(deliver_secs + review_secs) × (1 + max_revisions)`. */
+export function longestRun(schedule: Schedule): number;
+/** The deal's clock from the record (pure). `evidence` in the record's order; only confirmed entries (with a `time`) count. */
+export function dealClock(o: { schedule: Schedule; roles: { payer: string; payee: string }; approved_at: number | null; evidence: { id?: string; kind: string; by: string; ok?: boolean; time: number | null; block?: number | null }[]; now: number | null }): DealClock;
+/** A schedule in plain words, for the side deciding whether to take the deal. */
+export function whenText(schedule: Schedule, side: "payer" | "payee"): string | null;
+export function durationText(secs: number): string;
 
 /** A connect link in progress (keep it whole until `checkConnect` says done: `key` proves the poll). */
 export interface StartedConnect { origin: string; key: string; link: string; code: string; expires_at: number; poll: string; interval: number }
