@@ -432,6 +432,9 @@ struct Due {
     response: Option<ObjectView>,
     /// The record's time the evidence was read through.
     through: i64,
+    /// v2: the record's time of the paymaster's `approved`, where the
+    /// deal's clock starts.
+    approved_at: Option<i64>,
 }
 
 /// Look at one agreement on the record.
@@ -439,8 +442,8 @@ struct Due {
 /// OPENS the case, by writing `opened { v, id, window_secs }`, when the
 /// proposal and acceptance have landed and name this adjudicator, one of the
 /// two parties has a landed `dispute` entry, the named paymaster's
-/// `committed` has landed, and it holds terms that hash to the proposal's
-/// commitment (a public proposal carries its own).
+/// `committed` (v1) or `approved` (v2) has landed, and it holds terms that
+/// hash to the proposal's commitment (a public proposal carries its own).
 ///
 /// Reports a ruling DUE when its `opened` entry has landed and either the
 /// other party's `response` has landed or the record's time is past
@@ -468,10 +471,7 @@ async fn look(app: &App, id: &str) -> anyhow::Result<Look> {
     // up to `through` is then in what was read.
     let through = reader.now().await.context("the record's time")?;
     let evidence = record::evidence(reader, id, &agreement, through).await?;
-    let Some(dispute) = record::first(&evidence, "dispute", None) else { return rest(resting) };
-    if !record::committed(reader, id, &agreement).await? {
-        return rest(resting);
-    }
+    let Some(dispute) = record::case_dispute(reader, id, &agreement, &evidence).await? else { return rest(resting) };
     let terms = if agreement.public() {
         agreement.proposal["terms"].clone()
     } else {
@@ -515,7 +515,9 @@ async fn look(app: &App, id: &str) -> anyhow::Result<Look> {
     if row.as_ref().is_some_and(|c| c.failures > 0 && cases::now() < c.retry_at) {
         return rest("open");
     }
+    let approved_at = if agreement.v2() { record::approved(reader, id, &agreement).await?.and_then(|o| o.time) } else { None };
     let due = Due {
+        approved_at,
         disputed_by: dispute.creator.clone(),
         dispute_note: chain::note::read(&dispute.value, id, &terms).map(|n| n.chars().take(2000).collect()),
         agreement,
@@ -632,6 +634,7 @@ async fn rule_inner(app: &App, id: &str, due: Due) -> anyhow::Result<()> {
                 response: due.response.as_ref().map(|r| json!({ "by": r.creator, "note": chain::note::read(&r.value, id, &due.terms), "time": r.time })),
                 opened,
                 window_expired: due.response.is_none(),
+                approved_at: due.approved_at,
             };
             let raw = app.ruler.rule(&file).await?;
             let ruling = llm::validate(&raw, id, &due.terms)?;

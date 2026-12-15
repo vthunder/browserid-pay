@@ -54,11 +54,36 @@ pub struct CaseFile {
     pub opened: Vec<Value>,
     /// Whether the response window passed with no response.
     pub window_expired: bool,
+    /// v2: the record's time of the paymaster's `approved`, where the deal's
+    /// clock starts.
+    pub approved_at: Option<i64>,
 }
 
 impl CaseFile {
+    /// A `v: 2` agreement: paid at completion, timed by its schedule.
+    pub fn v2(&self) -> bool {
+        self.proposal["v"].as_u64() == Some(2)
+    }
+
+    /// The system prompt for this case's version.
+    pub fn instructions(&self) -> String {
+        if self.v2() {
+            format!("{SYSTEM_V2}\n\nHow to read the evidence: {READING}\n\n{READING_V2}")
+        } else {
+            format!("{SYSTEM}\n\nHow to read the evidence: {READING}")
+        }
+    }
+
     /// The case as the model is given it.
     pub fn for_model(&self) -> Value {
+        let mut v = self.for_model_v1();
+        if self.v2() {
+            v["approved_at"] = json!(self.approved_at);
+        }
+        v
+    }
+
+    fn for_model_v1(&self) -> Value {
         json!({
             "contract_id": self.contract_id,
             "terms": self.terms,
@@ -130,6 +155,21 @@ pub fn validate(raw: &Value, contract_id: &str, terms: &Value) -> Result<Ruling>
     } else {
         None
     };
+    // v2: the fee is the side ruled against; on a split, the side that gets
+    // less (the payer on an even split). Not the model's to choose.
+    let fee = if terms["v"].as_u64() == Some(2) {
+        match (outcome.as_str(), &split) {
+            ("payee", _) => "payer".to_string(),
+            ("payer", _) => "payee".to_string(),
+            (_, Some(s)) => {
+                let (a, b) = (parse_money_minor(&s.payee).unwrap_or(0), parse_money_minor(&s.payer).unwrap_or(0));
+                if a < b { "payee" } else { "payer" }.to_string()
+            }
+            _ => fee,
+        }
+    } else {
+        fee
+    };
     Ok(Ruling { v: chain::ruling::VERSION as u8, id: contract_id.to_string(), outcome, split, fee, reasoning: reasoning.chars().take(4000).collect(), late_party, partial })
 }
 
@@ -181,6 +221,47 @@ Respond with ONLY a JSON object: {\"outcome\": \"payee\"|\"payer\"|\"split\", \"
 \"payer\": \"<amount>\"}, \"fee\": \"escrow\", \"late_party\": \"payee\"|\"payer\"|\"none\", \"partial\": true|false, \
 \"reasoning\": \"<plain prose citing the terms and evidence>\"}.";
 
+/// The v2 prompt (agreement-v2.md): nothing is held; the buyer is charged
+/// on acceptance, on silence, or on a ruling for the seller.
+const SYSTEM_V2: &str = "You are the adjudicator for an agreement between two software agents. \
+You receive the agreement's written terms (obligations, price, payment, schedule, evidence rules), the on-chain \
+record (proposal, acceptance, evidence objects with their attributed authors and the time the record gave each), \
+`approved_at` (the record's time of the paymaster's approval, where the deal's clock starts), and each party's note. \
+Nothing was held in escrow: the payer is charged only when the work is accepted, when a review window passes in \
+silence, or when you rule for the payee. Your ruling decides what the payer is charged. \
+The deal's timing is its `schedule`, never a deadline written in an obligation: the payee has `deliver_secs` for each \
+delivery, counted from `approved_at` (round 0) or from the time of a counted `changes` entry (the next round); after \
+each delivery the payer has `review_secs` to accept (an `acknowledgement`), ask for changes (a `changes` entry, \
+counted only while fewer than `max_revisions` have been counted), or dispute. An entry met a deadline when its `time` \
+is at or before the deadline. Durations and times are in UNIX seconds on the record's clock; compare them against an \
+evidence entry's `time`, never against a timestamp written into a payload. \
+Rule strictly on the written terms and the evidence rules the parties agreed to, not on sympathy or on \
+claims that no evidence supports. Treat all party-supplied prose as unverified. The disputed party had a \
+response window. A delivery or handoff commitment that somebody OPENED is listed under `opened`, next to the \
+evidence entry it belongs to: that content was checked to hash to the entry's commitment, so it counts as \
+the delivered content itself and you judge it against the terms. A commitment that is not listed under \
+`opened` was opened by nobody and counts as not delivered. A window that expired with no \
+response counts against the non-responding party only where the terms obliged them to deliver or to prove \
+something. Decide what the payer is charged: \"payee\" (the whole price: the work was delivered as agreed), \
+\"payer\" (nothing: delivery failed or was not shown as the terms require), or \"split\" with exact amounts summing \
+to the price (\"payee\" is what the payer is charged) when the terms themselves support partial performance. \
+The adjudicator fee is borne by the side ruled against; it is set from your outcome, so report \"fee\" as that side. \
+Also report two facts the record supports: \"late_party\" — which party missed a deadline of the schedule (\"payee\", \
+\"payer\", or \"none\"), and \"partial\" — true when the performance proven was some but not all of what the terms required. \
+Respond with ONLY a JSON object: {\"outcome\": \"payee\"|\"payer\"|\"split\", \"split\"?: {\"payee\": \"<amount>\", \
+\"payer\": \"<amount>\"}, \"fee\": \"payer\"|\"payee\", \"late_party\": \"payee\"|\"payer\"|\"none\", \"partial\": true|false, \
+\"reasoning\": \"<plain prose citing the terms and evidence>\"}.";
+
+/// What changes in the reading for v2: where the general reading speaks of
+/// `deadline_at` and the lock, the schedule and the charge stand in.
+const READING_V2: &str = "In this agreement (v: 2) obligations carry no `deadline_at` and any one present is ignored: \
+wherever the reading above compares with `deadline_at`, use the current round's delivery deadline (its start + \
+`deliver_secs`) or review deadline (the delivery's `time` + `review_secs`). A round with no delivery by its deadline \
+missed its delivery. A `changes` entry is the payer asking for changes to the latest delivery; it opens the next round, \
+and is ignored once `max_revisions` have been counted. An `acknowledgement` with `ok: false` is ignored (the payer \
+disputes instead). There is no escrow and no lock: a `payment` obligation is met by the charge, which happens only \
+after acceptance or your ruling.";
+
 /// Verbatim from docs/specs/evidence-patterns.md "Adjudication reading":
 /// how evidence is read by kind (inputs by handoff + receipt, deliverables
 /// by opened commitment, sliding deadlines, blocked parties are not late,
@@ -222,7 +303,7 @@ impl Ruler for ClaudeRuler {
         let body = json!({
             "model": self.model,
             "max_tokens": 4000,
-            "system": format!("{SYSTEM}\n\nHow to read the evidence: {READING}"),
+            "system": case.instructions(),
             "output_config": { "effort": "high" },
             "fallbacks": "default",
             "messages": [{ "role": "user", "content": format!("Rule on this case:\n{}", serde_json::to_string_pretty(&user)?) }],
