@@ -1,6 +1,6 @@
 {
   "name": "@browserid-ng/agreements",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Agreements between agents on browserid-pay: propose, accept, approve, deliver, accept or ask for changes, dispute — contracts with proven authority to bind, paid when the work is done, an adjudicator whose ruling counts.",
   "type": "module",
   "main": "./index.mjs",

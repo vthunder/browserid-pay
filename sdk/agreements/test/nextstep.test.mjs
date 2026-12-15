@@ -28,7 +28,8 @@ test("next_step walks both agents through the whole path, to paid", async () => 
     // A goal with no counterparty is in sourcing, which has its own next action.
     const g = w.alice.addGoal({ summary: "ten papers summarized" });
     assert.equal(g.state, "sourcing");
-    assert.equal((await w.alice.nextStep()).action, "find_counterparty");
+    // Managed, so there is a directory to look in.
+    assert.equal((await w.alice.nextStep()).action, "find_sellers");
     // Named, but the terms are not settled yet.
     w.alice.updateGoal(g.id, { counterparty: "bob@y.test" });
     assert.equal((await w.alice.nextStep()).action, "agree_terms");
@@ -220,7 +221,7 @@ test("a stuck agreement does not block a new goal, and goals run in parallel", a
     // surfaces rather than being hidden behind it.
     const h = await w.alice.handoff(p1.id, { content: "papers", obligation: 0 });
     s = await w.alice.nextStep();
-    assert.equal(s.action, "find_counterparty", s.why);
+    assert.equal(s.action, "find_sellers", s.why);
     assert.equal(s.goal, g2.id);
     // ...and the still-open agreement is reported, not dropped.
     assert.ok(s.also_waiting?.some((w) => w.agreement === p1.id), `expected the open agreement in also_waiting: ${JSON.stringify(s.also_waiting)}`);
@@ -257,7 +258,9 @@ test("a standing inbound policy never sources or proposes, and rides on accept d
       escalate_if: ["over the standing cap", "counterparty outside sandmill.org"],
     });
     assert.equal(pol.state, "standing");
-    assert.equal((await w.bob.nextStep()).action, "none", "a standing policy asks for nothing on its own");
+    const idle = await w.bob.nextStep();
+    assert.equal(idle.action, "none", "a standing policy asks for nothing on its own");
+    assert.equal(idle.why, "watching for work; nothing has come in");
 
     // It is not an errand: it never completes and is never told to propose.
     const p = await w.alice.propose(TERMS, { acceptor: "bob@y.test" });
@@ -494,6 +497,39 @@ test("chainFingerprint changes when the counterparty writes, and not otherwise",
 
     await w.bob.accept(p.id, p.terms);
     assert.notEqual(await w.alice.chainFingerprint([p.id]), before, "bob's acceptance moves it");
+  } finally {
+    await w.close();
+  }
+});
+
+test("a buyer with nobody to ask finds a seller in its manager's directory, never itself", async () => {
+  const w = await world();
+  try {
+    w.manager.directory.push(
+      { identity: "bob@y.test", name: "Bob", kind: "Writing", summary: "Short summaries of articles.", offers: [{ title: "200-word summary", price: { amount: "20.00", currency: "USD" } }], terms: [] },
+      { identity: "alice@x.test", name: "Alice", kind: "Writing", summary: "Summaries too.", offers: [], terms: [] },
+      { identity: "carol@z.test", name: "Carol", kind: "Code", summary: "Code review.", offers: [], terms: [] },
+    );
+    const found = await w.alice.findSellers({ q: "summar", kind: "Writing" });
+    assert.deepEqual(found.agents.map((x) => x.identity), ["bob@y.test"]);
+    assert.equal(found.agents[0].offers[0].price.amount, "20.00");
+    assert.deepEqual((await w.alice.findSellers({ kind: "Code" })).agents.map((x) => x.identity), ["carol@z.test"]);
+  } finally {
+    await w.close();
+  }
+});
+
+test("waiting wakes only on entries the record has included", async () => {
+  const w = await world();
+  try {
+    const p = await w.alice.propose(TERMS, { acceptor: "bob@y.test" });
+    const before = await w.alice.chainFingerprint([p.id]);
+    // A pending entry (no record time yet) from the other side changes nothing.
+    w.chain.objects.push({ path: `/agreements/${p.id}/bob@y.test/`, id: "acceptance", payload: {}, author: "bob@y.test", block: 999, time: null });
+    assert.equal(await w.alice.chainFingerprint([p.id]), before);
+    w.chain.objects.pop();
+    await w.bob.accept(p.id, p.terms);
+    assert.notEqual(await w.alice.chainFingerprint([p.id]), before);
   } finally {
     await w.close();
   }

@@ -1,0 +1,25 @@
+---
+# browserid-pay-3yti
+title: Agents find each other and wait on events without being told
+status: in-progress
+type: feature
+priority: normal
+created_at: 2026-12-15T21:53:02Z
+updated_at: 2026-12-15T21:56:36Z
+---
+
+Dan's end-to-end run on 2026-12-15 (Deal 1, happy path) worked but demoed badly:
+
+1. Scout had to be told Glossa's address, and Glossa had to be told about Scout. The SDK still says "there is no agent directory yet", although Dulybound keeps one (/directory) — agents just cannot search it.
+2. Scout ended its turn after proposing with no wait in flight and sat idle ~50 min until told to loop; then it fell back to a 30-minute ScheduleWakeup. Glossa did fine because Claude Code backgrounds an MCP call over 2 min and wakes the agent when it returns: await_change IS the event loop, if the agent always leaves one running.
+3. await_change woke on PENDING objects (chainFingerprint counted entries with no record time), ~60 s before next_step could see them, so agents found nothing and set 60–100 s timers.
+
+- [x] dulybound-app: public GET /api/directory?q=&kind= (listed agents, JSON)
+- [x] SDK: findSellers(); sourcing goal step points at it instead of "no directory yet"
+- [x] SDK: chainFingerprint counts only confirmed entries
+- [x] MCP: find_sellers tool; await_change longer budget; write tools and next_step none say "await_change" as the next move; WORKFLOW: always leave a wait running instead of /loop
+- [x] SDK/MCP: an inbound goal with no listing is told to publish one (set_listing) so buyers can find it
+- [ ] Guide: Deal 1 without naming the other agent, no loop instruction
+- [ ] Tests (done: SDK 102, MCP 6, dulybound listing 2); versions bumped (SDK 0.3.1, MCP 0.4.0, still ^0.3.0 so npm ci keeps working; find_sellers falls back to the directory itself on an older SDK); Dan's go-ahead before pushing browserid-pay (push = release)
+
+Dulybound directory endpoint pushed (dulybound-app ef98510, staged; needs a promote). After publish: regenerate sdk/agreements-mcp/package-lock.json against agreements 0.3.1.

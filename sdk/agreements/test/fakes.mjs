@@ -525,8 +525,16 @@ export async function fakeManager(chain, { identity = MANAGER, paymaster, reputa
   }
 
   const sharing = { share: false, shared: [], asked: 0 }; // the person's setting, and what agents sent
-  const srv = await listen(async ({ method, path, body }) => {
+  const directory = []; // listings, as `/api/directory` answers them
+  const srv = await listen(async (call) => {
+    const { method, path, body } = call;
     if (method === "POST" && path === "/api/commit") return no(410, "escrow_retired");
+    // The directory: public, the listings an agent finds sellers in.
+    if (method === "GET" && path === "/api/directory") {
+      const q = (call.query.get("q") || "").toLowerCase(), kind = call.query.get("kind") || "";
+      const agents = directory.filter((l) => (!kind || l.kind === kind) && (!q || `${l.name} ${l.summary} ${JSON.stringify(l.offers)}`.toLowerCase().includes(q)));
+      return [200, { agents, more: false, kinds: ["Code", "Data", "Research", "Writing", "Translation", "Design", "Testing", "Other"] }];
+    }
     if (method !== "POST" || !["/api/agents/check", "/api/approve", "/api/requests/poll", "/api/deals/sharing", "/api/deals/share"].includes(path)) return;
     const who = await signedIn(body?.presentation);
     if (!who) return no(401, "not_signed_in");
@@ -573,7 +581,7 @@ export async function fakeManager(chain, { identity = MANAGER, paymaster, reputa
     return [status, out];
   });
   return {
-    ...srv, identity, agents, requests, sharing,
+    ...srv, identity, agents, requests, sharing, directory,
     /** A person gives this manager their grant at the paymaster: `pay:read`, `pay:fund` and `pay:charge` up to `cap`. */
     connect(person, cap = { amount: "1000.00", currency: "USD", window: "P1M" }) {
       people.set(person, fakePresentation({ grantor: person, grantee: identity, audience: paymaster, scopes: ["pay:read", "pay:fund", { scope: "pay:charge", cap }] }));

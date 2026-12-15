@@ -55,6 +55,20 @@ test("the v2 tools: approve, accept_delivery, request_changes, list_agreements; 
   } finally { await c.close(); }
 });
 
+test("agents find sellers in the directory and keep a wait running instead of a /loop", async () => {
+  const c = await client();
+  try {
+    const { tools } = await c.listTools();
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+    assert.deepEqual(Object.keys(byName.find_sellers.inputSchema.properties).sort(), ["kind", "q"]);
+    assert.equal(byName.await_change.inputSchema.properties.seconds.maximum, 1800);
+    const guide = c.getInstructions();
+    assert.match(guide, /`find_sellers`/);
+    assert.match(guide, /Always leave a wait running/);
+    assert.doesNotMatch(guide, /\/loop 15m/);
+  } finally { await c.close(); }
+});
+
 test("an obligation with a deadline is refused with the reason, before anything is written", async () => {
   const c = await client();
   try {
