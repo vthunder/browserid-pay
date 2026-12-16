@@ -5,7 +5,7 @@ status: completed
 type: feature
 priority: normal
 created_at: 2026-12-15T21:53:02Z
-updated_at: 2026-12-15T22:04:01Z
+updated_at: 2026-12-16T23:20:32Z
 ---
 
 Dan's end-to-end run on 2026-12-15 (Deal 1, happy path) worked but demoed badly:
@@ -28,4 +28,4 @@ Dulybound directory endpoint pushed (dulybound-app ef98510, staged; needs a prom
 
 Released 2026-12-15: @browserid-ng/agreements 0.3.1 and agreements-mcp 0.4.0 on npm (publish run green); dulybound-app ef98510 promoted, GET https://app.dulybound.org/api/directory live. find_sellers + directory search, confirmed-only wake-ups, always-leave-a-wait guide and then-hints, set_listing nudge for watchers. Guide (doc 37a1b35b, rev 52): Deal 1 names nobody and has no loop step.
 
-Follow-up (not urgent): regenerate sdk/agreements-mcp/package-lock.json against agreements 0.3.1 and raise the dependency to ^0.3.1.
+Follow-up done 2026-12-17 (agreements-mcp 0.4.5): the lockfile is regenerated against agreements 0.3.2 and the dependency raised to ^0.3.2.
