@@ -530,6 +530,11 @@ test("waiting wakes only on entries the record has included", async () => {
     w.chain.objects.pop();
     await w.bob.accept(p.id, p.terms);
     assert.notEqual(await w.alice.chainFingerprint([p.id]), before);
+    // My own entries never count: they are not the other side moving.
+    const after = await w.alice.chainFingerprint([p.id]);
+    w.chain.objects.push({ path: `/agreements/${p.id}/alice@x.test/`, id: "note", payload: {}, author: "alice@x.test", block: 1000, time: 1 });
+    assert.equal(await w.alice.chainFingerprint([p.id]), after);
+    w.chain.objects.pop();
   } finally {
     await w.close();
   }

@@ -1156,7 +1156,10 @@ export class Agreements {
     for (const id of list) {
       // Only the places of the agreement's own writers count: anyone may write
       // under their own name, and a stranger's noise is not the other side moving.
-      const places = await this.#places(id).catch(() => []);
+      // Nor do my own: waking me because my own entry was confirmed told me
+      // "the other side moved" when nothing had (Glossa, after delivering).
+      const mine = writerPath(id, this.email);
+      const places = (await this.#places(id).catch(() => [])).filter((pl) => pl !== mine);
       if (!places.length) continue;
       const objs = await this.chain.list(agreementPath(id)).catch(() => []);
       for (const o of objs) {

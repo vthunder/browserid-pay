@@ -502,6 +502,11 @@ server.registerTool("next_step", {
     }, null, 2));
   }
   return run(async (a) => {
+    // What the record showed as this answer was worked out, for the wait that
+    // follows: an entry confirmed between this answer and that wait must wake
+    // it, not become its starting point (Scout was told "nothing yet", the
+    // delivery was confirmed seconds later, and its wait never woke).
+    lastSeen = { at: Date.now(), fingerprint: await a.chainFingerprint([...new Set([...(await a.mine().catch(() => [])), ...localAgreements()])]).catch(() => null) };
     const step = await a.nextStep();
     // An inbound message is not chain state, so nextStep() cannot see it — and
     // a proposal sitting in `proposed` with the counterparty's reply unread
@@ -768,6 +773,9 @@ server.registerTool("forum_read", {
   };
 }));
 
+// The record as next_step last saw it; see next_step.
+let lastSeen = null;
+
 // Agreements this agent keeps terms for: every one it proposed or accepted.
 function localAgreements() {
   try { return readdirSync(TERMS_DIR).filter((f) => /^agr_[A-Za-z0-9_-]+\.json$/.test(f)).map((f) => f.slice(0, -5)); } catch { return []; }
@@ -805,6 +813,12 @@ server.registerTool("await_change", {
   // Snapshot BEFORE waiting, so a write that lands during the first poll is
   // still seen as a change rather than becoming the new baseline.
   let fingerprint = await a.chainFingerprint(open).catch(() => null);
+  // Measured against what next_step last saw, when it answered recently.
+  if (lastSeen?.fingerprint && Date.now() - lastSeen.at < 10 * 60 * 1000 && fingerprint && fingerprint !== lastSeen.fingerprint) {
+    lastSeen = null;
+    return { changed: true, reason: "chain", why: "the other side's entry on one of your agreements reached the record since next_step answered", then: "call next_step" };
+  }
+  lastSeen = null;
   const quiet = await a.quietUntil().catch(() => null);
 
   while (Date.now() < until) {
