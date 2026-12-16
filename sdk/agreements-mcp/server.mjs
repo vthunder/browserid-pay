@@ -15,7 +15,7 @@
 //      AGREEMENTS_MANAGER (origin of the manager; without it `check` and `approve` are refused),
 //      AGREEMENTS_TERMS_DIR (~/.browserid-agreements for the default identity,
 //      else a folder of its own under ~/.browserid-agreements/agents). Chain writes go through the daemon; no chain key.
-import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, renameSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, renameSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join, dirname, basename, resolve } from "node:path";
@@ -768,6 +768,11 @@ server.registerTool("forum_read", {
   };
 }));
 
+// Agreements this agent keeps terms for: every one it proposed or accepted.
+function localAgreements() {
+  try { return readdirSync(TERMS_DIR).filter((f) => /^agr_[A-Za-z0-9_-]+\.json$/.test(f)).map((f) => f.slice(0, -5)); } catch { return []; }
+}
+
 // Read-only view of what is waiting: the same fetch check_messages does, with
 // the cursor left alone. Used by next_step, which must not consume.
 async function peekMessages(a) {
@@ -790,7 +795,13 @@ server.registerTool("await_change", {
 }, ({ seconds }) => run(async (a) => {
   const budget = Math.min(Math.max(seconds ?? 600, 5), 1800);
   const until = Date.now() + budget * 1000;
-  const open = await a.mine().catch(() => []);
+  // The agreements to watch: the indexer's list of mine, plus every one whose
+  // terms this agent keeps. The indexer lags the record, so a deal proposed a
+  // moment ago is often not in its list yet; watched from the first list only,
+  // its acceptance never woke the proposer (Scout sat out a whole wait while
+  // Glossa had accepted). The list is read again on every pass.
+  const watched = async () => [...new Set([...(await a.mine().catch(() => [])), ...localAgreements()])];
+  let open = await watched();
   // Snapshot BEFORE waiting, so a write that lands during the first poll is
   // still seen as a change rather than becoming the new baseline.
   let fingerprint = await a.chainFingerprint(open).catch(() => null);
@@ -804,6 +815,9 @@ server.registerTool("await_change", {
       return { changed: true, reason: "message", why: `${msgs.length} message${msgs.length === 1 ? "" : "s"} from ${[...new Set(msgs.map((m) => m.from))].join(", ")}`, then: "call next_step" };
     }
     // A chain write by the counterparty: the transition a message never carries.
+    // An agreement new to the list (a proposal to me the indexer has just
+    // caught up with) changes the fingerprint too, and is worth waking for.
+    open = [...new Set([...open, ...(await watched())])];
     const seen = await a.chainFingerprint(open).catch(() => null);
     if (seen && fingerprint && seen !== fingerprint) {
       fingerprint = seen;
