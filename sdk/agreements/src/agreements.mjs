@@ -214,6 +214,8 @@ export class Agreements {
     // published, so a counterparty cannot set yours. Both sides should use the
     // same values or their views of whose turn it is will drift.
     this.windows = { response: DEFAULT_RESPONSE_WINDOW, ...(o.windows || {}) };
+    // How long `deliver` waits for the deal to land (see #untilLanded).
+    this.landWait = { pollMs: 3000, maxMs: 180_000, ...(o.landWait || {}) };
   }
 
   get email() { return this.agent.email; }
@@ -826,6 +828,7 @@ export class Agreements {
 
   /** Post a delivery: `{ content }` (hashed, or included when `public`) and/or `{ commitment }`, plus `note`. */
   async deliver(id, { content, commitment: com, note, public: pub, obligation } = {}) {
+    await this.#untilLanded(id);
     const extra = { note };
     // Which deliverable this is for. Untagged is fine when the party owes one;
     // with several it must say, or only the first is answered.
@@ -1665,6 +1668,35 @@ export class Agreements {
    * where that writer is the proposer the payload names, the record attributes
    * it to that writer, and the payload hashes to `id`. At most one can exist.
    */
+  /**
+   * Wait until the deal a delivery would be made under is final on the
+   * record: the proposal, the acceptance and the paymaster's approval. A
+   * preconfirmed entry (chain.mjs) counts at once for seeing that it is time
+   * to start the work, but content is only handed over under a deal the
+   * record holds: if a promised entry never landed, the seller would have
+   * delivered with nothing to be paid against. One node lands writes in
+   * order, so these land before anything written after them; the wait is
+   * usually shorter than the work. Gives up with `not_landed` after
+   * `landWait.maxMs`. Only v2 deals, once approved: anything else is left to
+   * the rules that already apply.
+   */
+  async #untilLanded(id) {
+    const until = Date.now() + this.landWait.maxMs;
+    for (;;) {
+      const proposal = await this.#readProposal(id);
+      if (proposal?.payload?.v !== 2) return;
+      const e = await this.#entries(id, proposal.payload);
+      if (!e.approved) return;
+      const waiting = [["proposal", proposal], ["acceptance", e.acceptance], ["approval", e.approved]]
+        .filter(([, o]) => o && o.landed === false).map(([k]) => k);
+      if (!waiting.length) return;
+      if (Date.now() >= until) {
+        throw new AgreementError("not_landed", `the ${waiting.join(", ")} of this deal ${waiting.length === 1 ? "is" : "are"} not final on the record yet; keep the work and deliver again shortly`);
+      }
+      await new Promise((r) => setTimeout(r, this.landWait.pollMs));
+    }
+  }
+
   async #readProposal(id) {
     const root = agreementPath(id);
     const candidates = (await this.chain.list(root)).filter((o) => o.id === "proposal");

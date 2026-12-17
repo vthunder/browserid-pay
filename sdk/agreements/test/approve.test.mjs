@@ -234,3 +234,22 @@ test("a held deal: a hold at approval, only where the paymaster offers holds, an
     assert.equal(w.paymaster.accounts.get("al@people.test").balance, 100000 - 5000 - 50 - 50);
   } finally { await w.close(); }
 });
+
+test("deliver waits until the deal is final on the record, and hands nothing over before", async () => {
+  const w = await fakeWorld();
+  try {
+    const p = await agreed(w, w.alice, w.bob, TERMS);
+    await w.alice.sdk.approve(p.id);
+    // The paymaster's approval is only preconfirmed: seen, not landed.
+    const approved = w.chain.objects.find((o) => o.path === writerPath(p.id, PAYMASTER) && o.id === "approved");
+    approved.landed = false;
+    w.bob.sdk.landWait = { pollMs: 5, maxMs: 40 };
+    await assert.rejects(w.bob.sdk.deliver(p.id, { content: "x" }), (e) => e.code === "not_landed" && /approval/.test(e.message));
+    assert.ok(!w.chain.objects.some((o) => o.payload?.kind === "delivery"), "nothing delivered");
+    // It lands while the seller waits: the delivery goes through.
+    w.bob.sdk.landWait = { pollMs: 5, maxMs: 2000 };
+    setTimeout(() => { approved.landed = true; }, 30);
+    await w.bob.sdk.deliver(p.id, { content: "x" });
+    assert.ok(w.chain.objects.some((o) => o.payload?.kind === "delivery"));
+  } finally { await w.close(); }
+});
