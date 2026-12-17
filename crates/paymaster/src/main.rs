@@ -38,6 +38,8 @@ struct App {
     publisher: Arc<dyn agreements::Publisher>,
     /// Last test-credit funding per account (rate limit).
     funding: Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
+    /// Deals being looked at again shortly after a party asked for a look.
+    following: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     identity: Arc<chain::Identity>,
     /// Reads agreements off the record: the record, not the caller, is what a
     /// commit is checked against and what a settlement is decided from.
@@ -120,7 +122,7 @@ async fn main() -> anyhow::Result<()> {
     // posted again at the next start), and a ruling sealed to the old key
     // and not yet settled is then refused, so rotate when none is waiting.
     let seal = Arc::new(chain::seal::SealKey::load_or_create(&data.join("paymaster-seal-key.json"))?);
-    let app = App { cfg: Arc::new(cfg.clone()), db, verify: Arc::new(verify), publisher: publisher.clone(), identity: identity.clone(), reader: reader.clone(), funding: Default::default(), seal: seal.clone() };
+    let app = App { cfg: Arc::new(cfg.clone()), db, verify: Arc::new(verify), publisher: publisher.clone(), identity: identity.clone(), reader: reader.clone(), funding: Default::default(), following: Default::default(), seal: seal.clone() };
 
     // Load the identity, or provision it in the background (prints the approval
     // URL). In dev mode without a credential nothing is provisioned unless
@@ -434,7 +436,10 @@ async fn agreement_look(State(app): State<App>, axum::extract::Path(id): axum::e
     let Some(me) = app.identity.email().await else { return not_provisioned() };
     match kind {
         Known::Deal => match deals::look(&app.ctx(&me), &id).await {
-            Ok(d) => Json(deals::look_view(&d)).into_response(),
+            Ok(d) => {
+                follow(&app, &me, &id, &d.state);
+                Json(deals::look_view(&d)).into_response()
+            }
             Err(e) => refused(e),
         },
         Known::Escrow => match agreements::look(&app.ctx(&me), &id).await {
@@ -442,6 +447,30 @@ async fn agreement_look(State(app): State<App>, axum::extract::Path(id): axum::e
             Err(e) => refused(e),
         },
     }
+}
+
+/// A party asks for a look just after writing to the record (an
+/// acknowledgement, a dispute), usually before the entry has landed, so the
+/// first look finds nothing new. Look again every few seconds for a while,
+/// until the deal moves: otherwise the charge waits for the minute timer.
+fn follow(app: &App, me: &str, id: &str, state: &str) {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+    const FOR: u32 = 24; // two minutes
+    if deals::done_state(state) || !app.following.lock().unwrap().insert(id.to_string()) {
+        return;
+    }
+    let (app, me, id, was) = (app.clone(), me.to_string(), id.to_string(), state.to_string());
+    tokio::spawn(async move {
+        for _ in 0..FOR {
+            tokio::time::sleep(EVERY).await;
+            match deals::look(&app.ctx(&me), &id).await {
+                Ok(d) if d.state != was || deals::done_state(&d.state) => break,
+                Ok(_) => {}
+                Err(e) => tracing::warn!(id, ?e, "following a deal"),
+            }
+        }
+        app.following.lock().unwrap().remove(&id);
+    });
 }
 
 async fn agreement_get(State(app): State<App>, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
@@ -512,6 +541,7 @@ mod tests {
             db,
             publisher: Arc::new(Quiet),
             funding: Default::default(),
+            following: Default::default(),
             identity: Arc::new(chain::Identity::new(std::path::PathBuf::from("/nonexistent/identity.json"))),
             reader: Arc::new(FakeChain::default()),
             seal: Arc::new(chain::seal::SealKey::from_secret([8u8; 64])),

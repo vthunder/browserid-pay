@@ -234,6 +234,11 @@ pub fn public_view(d: &Deal) -> Value {
     v
 }
 
+/// Nothing more will happen to a deal in this state.
+pub fn done_state(state: &str) -> bool {
+    matches!(state, "paid" | "settled" | "ended" | "refunded")
+}
+
 pub fn look_view(d: &Deal) -> Value {
     let mut v = json!({ "state": d.state });
     if let Some(r) = &d.refused {

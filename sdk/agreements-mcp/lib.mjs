@@ -803,8 +803,11 @@ export function createAgreementsServer({ env = process.env, hosted = false } = {
   // The relay caps a single held request at 30s (proxy idle timeouts), but that
   // is a TRANSPORT limit and should not be the agent's wait. await_change spends
   // a budget: it cycles relay long polls, checking the chain between them, and
-  // returns early the moment anything moves.
-  const RELAY_POLL_SECS = 20;
+  // returns early the moment anything moves. A message wakes it at once; the
+  // record is looked at between polls, so this is how late the other side's
+  // entry can be seen once it has landed (20 s made each step of an e2e deal
+  // take 7-62 s to reach the other side, 2026-12-17).
+  const RELAY_POLL_SECS = 5;
 
   server.registerTool("await_change", {
     title: "Wait until something needs you",

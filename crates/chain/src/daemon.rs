@@ -74,7 +74,14 @@ impl DaemonReader {
         Self {
             daemon: daemon.trim_end_matches('/').to_string(),
             repo: repo.to_string(),
-            http: reqwest::Client::builder().no_proxy().build().expect("http client"),
+            // A daemon that stops answering must not hold up whoever reads
+            // through it (the paymaster's approve waited on one, 2026-12-17).
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .expect("http client"),
         }
     }
     fn view(v: &Value) -> Option<ObjectView> {
@@ -149,7 +156,13 @@ impl DaemonWriter {
     }
     /// An explicit submit URL (dev/demo stub daemons).
     pub fn at_url(url: &str) -> Self {
-        Self { url: url.to_string(), http: reqwest::Client::builder().no_proxy().build().expect("http client") }
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .expect("http client");
+        Self { url: url.to_string(), http }
     }
 }
 
