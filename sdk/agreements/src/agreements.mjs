@@ -1174,7 +1174,9 @@ export class Agreements {
    */
   async chainFingerprint(ids) {
     const list = ids ?? (await this.mine().catch(() => []));
-    let max = 0, count = 0;
+    // Which entries there are, not where they sit: a pending entry counted
+    // provisionally (chain.mjs) must not wake anyone again when it lands.
+    const seen = [];
     for (const id of list) {
       // Only the places of the agreement's own writers count: anyone may write
       // under their own name, and a stranger's noise is not the other side moving.
@@ -1186,14 +1188,18 @@ export class Agreements {
       const objs = await this.chain.list(agreementPath(id)).catch(() => []);
       for (const o of objs) {
         if (!places.some((pl) => o.path?.startsWith(pl))) continue;
-        // Only entries the record has included. A pending one is invisible to
-        // status() and next_step, so waking on it woke the agent a minute
-        // early, to find nothing and set a timer of its own.
+        // Only entries that count: included by the record, or preconfirmed
+        // (chain.mjs). Any other pending one is invisible to status() and
+        // next_step, so waking on it woke the agent early, to find nothing and
+        // set a timer of its own.
         if (!Number.isFinite(o.time)) continue;
-        count++; if (Number.isFinite(o.block)) max = Math.max(max, o.block);
+        seen.push(`${o.path}${o.id}`);
       }
     }
-    return `${max}:${count}`;
+    seen.sort();
+    let h = 0;
+    for (const c of seen.join("\n")) h = (Math.imul(h, 31) + c.charCodeAt(0)) | 0;
+    return `${seen.length}:${(h >>> 0).toString(36)}`;
   }
 
   /** `quiet_until` plus the record time it is measured against, for an answer. */

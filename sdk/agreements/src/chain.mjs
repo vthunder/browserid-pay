@@ -2,12 +2,25 @@
 // record's clock (`/v1/head`) and writes (`POST /v1/submit`), always with
 // `repo=`. Every object comes back with `block` (its place in the record's
 // order: sort by it, never do arithmetic on it), `time` (UNIX seconds, the
-// time the record included it; null until it is confirmed) and `grantor`
+// time the record included it; null until it is confirmed, except as below)
+// and `landed` (false for a pending entry counted provisionally), and `grantor`
 // (whose grant the entry was written under, when that is not the writer
 // itself; null otherwise). The daemon holds the repo's
 // TurboDA credentials and refreshes issuer DNSSEC evidence ahead of any write
 // that needs it, so agents carry no chain keys of their own.
 import { parseEnvelope } from "./envelope.mjs";
+
+// Preconfirmations (sbo-9dxd). A daemon that preconfirms keeps every write it
+// accepted until the write is final, and promises to land it. Reading from
+// such a daemon, a pending entry counts provisionally: it is given the
+// record's current time (it can only land at or after it) and `landed:
+// false`. That is safe to act on for the agent's next step because one
+// node lands its writes in the order it accepted them: anything written
+// through it after reading a pending entry lands after that entry. What is
+// final still needs `landed !== false` (the paymaster and the adjudicator act
+// only on confirmed entries in any case). A daemon that does not preconfirm
+// drops pending writes it could not land, so its pending entries are not
+// counted at all.
 
 export const DEFAULTS = {
   daemon: "https://da.sandmill.org",
@@ -15,10 +28,49 @@ export const DEFAULTS = {
 };
 
 export class DaemonChain {
-  constructor({ daemon = DEFAULTS.daemon, repo = DEFAULTS.repo, http = fetch } = {}) {
+  /**
+   * `provisional`: count pending entries provisionally (see above). `"auto"`
+   * (the default) does when the daemon preconfirms writes.
+   */
+  constructor({ daemon = DEFAULTS.daemon, repo = DEFAULTS.repo, http = fetch, provisional = "auto" } = {}) {
     this.daemon = daemon.replace(/\/+$/, "");
     this.repo = repo;
     this.http = http;
+    this.provisional = provisional;
+    this.#nowCache = null;
+  }
+
+  #nowCache;
+
+  /** Whether this daemon preconfirms: it answers `/v1/submission`. Asked once. */
+  async preconfirms() {
+    if (this.provisional !== "auto") return !!this.provisional;
+    if (this.#preconfirms === undefined) {
+      this.#preconfirms = (async () => {
+        try {
+          // A malformed hash: 400 from a daemon that has the route, 404 from one that does not.
+          const r = await this.http(`${this.daemon}/v1/submission?${this.#q({ hash: "-" })}`);
+          return r.status === 400;
+        } catch { return undefined; }
+      })();
+    }
+    const yes = await this.#preconfirms;
+    if (yes === undefined) this.#preconfirms = undefined;
+    return !!yes;
+  }
+
+  #preconfirms;
+
+  /** Give pending entries the record's current time, when this daemon preconfirms. */
+  async #provisional(views) {
+    if (!views.some((v) => v && v.landed === false) || !(await this.preconfirms())) return views;
+    // The clock is read at most every two seconds for this.
+    if (!this.#nowCache || Date.now() - this.#nowCache.at > 2000) {
+      this.#nowCache = { at: Date.now(), now: this.now().catch(() => null) };
+    }
+    const now = await this.#nowCache.now;
+    if (!Number.isFinite(now)) return views;
+    return views.map((v) => (v && v.landed === false ? { ...v, time: now } : v));
   }
 
   #q(params) {
@@ -31,7 +83,7 @@ export class DaemonChain {
     const r = await this.http(`${this.daemon}/v1/object?${this.#q({ path, id })}`);
     if (r.status === 404) return null;
     if (!r.ok) throw new Error(`daemon /v1/object ${r.status}`);
-    return normalizeView(await r.json());
+    return (await this.#provisional([normalizeView(await r.json())]))[0];
   }
 
   /** Confirmed objects under `prefix` (each normalized like `get`). */
@@ -40,7 +92,7 @@ export class DaemonChain {
     if (!r.ok) throw new Error(`daemon /v1/list ${r.status}`);
     const j = await r.json();
     const items = Array.isArray(j) ? j : j.objects || j.items || [];
-    return items.map(normalizeView);
+    return this.#provisional(items.map(normalizeView));
   }
 
   /**
@@ -94,7 +146,7 @@ export function normalizeView(v) {
   const time = v.confirmed === true && Number.isFinite(v.time) ? v.time : null;
   // Whose grant the entry was written under, when the writer acted for someone else.
   const grantor = typeof v.grantor === "string" && v.grantor && v.grantor !== author ? v.grantor : null;
-  return { path, id, payload, author, grantor, block: v.block ?? v.confirmed_block ?? null, time, raw: v };
+  return { path, id, payload, author, grantor, block: v.block ?? v.confirmed_block ?? null, time, landed: v.confirmed !== false, raw: v };
 }
 
 /**
