@@ -343,7 +343,8 @@ pub async fn approve(cx: &Ctx<'_>, req: CommitRequest) -> Result<Deal, Refusal> 
 
     // 1. The grant: pay:charge with a cap. Account = grantor; manager = grantee.
     let who = caller(cx.verify, &req.presentation).await.map_err(|e| refuse("no_grant", e))?;
-    let ceiling = who.ceiling(CHARGE_SCOPE).map_err(|e| refuse("no_grant", e))?.ok_or_else(|| refuse("no_grant", "the grant carries no pay:charge"))?;
+    // A grant that names no amount is held to this paymaster's internal cap.
+    let ceiling = who.charge_ceiling(cx.currency).map_err(|e| refuse("no_grant", e))?.ok_or_else(|| refuse("no_grant", "the grant carries no pay:charge"))?;
     let (account, manager) = (who.account, who.actor);
 
     // A repeat returns the first result and places no second hold.

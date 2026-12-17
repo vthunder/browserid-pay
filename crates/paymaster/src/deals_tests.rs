@@ -132,8 +132,8 @@ async fn an_approval_writes_approved_and_a_repeat_returns_the_first_result() {
 async fn approval_refuses_in_order() {
     let s = setup();
     let d = s.deal("r1");
-    // 1. pay:charge with a cap, and nothing else.
-    for scopes in [vec![commit_scope("1000.00", None)], vec![ScopeEntry::Bare(SETUP_SCOPE.into())], vec![ScopeEntry::Bare(CHARGE_SCOPE.into())], vec![ScopeEntry::Bare(READ_SCOPE.into())]] {
+    // 1. pay:charge (with a cap, or under the internal one), and nothing else.
+    for scopes in [vec![commit_scope("1000.00", None)], vec![ScopeEntry::Bare(SETUP_SCOPE.into())], vec![ScopeEntry::Bare(READ_SCOPE.into())]] {
         assert_eq!(s.refusal(&s.grant_of(ALICE_PERSON, scopes, 2), &d).await, "no_grant");
     }
     let chained = chained_presentation(&s.issuer, ALICE_PERSON, MANAGER, ALICE, vec![charge_scope("1000.00", None)], 60);
@@ -610,6 +610,21 @@ async fn the_ceiling_counts_open_deals_and_what_was_charged_in_the_window() {
     assert_eq!(used(&s.status_of(&grant).await.unwrap()), "56.00");
 }
 
+#[tokio::test]
+async fn a_charge_grant_that_names_no_amount_is_held_to_the_internal_cap() {
+    let s = setup();
+    let grant = s.grant_of(ALICE_PERSON, vec![ScopeEntry::Bare(CHARGE_SCOPE.into())], 12);
+    let st = s.status_of(&grant).await.unwrap();
+    assert_eq!(st["ceiling"]["amount"], "200.00");
+    assert_eq!(st["ceiling"]["window"], "P1M");
+    assert_eq!(st["ceiling"]["internal"], true);
+    // Holds of 56.00 each: three fit under 200.00, a fourth does not.
+    for tag in ["n1", "n2", "n3"] {
+        s.approve_as(&grant, &s.deal(tag)).await.unwrap_or_else(|e| panic!("approve {tag}: {} {:?}", e.error, e.detail));
+    }
+    assert_eq!(s.refusal(&grant, &s.deal("n4")).await, "over_ceiling");
+}
+
 // ---------------------------------------------------------------------------
 // Status and funding.
 
@@ -620,7 +635,7 @@ async fn status_and_funding_follow_the_scopes() {
     assert_eq!(s.status_of(&read).await.unwrap(), json!({ "balance": "1000.00", "currency": "USD", "can_pay": true, "needs": [], "ceiling": null }));
     let charge = s.grant_of(ALICE_PERSON, vec![charge_scope("100.00", None)], 8);
     let st = s.status_of(&charge).await.unwrap();
-    assert_eq!((st["balance"].clone(), st["ceiling"].clone()), (Value::Null, json!({ "amount": "100.00", "currency": "USD", "window": null, "used": "0.00", "resets_at": null })));
+    assert_eq!((st["balance"].clone(), st["ceiling"].clone()), (Value::Null, json!({ "amount": "100.00", "currency": "USD", "window": null, "used": "0.00", "resets_at": null, "internal": false })));
     for scopes in [vec![ScopeEntry::Bare(SETUP_SCOPE.into())], vec![commit_scope("100.00", None)], vec![ScopeEntry::Bare(FUND_SCOPE.into())]] {
         assert_eq!(s.status_of(&s.grant_of(ALICE_PERSON, scopes, 9)).await.err().unwrap().error, "no_grant");
     }

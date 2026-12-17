@@ -64,7 +64,7 @@ pub async fn status(verify: &Verify, db: &Db, reader: &dyn chain::ChainReader, c
     if !reads && !c.has(CHARGE_SCOPE) {
         return Err(refuse("no_grant", "needs pay:read or pay:charge from the account, or the account signed in as itself"));
     }
-    let ceiling = c.ceiling(CHARGE_SCOPE).map_err(|e| refuse("no_grant", e))?;
+    let ceiling = c.charge_ceiling(currency).map_err(|e| refuse("no_grant", e))?;
     // The ceiling's windows run on the record's clock.
     let now = match &ceiling {
         Some(_) => reader.now().await.map_err(|e| refuse("record_unavailable", format!("record time: {e}")))?,
@@ -81,7 +81,7 @@ pub async fn status(verify: &Verify, db: &Db, reader: &dyn chain::ChainReader, c
         let ceiling = match &ceiling {
             Some(cap) => {
                 let (used, resets_at) = crate::deals::ceiling_window(conn, &c.account, &c.actor, cap.period, now)?;
-                json!({ "amount": fm(cap.cap_minor), "currency": cap.currency, "window": cap.window, "used": fm(used), "resets_at": resets_at })
+                json!({ "amount": fm(cap.cap_minor), "currency": cap.currency, "window": cap.window, "used": fm(used), "resets_at": resets_at, "internal": cap.internal })
             }
             None => Value::Null,
         };

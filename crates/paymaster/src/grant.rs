@@ -44,6 +44,18 @@ pub struct Ceiling {
     /// The window as the grant wrote it (an ISO 8601 duration), if any.
     pub window: Option<String>,
     pub period: Period,
+    /// The grant named no amount: this is the paymaster's own backstop
+    /// (`internal_cap_minor`), counted by calendar month.
+    pub internal: bool,
+}
+
+/// The most a person's manager may charge in a calendar month under a
+/// `pay:charge` that names no amount (`PAY_CHARGE_CAP`, default 200.00). The
+/// manager keeps the person's own limits; this is the backstop should it
+/// fail or be breached.
+pub fn internal_cap_minor() -> i64 {
+    static CAP: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| crate::config::money_minor(&std::env::var("PAY_CHARGE_CAP").unwrap_or_else(|_| "200.00".into()), 20_000))
 }
 
 /// How a ceiling's window repeats, counted from the pair's first commit.
@@ -152,12 +164,34 @@ impl Caller {
                     let cap = p.cap.as_ref().ok_or_else(|| format!("{scope} without a cap"))?;
                     let cap_minor = cap.amount_minor().ok_or("malformed cap amount")? as i64;
                     let window_secs = cap.window_secs().map_err(|_| "malformed cap window")?.map(|w| w as i64);
-                    return Ok(Some(Ceiling { cap_minor, currency: cap.currency.clone(), window: cap.window.clone(), period: Period::of(cap.window.as_deref(), window_secs) }));
+                    return Ok(Some(Ceiling { cap_minor, currency: cap.currency.clone(), window: cap.window.clone(), period: Period::of(cap.window.as_deref(), window_secs), internal: false }));
                 }
                 _ => {}
             }
         }
         Ok(None)
+    }
+
+    /// The ceiling on `pay:charge`: the grant's cap, or, when the grant
+    /// names no amount, this paymaster's internal cap per calendar month in
+    /// `currency`. `Ok(None)` when the grant has no `pay:charge`.
+    pub fn charge_ceiling(&self, currency: &str) -> Result<Option<Ceiling>, String> {
+        for e in &self.scopes {
+            let uncapped = match e {
+                ScopeEntry::Bare(s) => s == CHARGE_SCOPE,
+                ScopeEntry::Parameterized(p) => p.scope == CHARGE_SCOPE && p.cap.is_none(),
+            };
+            if uncapped {
+                return Ok(Some(Ceiling {
+                    cap_minor: internal_cap_minor(),
+                    currency: currency.to_string(),
+                    window: Some("P1M".into()),
+                    period: Period::Months(1),
+                    internal: true,
+                }));
+            }
+        }
+        self.ceiling(CHARGE_SCOPE)
     }
 }
 

@@ -65,7 +65,10 @@ patch) and from the pinned git source in Docker/CI.
 The paymaster is a relying party for its own origin. Every payment is a
 warrant presentation (`access_cert~assertion~warrant~config_cert`) whose
 audience is the paymaster and whose warrant carries a `pay:<rail>` scope
-entry with a `cap` parameter — the budget the human signed.
+entry, usually with a `cap` parameter — the budget the human signed. A
+`pay:charge` that names no amount (the person's manager keeps their limits)
+is held to the paymaster's own cap per calendar month, `PAY_CHARGE_CAP`
+(default 200.00): a backstop should the manager fail.
 
 | route | who | what |
 |---|---|---|
@@ -74,7 +77,7 @@ entry with a `cap` parameter — the budget the human signed.
 | `GET /.well-known/paymaster` | anyone | the paymaster's listing, the same document it posts at `/providers/paymasters/<identity>/listing`: `{ v, identity, origin, fee: { amount, currency }, currencies, ruling_window_secs, sealing_key, sealing_scheme, conformance: "browserid-pay-paymaster-v3", holds?: { secs }, card_fee: { fixed, bps }, deal_limit: { base } }` (`holds` only when it places holds; `PAY_HOLD_SECS`, default 604800, 0 for none). `sealing_key` is the key an adjudicator seals this paymaster's copy of a ruling to (generated on first start into `$PAY_DATA_DIR/paymaster-seal-key.json`; one current key). Use a paymaster only when the listing and this document agree on `identity` and `origin` |
 | `POST /api/accounts/status` | a manager holding the person's `pay:read` or `pay:charge`, or the account signed in as itself | `{ presentation }` → `{ balance (only with pay:read or as itself, else null), currency, can_pay, needs: [{ kind: add_funds \| debt, detail, amount?, agreement?, deadline? }], ceiling: { amount, currency, window, used, resets_at } \| null }` (agreement-v2) |
 | `POST /api/accounts/fund` | a manager holding the person's `pay:fund` | `{ presentation, amount }` → `{ balance }`: test credit (`PAY_TEST_CREDIT`), capped per request and per account, one a minute; retries the account's failed charges at once |
-| `POST /api/approve` | the person's manager, under `pay:charge` with a `cap` | agreement-v2 approval: `{ presentation, agreement, terms: { money, rest_hash } }` → `{ state: "approved", held, hold_expires_at? }`; checks 1–10 of `docs/specs/agreement-v2.md`. Writes `approved`; the deal is charged at completion (`paid` / `failed` / `unpaid` / `settled` / `refunded`) by a look or the paymaster's one-minute timer |
+| `POST /api/approve` | the person's manager, under `pay:charge` (its `cap`, or the internal one) | agreement-v2 approval: `{ presentation, agreement, terms: { money, rest_hash } }` → `{ state: "approved", held, hold_expires_at? }`; checks 1–10 of `docs/specs/agreement-v2.md`. Writes `approved`; the deal is charged at completion (`paid` / `failed` / `unpaid` / `settled` / `refunded`) by a look or the paymaster's one-minute timer |
 | `POST /api/commit` | — | retired: `410 escrow_retired`. Escrow agreements already committed keep settling by look and by the abandonment sweep |
 | `POST /api/agreements/<id>/look` | anyone (no body, no sign-in) | reads that agreement on the record and acts on confirmed entries: the payer's acknowledgement, a party's dispute, the current adjudicator's ruling after a dispute, both parties naming another adjudicator once the ruling window has passed → `{ state }` (v1: `committed` / `disputed` / `settled`; v2: the deal's clock, agreement-v2 states). A ruling's amounts are sealed: the paymaster opens its copy and checks it against the commitment and the public outcome; one it cannot carry out moves nothing and the answer carries `refused` (`ruling_unreadable` / `ruling_commitment_mismatch` / `ruling_contradiction` / `ruling_does_not_add_up`); `404` for an id it has committed nothing to. Writes `settled` and the settlement attestations |
 | `GET /api/agreements/<id>` | anyone | `{ id, state, outcome, refused? }` (`outcome`: `acknowledged` / `ruled` / `abandoned`, or null; never an amount. `refused`: why a ruling on the record is not being carried out) |
