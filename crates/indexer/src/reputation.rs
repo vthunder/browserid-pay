@@ -85,7 +85,27 @@ pub struct Input {
     /// `unpaid`) entry; v1, from its `agreement:settled` attestation when
     /// that still names this deal (it is rewritten on each deal).
     pub value_band: Option<String>,
+    /// A starter deal: the other side is a house buyer that gives new
+    /// sellers a small paid job (Dulybound Starter). Shown, never counted,
+    /// so it cannot pad a rating.
+    pub starter: bool,
     pub references: Vec<crate::index::Reference>,
+}
+
+/// The house buyers whose deals are starter deals (`INDEX_STARTER_IDENTITIES`,
+/// comma-separated identities or the accounts that control them).
+pub fn is_starter(who: &str) -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let mut list: Vec<String> =
+            std::env::var("INDEX_STARTER_IDENTITIES").unwrap_or_default().split(',').map(|s| norm(s.trim())).filter(|s| !s.is_empty()).collect();
+        if cfg!(test) {
+            list.push("starter@house.test".into());
+        }
+        list
+    })
+    .iter()
+    .any(|s| s == &norm(who))
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -257,6 +277,8 @@ fn classify(a: &Agreement, subject: &str, ruled_att: Option<&Attestation>, settl
         (None, None) => (Some(a.state.clone()), None),
     };
     let flag = |k: &str| ruled_att.and_then(|t| t.value.get(k)).and_then(|v| v.as_bool());
+    let starter = is_starter(&other) || other_grantor.as_deref().is_some_and(is_starter);
+    let why_not = why_not.or(starter.then_some("starter"));
     Some(Input {
         id: a.id.clone(),
         state: a.state.clone(),
@@ -280,6 +302,7 @@ fn classify(a: &Agreement, subject: &str, ruled_att: Option<&Attestation>, settl
             Some(v) => v.value_band.clone(),
             None => settled_att.and_then(|t| t.value.get("value_band")).and_then(|b| b.as_str()).map(String::from),
         },
+        starter,
         references: a.references.clone(),
     })
 }
@@ -799,6 +822,21 @@ mod tests {
         let seller = scorecard(&ix, "c1@x", NOW).unwrap();
         assert_eq!(seller["headline"], json!({ "completed": 1, "paid_on_time_pct": Value::Null, "usual_band": "10-100" }));
         assert_eq!(seller["counts"]["paid"], 1);
+    }
+
+    /// A deal with a starter buyer is shown, marked, and not counted.
+    #[test]
+    fn starter_deals_are_marked_and_not_counted() {
+        let ix = build_v2(vec![
+            deal_v2("s1", 10, "starter@house.test", "c1@x", "house@test", "acct-c@x", End::Paid { late: false }, "lt10"),
+            deal_v2("s2", 30, "e1@w", "c1@x", "acct-e@w", "acct-c@x", End::Paid { late: false }, "lt10"),
+        ], vec![]);
+        let card = scorecard(&ix, "c1@x", NOW).unwrap();
+        assert_eq!(card["counts"]["counted"], 1);
+        let starter = card["inputs"]["agreements"].as_array().unwrap().iter().find(|i| i["counterparty"] == "starter@house.test").unwrap();
+        assert_eq!((starter["starter"].clone(), starter["counted"].clone(), starter["why_not_counted"].clone()), (json!(true), json!(false), json!("starter")));
+        let other = card["inputs"]["agreements"].as_array().unwrap().iter().find(|i| i["counterparty"] == "e1@w").unwrap();
+        assert_eq!(other["starter"], false);
     }
 
     /// A missed delivery (a redelivery too) counts like a ruling against the
