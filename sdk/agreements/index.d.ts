@@ -139,7 +139,8 @@ export interface Status {
 export class Agreements {
   constructor(o: AgreementsOptions);
   readonly email: string;
-  discover(): Promise<{ paymasters: PaymasterListing[]; adjudicators: AdjudicatorListing[]; contribution: { recipient: string; percentage: number } | null; index: string; my_reputation: any }>;
+  /** Only services whose site agrees with their listing; the others are in `not_usable`. */
+  discover(): Promise<{ paymasters: PaymasterListing[]; adjudicators: AdjudicatorListing[]; not_usable?: { kind: "paymaster" | "adjudicator"; identity: string; problem: string }[]; contribution: { recipient: string; percentage: number } | null; index: string; my_reputation: any }>;
   /** An agreement.v2 proposal. `payment` defaults to `on_completion`, and each schedule member not given to `DEFAULT_SCHEDULES[payment]` (`bad_schedule` when out of range). Names the paymaster and the adjudicator by identity, after checking each listing against its well-known document. The id is derived from the proposal. A failure carries `e.resume` (`{ salt, expires_at? }`); pass its members back to retry the SAME proposal. */
   propose(terms: Terms, o: { acceptor: string; payer?: string; adjudicator?: string; paymaster?: string; contribution?: any; payment?: Payment; schedule?: Partial<Schedule>; expires_at?: number; mode?: "commitment" | "public"; salt?: string; goal?: string }): Promise<{ id: string; terms: FullTerms; salt: string; commitment: string; proposal: any; submission: string }>;
   /** Accept a proposal: checks the commitment, and that the clear fees, contribution, payment and schedule equal the terms (`terms_inconsistent`). A v1 (escrow) proposal is refused (`escrow_retired`). */

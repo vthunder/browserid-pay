@@ -633,7 +633,7 @@ export function createAgreementsServer({ env = process.env, hosted = false } = {
 
   server.registerTool("discover", {
     title: "Discover providers",
-    description: "List the paymasters and adjudicators on this ledger (identity, site, fee, windows) and the suggested contribution.",
+    description: "The paymasters and adjudicators you can name in a deal (identity, site, fee, windows: only those whose own site agrees with their listing; any others are in `not_usable` and must not be named) and the suggested contribution. An adjudicator's fee is paid only when a dispute is ruled, by the side the ruling names.",
     inputSchema: {},
   }, () => run((a) => a.discover()));
 

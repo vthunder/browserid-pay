@@ -117,7 +117,7 @@ test("propose → accept → approve → deliver → accept the delivery: paid a
   } finally { await w.close(); }
 });
 
-test("by default the first listed service that checks out is used; one left behind by a retired identity is passed over", async () => {
+test("only listed services that check out are offered and used; one left behind by a retired identity is reported apart", async () => {
   const w = await world();
   try {
     // Listed first, but its site now answers as someone else (judge2 after
@@ -127,9 +127,14 @@ test("by default the first listed service that checks out is used; one left behi
     // The record lists in its own order; put the stale ones first.
     const list = w.chain.list.bind(w.chain);
     w.chain.list = async (prefix) => (await list(prefix)).sort((a, b) => b.path.includes("aaa-retired") - a.path.includes("aaa-retired"));
+    // discover offers only the ones that check out, and names the others apart.
     const d = await w.alice.sdk.discover();
-    assert.equal(d.adjudicators[0].identity, "aaa-retired@z.test", "the stale listing comes first");
-    assert.equal(d.paymasters[0].identity, "aaa-retired@z.test");
+    assert.equal(d.adjudicators.some((x) => x.identity === "aaa-retired@z.test"), false);
+    assert.equal(d.paymasters.some((x) => x.identity === "aaa-retired@z.test"), false);
+    assert.deepEqual(d.not_usable.map((x) => [x.kind, x.identity, x.problem]).sort(), [
+      ["adjudicator", "aaa-retired@z.test", "adjudicator_unverified"],
+      ["paymaster", "aaa-retired@z.test", "paymaster_unverified"],
+    ]);
     const p = await w.alice.sdk.propose(TERMS, { acceptor: "bob@y.test" });
     assert.equal(JSON.stringify(p).includes("aaa-retired"), false, "neither stale listing was used");
     assert.match(JSON.stringify(p), new RegExp(JUDGE.replace(/[.+]/g, "\\$&")));

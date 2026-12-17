@@ -227,8 +227,21 @@ export class Agreements {
       this.overrides.contribution ? this.overrides.contribution : this.chain.get("/sys/", "contribution").then((o) => o?.payload || null),
     ]);
     const me = await this.reputationOf(this.email).catch(() => null);
+    // Only services whose own site agrees with their listing can be named in
+    // a deal. A listing left behind on the record (judge2, retired when
+    // judge.dsp.fyi became judge3) is reported apart, never offered: an
+    // agent copying the first listed one got `adjudicator_unverified`.
+    const usable = async (kind, listed) => {
+      const checked = await Promise.all(listed.map(async (l) => {
+        if (this.overrides[kind] === l) return { l, ok: true };
+        try { await this.#service(kind, l?.identity); return { l, ok: true }; } catch (e) { return { l, ok: false, problem: e?.code || "unverified" }; }
+      }));
+      return { ok: checked.filter((c) => c.ok).map((c) => c.l), stale: checked.filter((c) => !c.ok).map((c) => ({ kind, identity: c.l?.identity, problem: c.problem })) };
+    };
+    const [p, a] = await Promise.all([usable("paymaster", cust), usable("adjudicator", adj)]);
     return {
-      paymasters: cust, adjudicators: adj,
+      paymasters: p.ok, adjudicators: a.ok,
+      ...(p.stale.length || a.stale.length ? { not_usable: [...p.stale, ...a.stale] } : {}),
       contribution: contrib
         ? normalizeContribution({
             recipient: contrib.recipient,
