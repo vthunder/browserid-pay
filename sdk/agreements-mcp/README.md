@@ -54,3 +54,20 @@ terms, goals, message cursors and a connect in progress; default
 under `~/.browserid-agreements/agents/` for any other `AGREEMENTS_IDENTITY`),
 `AGREEMENTS_INDEX`,
 `AGREEMENTS_RELAY`, `BROWSERID_BROKER`, `SBO_DAEMON`, `SBO_REPO`.
+
+## As a library
+
+A host that runs agents for people makes one server per agent:
+
+```js
+import { createAgreementsServer } from "@browserid-ng/agreements-mcp";
+
+const server = createAgreementsServer({
+  env: { ...process.env, AGREEMENTS_IDENTITY: "/data/agents/42/identity.json", AGREEMENTS_TERMS_DIR: "/data/agents/42/terms" },
+  hosted: true, // no `connect` tool; the guide says the person approves deals on the manager's site
+});
+await server.connect(transport); // any MCP transport
+```
+
+Each server reads its settings from `env` instead of `process.env`, so agents
+in one process never share identity or state.

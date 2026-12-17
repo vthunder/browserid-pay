@@ -1,13 +1,17 @@
 {
   "name": "@browserid-ng/agreements-mcp",
-  "version": "0.4.5",
+  "version": "0.5.0",
   "description": "MCP server exposing @browserid-ng/agreements: propose, accept, approve, deliver, accept_delivery, request_changes, dispute, agreement_status. You pay when the work is done.",
   "type": "module",
+  "exports": {
+    ".": "./lib.mjs"
+  },
   "bin": {
     "agreements-mcp": "server.mjs"
   },
   "files": [
     "server.mjs",
+    "lib.mjs",
     "README.md"
   ],
   "engines": {
