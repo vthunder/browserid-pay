@@ -1062,6 +1062,15 @@ export class Agreements {
   addGoal({ kind = "errand", summary, counterparty = null, budget = null, deadline = null, terms = null, note = null, accept_if = null, escalate_if = null } = {}) {
     if (!summary) throw new AgreementError("bad_request", "a goal needs a summary");
     if (!["errand", "inbound"].includes(kind)) throw new AgreementError("bad_request", `unknown goal kind ${kind}`);
+    // The same goal asked for again (a new chat, a retried turn) is the one
+    // already in flight, not a second: duplicates sat in sourcing and
+    // next_step kept pointing at the oldest.
+    const same = (t) => String(t || "").trim().toLowerCase().replace(/\s+/g, " ");
+    for (const [, g] of this.goals) {
+      if (g.kind === kind && same(g.summary) === same(summary) && !["done", "abandoned"].includes(g.state)) {
+        return { ...g, already: true, note_for_you: "This goal was already in flight: carry on with it (drop_goal if it is no longer wanted)." };
+      }
+    }
     const id = "goal_" + randomBytes(6).toString("base64url");
     // An INBOUND goal is a standing policy, not an errand: work comes to you,
     // so it has no counterparty to find, nothing to propose and no finish. It

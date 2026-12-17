@@ -328,3 +328,16 @@ test("the record's clock: now() comes from /v1/head and fails closed; a pending 
   const granted = await view({ path: "/p/", id: "x", value: {}, creator: "a+agent@x.test", grantor: "a@x.test", confirmed: true, block: 7, time: 1 });
   assert.deepEqual([granted.author, granted.grantor], ["a+agent@x.test", "a@x.test"]);
 });
+
+test("the same goal asked for again is the one already in flight", async () => {
+  const w = await world();
+  try {
+    const first = w.alice.sdk.addGoal({ summary: "Get an article summarized" });
+    const again = w.alice.sdk.addGoal({ summary: "  get an ARTICLE   summarized " });
+    assert.equal(again.id, first.id);
+    assert.equal(again.already, true);
+    assert.equal(w.alice.sdk.listGoals().length, 1);
+    w.alice.sdk.dropGoal(first.id);
+    assert.notEqual(w.alice.sdk.addGoal({ summary: "Get an article summarized" }).id, first.id);
+  } finally { await w.close(); }
+});
