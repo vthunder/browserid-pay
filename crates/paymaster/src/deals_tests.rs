@@ -669,3 +669,49 @@ async fn old_escrow_rows_keep_settling_beside_new_deals() {
     assert_eq!(s.look(&id).await.state, "settled");
     assert!(s.db.with(|c| Ok(get(c, &id)?)).unwrap().is_none());
 }
+
+/// Approval on preconfirmed entries: the record's node has accepted the
+/// acceptance and promised to land it. The approval is given at once; it
+/// becomes an ordinary approval when the acceptance lands, and the deal ends
+/// (nothing charged, the hold let go) if it never does.
+#[tokio::test]
+async fn an_approval_on_a_preconfirmed_acceptance_holds_only_if_it_lands() {
+    let s = setup();
+    let pending_deal = |tag: &str, payment: &str, expires: i64| {
+        let money = money2(tag, "50.00", payment, SCHED);
+        let mut p = proposal2(&money, false);
+        p["expires_at"] = json!(expires);
+        let id = record::agreement_id(&p);
+        s.chain.put_for(&record::writer_path(&id, ALICE), "proposal", ALICE, ALICE_PERSON, p);
+        s.chain.push(&record::writer_path(&id, BOB), "acceptance", BOB, Some(BOB_PERSON), json!({ "v": 1, "id": id }), false);
+        D { id, money }
+    };
+    let provisional = |id: &str| s.db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM provisional_approvals WHERE deal=?1", params![id], |r| r.get::<_, i64>(0))?)).unwrap();
+
+    // It lands: an ordinary approval from then on.
+    let d = pending_deal("pc1", "on_completion", T0 + 100 * DAY);
+    s.approved(&d).await;
+    assert!(s.my_entry(&d.id, "approved").is_some(), "the approved entry is written at once");
+    assert_eq!(provisional(&d.id), 1);
+    assert_eq!(s.look2(&d.id).await.state, "approved", "nothing moves while it lands");
+    s.chain.remove(&record::writer_path(&d.id, BOB), "acceptance");
+    s.chain.put_for(&record::writer_path(&d.id, BOB), "acceptance", BOB, BOB_PERSON, json!({ "v": 1, "id": d.id }));
+    assert_eq!(s.look2(&d.id).await.state, "approved");
+    assert_eq!(provisional(&d.id), 0, "landed: an ordinary approval");
+
+    // It never lands: past the landing window the deal ends and the hold goes.
+    let h = pending_deal("pc2", "held", T0 + 100 * DAY);
+    s.approved(&h).await;
+    let avail = || s.db.with(|c| Ok(available(c, ALICE_PERSON)?)).unwrap();
+    assert!(avail() < 100_000, "held");
+    s.chain.advance(crate::agreements::LAND_WITHIN_SECS - 1);
+    assert_eq!(s.look2(&h.id).await.state, "approved", "still inside the window");
+    s.chain.advance(2);
+    assert_eq!(s.look2(&h.id).await.state, "ended");
+    assert_eq!(avail(), 100_000, "the hold is let go");
+    assert_eq!(provisional(&h.id), 0);
+
+    // A proposal that expires inside the landing window is not approved on a promise.
+    let soon = pending_deal("pc3", "on_completion", T0 + crate::agreements::LAND_WITHIN_SECS);
+    assert_eq!(s.refusal(&s.charge_grant(), &soon).await, "no_contract");
+}

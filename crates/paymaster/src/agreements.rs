@@ -359,6 +359,8 @@ pub(crate) struct Contract {
     pub payee: String,
     pub adjudicator: String,
     pub paymaster: String,
+    /// Read from preconfirmed entries the record has not included yet.
+    pub provisional: bool,
 }
 
 impl Contract {
@@ -387,8 +389,32 @@ impl Contract {
 /// only where its writer put it, attributed to that writer; the proposal's
 /// payload hashes to the id.
 pub(crate) async fn contract(cx: &Ctx<'_>, id: &str) -> Result<Contract, Refusal> {
+    contract_with(cx, id, false).await
+}
+
+/// How long a node may take to land what it preconfirmed (the daemon's
+/// `LAND_WITHIN_SECS`): a pending acceptance is taken only while the
+/// proposal stays open at least this long.
+pub(crate) const LAND_WITHIN_SECS: i64 = 600;
+
+/// A pending entry: the daemon has accepted it and promised to land it
+/// (a preconfirmation), but the record has not included it yet.
+fn pending(o: &ObjectView) -> bool {
+    !o.confirmed
+}
+
+/// [`contract`], or with `pending_ok` the same contract read from entries
+/// the record's node has preconfirmed but not yet landed (`provisional`
+/// set). Safe for an approval only: nobody hands over work until the deal
+/// has landed (agreements 0.3.6), the paymaster's own `approved` entry
+/// lands after the acceptance (one node lands writes in the order it
+/// accepted them), and an approval whose acceptance never lands is ended
+/// by the deal timer. The acceptance must still come before the proposal
+/// expires, with the landing window to spare.
+pub(crate) async fn contract_with(cx: &Ctx<'_>, id: &str, pending_ok: bool) -> Result<Contract, Refusal> {
+    let counts = |o: &ObjectView| confirmed(o) || (pending_ok && pending(o));
     let proposal = record::find_proposal(cx.reader, id).await.map_err(record_unavailable)?
-        .filter(confirmed)
+        .filter(|o| counts(o))
         .ok_or_else(|| refuse("no_contract", "no confirmed proposal on the record"))?;
     let p = &proposal.value;
     let field = |path: &str| p.pointer(path).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from).ok_or_else(|| refuse("no_contract", format!("the proposal has no {}", path.trim_start_matches('/').replace('/', "."))));
@@ -401,15 +427,27 @@ pub(crate) async fn contract(cx: &Ctx<'_>, id: &str) -> Result<Contract, Refusal
     }
     let expires_at = p.get("expires_at").and_then(|v| v.as_i64()).ok_or_else(|| refuse("no_contract", "the proposal has no expires_at"))?;
     let acceptance = record::read_entry(cx.reader, id, &acceptor, "acceptance").await.map_err(record_unavailable)?
-        .filter(|a| confirmed(a) && cites(a, id))
+        .filter(|a| counts(a) && cites(a, id))
         .ok_or_else(|| refuse("no_contract", "no confirmed acceptance on the record"))?;
-    if acceptance.block < proposal.block {
-        return Err(refuse("no_contract", "the acceptance is before the proposal"));
+    let provisional = pending(&proposal) || pending(&acceptance);
+    if provisional {
+        // A confirmed acceptance of a pending proposal cannot be in order.
+        if pending(&proposal) && !pending(&acceptance) {
+            return Err(refuse("no_contract", "the acceptance is before the proposal"));
+        }
+        let now = cx.reader.now().await.map_err(|e| record_unavailable(format!("record time: {e}")))?;
+        if now + LAND_WITHIN_SECS > expires_at {
+            return Err(refuse("no_contract", "the acceptance is not on the record yet and the proposal expires too soon to rely on it; try again once it lands"));
+        }
+    } else {
+        if acceptance.block < proposal.block {
+            return Err(refuse("no_contract", "the acceptance is before the proposal"));
+        }
+        if acceptance.time.is_none_or(|t| t > expires_at) {
+            return Err(refuse("no_contract", "the proposal had expired when it was accepted"));
+        }
     }
-    if acceptance.time.is_none_or(|t| t > expires_at) {
-        return Err(refuse("no_contract", "the proposal had expired when it was accepted"));
-    }
-    Ok(Contract { proposal, acceptance, proposer, payer, payee, adjudicator, paymaster: named_paymaster })
+    Ok(Contract { proposal, acceptance, proposer, payer, payee, adjudicator, paymaster: named_paymaster, provisional })
 }
 
 /// The money part this commit is for, tied to what both parties signed. For a

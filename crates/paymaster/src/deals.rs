@@ -97,6 +97,12 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
          );
          -- Shared with agreement-v1: when each (account, manager) pair first
          -- committed or was approved, where its ceiling windows start.
+         -- Approvals given on preconfirmed entries: until when the deal's
+         -- proposal and acceptance may take to land before the deal is ended.
+         CREATE TABLE IF NOT EXISTS provisional_approvals (
+           deal TEXT PRIMARY KEY,
+           until INTEGER NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS ceilings (
            account TEXT NOT NULL,
            manager TEXT NOT NULL,
@@ -364,8 +370,10 @@ pub async fn approve(cx: &Ctx<'_>, req: CommitRequest) -> Result<Deal, Refusal> 
         return Err(refuse("escrow_retired", "this agreement is an escrow agreement"));
     }
 
-    // 2. A contract, for agreement-v2.
-    let k = contract(cx, id).await?;
+    // 2. A contract, for agreement-v2: preconfirmed entries are enough to
+    // approve on (see `contract_with`); the deal timer ends it if they never land.
+    let k = crate::agreements::contract_with(cx, id, true).await?;
+    let provisional = k.provisional;
     let p = &k.proposal.value;
     if p.get("v").and_then(|v| v.as_i64()) != Some(2) {
         return Err(refuse("escrow_retired", "escrow (v 1) agreements are no longer committed; propose a v 2 agreement"));
@@ -475,6 +483,9 @@ pub async fn approve(cx: &Ctx<'_>, req: CommitRequest) -> Result<Deal, Refusal> 
                 payload["hold_expires_at"] = json!(t);
             }
             tx.execute("INSERT INTO deal_entries(deal, entry, payload) VALUES(?1, 'approved', ?2)", params![id, payload.to_string()])?;
+            if provisional {
+                tx.execute("INSERT OR REPLACE INTO provisional_approvals(deal, until) VALUES(?1, ?2)", params![id, a + crate::agreements::LAND_WITHIN_SECS])?;
+            }
             let d = get(&tx, id)?.expect("just inserted");
             tx.commit()?;
             Ok(Ok((d, true)))
@@ -597,12 +608,48 @@ pub async fn look(cx: &Ctx<'_>, id: &str) -> Result<Deal, Refusal> {
     let d = known()?;
     republish(cx, &d).await;
     let now = cx.reader.now().await.map_err(|e| record_unavailable(format!("record time: {e}")))?;
+    if !settle_provisional(cx, &d, now).await? {
+        return known();
+    }
     if d.accepted.is_none() && d.state != "ended" {
         decide(cx, &d, now).await?;
     }
     let credited = collect(cx, id, now).await?;
     retry_accounts(cx, credited, now).await;
     known()
+}
+
+/// An approval given on preconfirmed entries: once the proposal and the
+/// acceptance are confirmed it is an ordinary approval (true: go on); if
+/// they have not landed by the deadline the deal ends, nothing charged and
+/// any hold let go (false); until then nothing else moves (false).
+async fn settle_provisional(cx: &Ctx<'_>, d: &Deal, now: i64) -> Result<bool, Refusal> {
+    let until: Option<i64> = cx
+        .db
+        .with(|c| Ok(c.query_row("SELECT until FROM provisional_approvals WHERE deal=?1", params![d.id], |r| r.get(0)).optional()?))
+        .map_err(internal)?;
+    let Some(until) = until else { return Ok(true) };
+    match contract(cx, &d.id).await {
+        Ok(_) => {
+            cx.db.with(|c| Ok(c.execute("DELETE FROM provisional_approvals WHERE deal=?1", params![d.id])?)).map_err(internal)?;
+            Ok(true)
+        }
+        Err(e) if e.error == "no_contract" && now > until => {
+            tracing::warn!(id = d.id, "approved on preconfirmed entries that never landed: the deal ends");
+            cx.db
+                .with(|c| {
+                    let tx = c.transaction()?;
+                    tx.execute("UPDATE deals SET state='ended', hold_active=0 WHERE id=?1 AND accepted IS NULL", params![d.id])?;
+                    tx.execute("DELETE FROM provisional_approvals WHERE deal=?1", params![d.id])?;
+                    tx.commit()?;
+                    Ok(())
+                })
+                .map_err(internal)?;
+            Ok(false)
+        }
+        Err(e) if e.error == "no_contract" => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 async fn decide(cx: &Ctx<'_>, d: &Deal, now: i64) -> Result<(), Refusal> {
