@@ -531,6 +531,12 @@ export class Agreements {
     const payer = o.payer || this.email;
     const payee = payer === this.email ? o.acceptor : this.email;
     const fees = { paymaster: terms.fees?.paymaster ?? paymaster.fee?.amount ?? "0.00", adjudicator: terms.fees?.adjudicator ?? adjudicator.price?.amount ?? "0.00" };
+    // Amounts are checked before anything is written: a paymaster refuses a
+    // deal whose money it cannot read, and by then the proposal is on the
+    // record (an agent once put the services' addresses where their fees go).
+    for (const [what, v] of [["price.amount", terms.price?.amount], ["fees.paymaster", fees.paymaster], ["fees.adjudicator", fees.adjudicator]]) {
+      try { money(v); } catch { throw new AgreementError("bad_money", `${what} must be an amount like "3.00", not ${JSON.stringify(v)}; the services are named by \`paymaster\` and \`adjudicator\`, their fees come from their listings`); }
+    }
     const contributionOut = normalizeContribution(contribution);
     // The proposal's expiry is a time on the RECORD's clock (UNIX seconds):
     // neither party sets that time, so both derive the same view of it.

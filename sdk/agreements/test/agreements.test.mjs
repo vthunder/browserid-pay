@@ -341,3 +341,16 @@ test("the same goal asked for again is the one already in flight", async () => {
     assert.notEqual(w.alice.sdk.addGoal({ summary: "Get an article summarized" }).id, first.id);
   } finally { await w.close(); }
 });
+
+test("propose refuses money it cannot read before writing anything", async () => {
+  const w = await world();
+  try {
+    const before = w.chain.objects.length;
+    await assert.rejects(
+      w.alice.sdk.propose({ ...TERMS, fees: { paymaster: PAYMASTER, adjudicator: JUDGE } }, { acceptor: "bob@y.test" }),
+      (e) => e.code === "bad_money" && /fees\.paymaster/.test(e.message),
+    );
+    await assert.rejects(w.alice.sdk.propose({ ...TERMS, price: { amount: "$3", currency: "USD" } }, { acceptor: "bob@y.test" }), (e) => e.code === "bad_money");
+    assert.equal(w.chain.objects.length, before, "nothing written");
+  } finally { await w.close(); }
+});
