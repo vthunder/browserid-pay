@@ -105,7 +105,9 @@ pub async fn read_evidence(reader: &dyn ChainReader, id: &str, writers: &[&str])
         let path = evidence_path(id, writer);
         all.extend(reader.list_prefix(&path).await?.into_iter().filter(|o| o.path == path && o.creator == *writer));
     }
-    all.sort_by_key(|o| (o.block.is_none(), o.block, o.id.clone()));
+    // The record's order: block, then place in the block. Ids say nothing
+    // about order (a delivery and its acknowledgement can share a block).
+    all.sort_by_key(ObjectView::order);
     Ok(all)
 }
 
@@ -122,10 +124,10 @@ mod tests {
         fn put(&self, path: &str, id: &str, creator: &str, value: Value) {
             let mut objs = self.0.lock().unwrap();
             let block = objs.len() as u64 + 100;
-            objs.push(ObjectView { path: path.into(), id: id.into(), creator: creator.into(), grantor: None, value, confirmed: true, block: Some(block), time: Some(1_800_000_000) });
+            objs.push(ObjectView { path: path.into(), id: id.into(), creator: creator.into(), grantor: None, value, confirmed: true, block: Some(block), time: Some(1_800_000_000), position: None });
         }
         fn pending(&self, path: &str, id: &str, creator: &str, value: Value) {
-            self.0.lock().unwrap().push(ObjectView { path: path.into(), id: id.into(), creator: creator.into(), grantor: None, value, confirmed: false, block: None, time: None });
+            self.0.lock().unwrap().push(ObjectView { path: path.into(), id: id.into(), creator: creator.into(), grantor: None, value, confirmed: false, block: None, time: None, position: None });
         }
     }
     #[async_trait]
@@ -283,5 +285,21 @@ mod tests {
         // One party only, and the same party named twice.
         let bobs = read_evidence(&c, &id, &[BOB, BOB]).await.unwrap();
         assert_eq!(bobs.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), vec!["ev_c", "ev_b"]);
+    }
+
+    /// Two entries in one block are in the order the block carries them,
+    /// whatever their ids: a delivery, then the acknowledgement of it.
+    #[tokio::test]
+    async fn evidence_in_one_block_is_in_the_blocks_order() {
+        let id = agreement_id(&proposal());
+        let c = Fake::default();
+        let at = |path: String, eid: &str, who: &str, kind: &str, position: u32| ObjectView {
+            path, id: eid.into(), creator: who.into(), grantor: None, value: json!({ "kind": kind }),
+            confirmed: true, block: Some(7), time: Some(1_800_000_000), position: Some(position),
+        };
+        c.0.lock().unwrap().push(at(evidence_path(&id, ALICE), "ev_A", ALICE, "acknowledgement", 1));
+        c.0.lock().unwrap().push(at(evidence_path(&id, BOB), "ev_z", BOB, "delivery", 0));
+        let ev = read_evidence(&c, &id, &[ALICE, BOB]).await.unwrap();
+        assert_eq!(ev.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), vec!["ev_z", "ev_A"]);
     }
 }

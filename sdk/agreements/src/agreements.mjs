@@ -152,6 +152,13 @@ const identityOf = (x) => (typeof x === "string" ? x : x?.identity);
 /** A failed best-effort call, as a value: `{ error, detail }`. */
 const soft = (e) => ({ error: e?.code || "failed", detail: e?.message || String(e) });
 
+/** The record's order: block, then place in the block. Entries not landed
+ * come last. Ties (a daemon that does not serve places) keep their order. */
+function byRecordOrder(a, b) {
+  const big = Number.MAX_SAFE_INTEGER;
+  return ((a.block ?? big) - (b.block ?? big)) || ((a.position ?? big) - (b.position ?? big));
+}
+
 export class AgreementError extends Error {
   constructor(code, message) { super(message ? `${code}: ${message}` : code); this.code = code; }
 }
@@ -952,7 +959,7 @@ export class Agreements {
     if (!terms) throw new AgreementError("no_terms", "the private terms are not held locally and the proposal is not public");
     const [e, now] = await Promise.all([this.#entries(id, p), this.chain.now()]);
     // The payload's own `id` is the AGREEMENT id; the evidence id is the object id.
-    const evs = e.evidence.map((x) => ({ ...x.payload, agreement: x.payload?.id, id: x.id, block: x.block ?? null, time: x.time ?? null }));
+    const evs = e.evidence.map((x) => ({ ...x.payload, agreement: x.payload?.id, id: x.id, block: x.block ?? null, position: x.position ?? null, time: x.time ?? null }));
     if (p.v === 2) {
       const review = (p.schedule ?? terms.schedule)?.review_secs;
       const obs = (terms.obligations || []).map(({ deadline_at, ...o }) => o);
@@ -1541,7 +1548,7 @@ export class Agreements {
       schedule: p.schedule ?? p.terms?.schedule, roles: p.roles,
       approved_at: accepted && e.approved ? e.approved.time : null,
       approved_block: accepted && e.approved ? e.approved.block ?? null : null,
-      evidence: evidence.map((x) => ({ id: x.id, kind: x.payload?.kind, by: x.payload?.by, ok: x.payload?.ok, time: x.time ?? null, block: x.block ?? null })),
+      evidence: evidence.map((x) => ({ id: x.id, kind: x.payload?.kind, by: x.payload?.by, ok: x.payload?.ok, time: x.time ?? null, block: x.block ?? null, position: x.position ?? null })),
       now,
     }) : null;
     // The dispute that counts: v1's first, v2's the one that stopped the clock.
@@ -1752,8 +1759,7 @@ export class Agreements {
       // A party speaks only for itself: an entry saying it is `by` someone else is dropped.
       return objs.filter((o) => o.author === w && o.payload?.id === id && o.payload?.by === w);
     }));
-    const order = (o) => o.block ?? Number.MAX_SAFE_INTEGER;
-    return lists.flat().sort((a, b) => order(a) - order(b));
+    return lists.flat().sort(byRecordOrder);
   }
 
   /**
@@ -1886,7 +1892,7 @@ export function dealClock({ schedule, roles = {}, approved_at = null, approved_b
   const evs = evidence
     .map((x, seq) => ({ ...x, seq }))
     .filter((x) => Number.isFinite(x?.time))
-    .sort((a, b) => ((a.block ?? Number.MAX_SAFE_INTEGER) - (b.block ?? Number.MAX_SAFE_INTEGER)) || a.seq - b.seq);
+    .sort((a, b) => byRecordOrder(a, b) || a.seq - b.seq);
   const newRound = (round, start) => ({ round, starts_at: start, deliver_by: start + deliver_secs, delivery: null, delivered_at: null, review_by: null, ended: null, ended_at: null });
   const rounds = [newRound(0, approved_at)];
   const out = { ...base, rounds };

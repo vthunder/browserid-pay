@@ -1255,7 +1255,9 @@ fn derive(agreements: &[Obj], now: Option<i64>) -> Vec<Derived> {
             })
             .map(|(_, o)| *o)
             .collect();
-        evidence.sort_by_key(|o| (o.block, o.id.clone()));
+        // The record's order: block, then place in the block (a delivery and
+        // its acknowledgement can share a block, and ids say nothing).
+        evidence.sort_by_key(|o| (o.block, o.position, o.id.clone()));
         let kind = |o: &Obj| o.json().get("kind").and_then(|k| k.as_str()).unwrap_or("").to_string();
         let paid = approved.and_then(|_| after("paid"));
         // v2: the deal's clock, which also decides which dispute counts.
@@ -1624,6 +1626,7 @@ mod tests {
             content_schema: None,
             block,
             time: Some(at(block)),
+            position: None,
             object_hash: format!("h-{path}{id}"),
             value: Some(v),
             payload_text: String::new(),

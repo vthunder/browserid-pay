@@ -312,7 +312,7 @@ fn the_clock_reads_rounds_in_record_order() {
     };
     let ev = |block: u64, time: i64, by: &str, kind: &str| ObjectView {
         path: String::new(), id: format!("ev{block}"), creator: by.into(), grantor: None,
-        value: json!({ "kind": kind }), confirmed: true, block: Some(block), time: Some(time),
+        value: json!({ "kind": kind }), confirmed: true, block: Some(block), time: Some(time), position: None,
     };
     assert_eq!(clock(&d, 100, None, &[], 110), Clock::Open("approved"));
     assert_eq!(clock(&d, 100, None, &[], 111), Clock::Missed);

@@ -445,7 +445,7 @@ mod tests {
         T0 + block as i64 * 60
     }
     fn obj(path: &str, id: &str, block: u64, schema: &str, v: Value) -> Obj {
-        Obj { path: path.into(), id: id.into(), creator: "e".into(), content_schema: Some(schema.into()), block, time: Some(at(block)), object_hash: format!("h-{path}{id}"), value: Some(v), payload_text: String::new(), confirmed: true, related: vec![], owner_ref: None, grantor: None }
+        Obj { path: path.into(), id: id.into(), creator: "e".into(), content_schema: Some(schema.into()), block, time: Some(at(block)), object_hash: format!("h-{path}{id}"), value: Some(v), payload_text: String::new(), confirmed: true, related: vec![], owner_ref: None, grantor: None, position: None }
     }
     /// An entry written by `who` in its own place inside agreement `id`.
     fn entry(id: &str, who: &str, dir: &str, name: &str, block: u64, schema: &str, v: Value) -> Obj {

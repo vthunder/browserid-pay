@@ -146,7 +146,10 @@ export function normalizeView(v) {
   const time = v.confirmed === true && Number.isFinite(v.time) ? v.time : null;
   // Whose grant the entry was written under, when the writer acted for someone else.
   const grantor = typeof v.grantor === "string" && v.grantor && v.grantor !== author ? v.grantor : null;
-  return { path, id, payload, author, grantor, block: v.block ?? v.confirmed_block ?? null, time, landed: v.confirmed !== false, raw: v };
+  // `position`: the entry's place among the writes in its block. With
+  // `block` it is the record's order; absent while pending.
+  const position = v.confirmed !== false && Number.isInteger(v.position) ? v.position : null;
+  return { path, id, payload, author, grantor, block: v.block ?? v.confirmed_block ?? null, position, time, landed: v.confirmed !== false, raw: v };
 }
 
 /**

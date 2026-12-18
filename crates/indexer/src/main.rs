@@ -512,7 +512,7 @@ mod tests {
     }
 
     fn obj(path: &str, id: &str, block: u64, schema: Option<&str>, v: Value) -> Obj {
-        Obj { path: path.into(), id: id.into(), creator: "e".into(), content_schema: schema.map(String::from), block, time: Some(1_764_000_000 + block as i64 * 60), object_hash: format!("h{block}"), value: Some(v), payload_text: String::new(), confirmed: true, related: vec![], owner_ref: None, grantor: None }
+        Obj { path: path.into(), id: id.into(), creator: "e".into(), content_schema: schema.map(String::from), block, time: Some(1_764_000_000 + block as i64 * 60), object_hash: format!("h{block}"), value: Some(v), payload_text: String::new(), confirmed: true, related: vec![], owner_ref: None, grantor: None, position: None }
     }
 
     #[tokio::test]

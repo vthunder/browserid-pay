@@ -35,6 +35,13 @@ test("delivering, then review, then accepted by acknowledgement", () => {
   assert.deepEqual([c.state, c.accepted, c.accepted_at, c.turn, c.rounds[0].ended], ["accepted", "acknowledged", 1120, "paymaster", "accepted"]);
 });
 
+test("one block: the block's order decides, not the order the parties are read in", () => {
+  // The buyer's evidence is read first; the record has the delivery first.
+  const k = ev("k", "acknowledgement", "a", 1095, { ok: true, block: 7, position: 1 });
+  const d = ev("d1", "delivery", "b", 1095, { block: 7, position: 0 });
+  assert.equal(clock([k, d], 1100).state, "accepted");
+});
+
 test("silence: the window ends with nothing, and the delivery is accepted at its end", () => {
   const d = ev("d1", "delivery", "b", 1090);
   assert.equal(clock([d], 1140).state, "review", "the window's last second still counts");

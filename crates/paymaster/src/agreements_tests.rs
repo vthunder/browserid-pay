@@ -150,6 +150,7 @@ impl FakeChain {
         objs.push(ObjectView {
             path: path.into(), id: id.into(), creator: creator.into(), grantor: grantor.map(String::from), value,
             confirmed, block: confirmed.then_some(block), time: confirmed.then_some(time),
+            position: None,
         });
     }
     /// A confirmed entry its writer wrote in its own name.

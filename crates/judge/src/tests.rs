@@ -25,6 +25,7 @@ fn view(path: &str, id: &str, creator: &str, value: Value, landed: Option<(u64, 
         confirmed: landed.is_some(),
         block: landed.map(|l| l.0),
         time: landed.map(|l| l.1),
+        position: None,
     }
 }
 

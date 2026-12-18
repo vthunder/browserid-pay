@@ -32,6 +32,19 @@ pub struct ObjectView {
     /// payload is the writer's claim about itself and nothing validates it
     /// (`browserid-pay-e1ou`, `browserid-pay-m0zt`).
     pub time: Option<i64>,
+    /// The object's place among the writes in its block, `None` while it is
+    /// pending (or from a daemon that does not serve it). With `block` it is
+    /// the record's order: sort by [`ObjectView::order`], never by id.
+    pub position: Option<u32>,
+}
+
+impl ObjectView {
+    /// The record's order, for sorting: block, then place in the block, then
+    /// (only for a daemon that does not serve the place) id. Pending entries
+    /// come after every landed one.
+    pub fn order(&self) -> (bool, Option<u64>, Option<u32>, String) {
+        (self.block.is_none(), self.block, self.position, self.id.clone())
+    }
 }
 
 impl ObjectView {
@@ -95,6 +108,7 @@ impl DaemonReader {
             block: v["block"].as_u64(),
             // A time is honoured only on a confirmed entry.
             time: if v["confirmed"].as_bool().unwrap_or(false) { v["time"].as_i64() } else { None },
+            position: if v["confirmed"].as_bool().unwrap_or(false) { v["position"].as_u64().and_then(|p| u32::try_from(p).ok()) } else { None },
         })
     }
 }

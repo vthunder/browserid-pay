@@ -34,6 +34,10 @@ pub struct Obj {
     /// it through [`Obj::landed_at`].
     #[serde(default)]
     pub time: Option<i64>,
+    /// The object's place among the writes in its block: with `block`, the
+    /// record's order. Absent from a daemon that does not serve it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u32>,
     pub object_hash: String,
     #[serde(default)]
     pub value: Option<Value>,
