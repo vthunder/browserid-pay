@@ -39,7 +39,8 @@ struct App {
     /// Last test-credit funding per account (rate limit).
     funding: Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
     /// Deals being looked at again shortly after a party asked for a look.
-    following: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Deals being looked at every few seconds, and until when.
+    following: Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
     identity: Arc<chain::Identity>,
     /// Reads agreements off the record: the record, not the caller, is what a
     /// commit is checked against and what a settlement is decided from.
@@ -452,21 +453,34 @@ async fn agreement_look(State(app): State<App>, axum::extract::Path(id): axum::e
 /// A party asks for a look just after writing to the record (an
 /// acknowledgement, a dispute), usually before the entry has landed, so the
 /// first look finds nothing new. Look again every few seconds for a while,
-/// until the deal moves: otherwise the charge waits for the minute timer.
+/// until the deal is done: otherwise the charge waits for the minute timer.
+/// Not until it merely moves: an earlier entry landing (the delivery, just
+/// before the acknowledgement of it) moves it too.
+/// Each request (a later acknowledgement, say) runs the watch for three
+/// minutes from then.
 fn follow(app: &App, me: &str, id: &str, state: &str) {
     const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
-    const FOR: u32 = 24; // two minutes
-    if deals::done_state(state) || !app.following.lock().unwrap().insert(id.to_string()) {
+    const FOR: std::time::Duration = std::time::Duration::from_secs(180); // a write takes ~70 s to be final
+    if deals::done_state(state) {
         return;
     }
-    let (app, me, id, was) = (app.clone(), me.to_string(), id.to_string(), state.to_string());
+    let until = std::time::Instant::now() + FOR;
+    if app.following.lock().unwrap().insert(id.to_string(), until).is_some() {
+        return; // already watched: it now runs until the new time
+    }
+    let (app, me, id) = (app.clone(), me.to_string(), id.to_string());
     tokio::spawn(async move {
-        for _ in 0..FOR {
+        loop {
             tokio::time::sleep(EVERY).await;
             match deals::look(&app.ctx(&me), &id).await {
-                Ok(d) if d.state != was || deals::done_state(&d.state) => break,
+                Ok(d) if deals::done_state(&d.state) => break,
                 Ok(_) => {}
                 Err(e) => tracing::warn!(id, ?e, "following a deal"),
+            }
+            let mut following = app.following.lock().unwrap();
+            if following.get(&id).is_none_or(|t| std::time::Instant::now() >= *t) {
+                following.remove(&id);
+                return;
             }
         }
         app.following.lock().unwrap().remove(&id);

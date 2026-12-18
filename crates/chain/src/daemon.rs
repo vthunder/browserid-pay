@@ -105,7 +105,9 @@ impl DaemonReader {
             grantor: v["grantor"].as_str().filter(|g| !g.is_empty()).map(String::from),
             value: v.get("value").cloned().unwrap_or(Value::Null),
             confirmed: v["confirmed"].as_bool().unwrap_or(false),
-            block: v["block"].as_u64(),
+            // A pending entry has no place in the order yet (the daemon
+            // serves its head at submission there).
+            block: if v["confirmed"].as_bool().unwrap_or(false) { v["block"].as_u64() } else { None },
             // A time is honoured only on a confirmed entry.
             time: if v["confirmed"].as_bool().unwrap_or(false) { v["time"].as_i64() } else { None },
             position: if v["confirmed"].as_bool().unwrap_or(false) { v["position"].as_u64().and_then(|p| u32::try_from(p).ok()) } else { None },

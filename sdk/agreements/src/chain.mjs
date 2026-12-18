@@ -149,7 +149,11 @@ export function normalizeView(v) {
   // `position`: the entry's place among the writes in its block. With
   // `block` it is the record's order; absent while pending.
   const position = v.confirmed !== false && Number.isInteger(v.position) ? v.position : null;
-  return { path, id, payload, author, grantor, block: v.block ?? v.confirmed_block ?? null, position, time, landed: v.confirmed !== false, raw: v };
+  // A pending entry has no place in the record's order yet: the daemon
+  // serves its head at submission as `block`, which can be older than an
+  // entry submitted earlier that landed since.
+  const block = v.confirmed !== false ? (v.block ?? v.confirmed_block ?? null) : null;
+  return { path, id, payload, author, grantor, block, position, time, landed: v.confirmed !== false, raw: v };
 }
 
 /**

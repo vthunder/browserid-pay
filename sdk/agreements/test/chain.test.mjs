@@ -14,7 +14,8 @@ function fakeDaemon({ preconfirms }) {
     if (u.pathname === "/v1/head") return json(200, { block: 10, time: 1_800_000_500 });
     if (u.pathname === "/v1/list") return json(200, [
       { path: "/agreements/a/x/", id: "one", value: { v: 1 }, confirmed: true, block: 9, time: 1_800_000_000 },
-      { path: "/agreements/a/y/", id: "two", value: { v: 2 }, confirmed: false },
+      // The daemon serves its head at submission as a pending entry's block.
+      { path: "/agreements/a/y/", id: "two", value: { v: 2 }, confirmed: false, block: 3 },
     ]);
     return json(404, {});
   };
