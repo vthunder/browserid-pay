@@ -30,6 +30,12 @@ pub fn is_record(audience: &str) -> bool {
     audience.starts_with("https://") || audience.starts_with("http://")
 }
 
+/// The scopes a service's grant for `audience` carries: one for the record,
+/// `sbo` for an SBO repo.
+pub fn scopes(audience: &str, sbo: &[&str]) -> Vec<String> {
+    if is_record(audience) { vec!["record:write".to_owned()] } else { sbo.iter().map(|s| (*s).to_owned()).collect() }
+}
+
 const EVIDENCE: [Kind; 8] = [Kind::Delivery, Kind::Acknowledgement, Kind::Changes, Kind::Dispute, Kind::Response, Kind::ReplaceAdjudicator, Kind::Handoff, Kind::Receipt];
 
 fn kind_name(kind: Kind) -> String {

@@ -23,6 +23,11 @@ pub async fn ensure_listing(
     kind: &str,
     want: &Value,
 ) -> Result<()> {
+    // The Dulybound record keeps deals only: there the service's own
+    // well-known document is its listing.
+    if crate::record::is_record(chain_audience) {
+        return Ok(());
+    }
     let Some(me) = identity.email().await else { return Ok(()) };
     let path = listing_path(kind, &me);
     if let Some(existing) = reader.get_object(&path, LISTING_ID).await? {

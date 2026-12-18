@@ -31,6 +31,11 @@ impl ChainPublisher {
     }
 
     async fn attest(&self, subject: &str, kind: &str, value: Value) {
+        // The Dulybound record keeps deals only: a reputation there is
+        // worked out from the deals' own entries.
+        if chain::is_record(&self.chain_audience) {
+            return;
+        }
         let Some(me) = self.identity.email().await else { return };
         let payload = json!({
             "subject": subject, "type": kind, "value": value,
@@ -99,6 +104,11 @@ impl Publisher for ChainPublisher {
     }
 
     async fn attest(&self, subject: &str, kind: &str, value: Value) {
+        // The Dulybound record keeps deals only: a reputation there is
+        // worked out from the deals' own entries.
+        if chain::is_record(&self.chain_audience) {
+            return;
+        }
         ChainPublisher::attest(self, subject, kind, value).await;
     }
 
@@ -155,12 +165,7 @@ pub fn provision_spec(cfg: &Config) -> ProvisionSpec {
         message: "The paymaster for browserid-pay agreements: it posts what it has approved, charged and settled, and settlement attestations, to the dsp.fyi database. Name it and pick which of your identities delegates; it acts as its own identity, attributed to you.".into(),
         grants: vec![browserid_agent::GrantRequest {
             audience: cfg.chain_audience.clone(),
-            scopes: vec![
-                "action:post".into(),
-                "path:/agreements/**".into(),
-                "path:/providers/paymasters/**".into(),
-                "path:/u/*/attestations/**".into(),
-            ],
+            scopes: chain::record::scopes(&cfg.chain_audience, &["action:post", "path:/agreements/**", "path:/providers/paymasters/**", "path:/u/*/attestations/**"]),
         }],
     }
 }

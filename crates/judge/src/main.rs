@@ -208,12 +208,7 @@ fn router(app: App) -> Router {
 fn provision_spec(cfg: &Config) -> ProvisionSpec {
     let mut grants = vec![browserid_agent::GrantRequest {
         audience: cfg.chain_audience.clone(),
-        scopes: vec![
-            "action:post".into(),
-            "path:/agreements/**".into(),
-            "path:/providers/adjudicators/**".into(),
-            "path:/u/*/attestations/**".into(),
-        ],
+        scopes: chain::record::scopes(&cfg.chain_audience, &["action:post", "path:/agreements/**", "path:/providers/adjudicators/**", "path:/u/*/attestations/**"]),
     }];
     for c in &cfg.paymasters {
         grants.push(browserid_agent::GrantRequest { audience: c.clone(), scopes: vec!["login".into()] });
@@ -669,6 +664,10 @@ async fn rule_inner(app: &App, id: &str, due: Due) -> anyhow::Result<()> {
             "reveals_matched": if p != &due.disputed_by { other_opened_its_own } else { true },
         });
         let payload = json!({ "subject": p, "type": "agreement:ruled", "value": value, "issued_at": cases::now(), "expires": null, "issuer": me });
+        // The Dulybound record keeps deals only: no attestations there.
+        if chain::is_record(&app.cfg.chain_audience) {
+            continue;
+        }
         let spec = WriteSpec { path: format!("/u/{me}/attestations/{p}/"), id: "agreement:ruled".into(), schema: "attestation.v1".into(), payload: serde_json::to_vec(&payload)? };
         if let Err(e) = app.actor.post(spec).await {
             tracing::warn!("attestation for {p} not submitted: {e:#}");
