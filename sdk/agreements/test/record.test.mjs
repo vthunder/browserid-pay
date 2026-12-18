@@ -60,5 +60,11 @@ test("on the record: changes asked for, a second delivery, then a dispute and a 
     assert.equal(s.stage, "disputed", JSON.stringify(s).slice(0, 400));
     // What the record refuses, the SDK reports under the record's rule.
     await assert.rejects(w.bob.sdk.deliver(p.id, { content: "again" }), (e) => { assert.ok(e.code, String(e)); return true; });
+    // Bob answers; the adjudicator rules; the paymaster carries the ruling out.
+    await w.bob.sdk.respond(p.id, { note: "ten were sent the second time", reveal: true });
+    let st;
+    for (let i = 0; i < 30 && (st = await w.alice.sdk.status(p.id)).stage !== "paid"; i++) { await new Promise((r) => setTimeout(r, 150)); await w.settled(); }
+    assert.deepEqual([st.stage, st.outcome], ["paid", "ruled"], JSON.stringify(w.errors) + JSON.stringify(st).slice(0, 300));
+    assert.deepEqual(w.errors, []);
   } finally { await w.close(); }
 });
