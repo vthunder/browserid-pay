@@ -10,6 +10,7 @@ pub mod identity;
 pub mod listing;
 pub mod note;
 pub mod provision;
+pub mod record;
 pub mod ruling;
 pub mod seal;
 pub mod terms;
@@ -18,6 +19,7 @@ pub use daemon::{ChainReader, ChainWriter, DaemonReader, DaemonWriter, LogWriter
 pub use identity::{assemble_device_wire, Identity, ProvisionSpec, SetupState, StoredGrant, StoredIdentity, WriteSpec};
 pub use listing::{ensure_listing, listing_path, LISTING_ID};
 pub use provision::{Pending, Provisioned};
+pub use record::{is_record, RecordReader, RecordWriter};
 
 /// `+` in a query string decodes to a space; the repo selector carries one.
 pub fn encode_repo(repo: &str) -> String {

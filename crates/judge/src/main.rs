@@ -106,9 +106,17 @@ async fn main() -> anyhow::Result<()> {
     // Writes go through the daemon (it holds the repo's TurboDA credentials and
     // refreshes issuer DNSSEC evidence ahead of the write). `JUDGE_SUBMIT_URL`
     // points a dev build at a stub daemon's submit route.
-    let writer: Arc<dyn ChainWriter> = match std::env::var("JUDGE_SUBMIT_URL") {
-        Ok(url) if cfg.dev => Arc::new(chain::DaemonWriter::at_url(&url)),
-        _ => Arc::new(chain::DaemonWriter::new(&cfg.daemon, &cfg.chain_audience)),
+    // When the audience is a record's address (https://…), read and write
+    // the Dulybound record instead of an SBO daemon.
+    let (reader, writer): (Arc<dyn chain::ChainReader>, Arc<dyn ChainWriter>) = match chain::record::open(&cfg.chain_audience, identity.clone(), cfg.dev)? {
+        Some(record) => record,
+        None => (
+            Arc::new(chain::DaemonReader::new(&cfg.daemon, &cfg.chain_audience)),
+            match std::env::var("JUDGE_SUBMIT_URL") {
+                Ok(url) if cfg.dev => Arc::new(chain::DaemonWriter::at_url(&url)),
+                _ => Arc::new(chain::DaemonWriter::new(&cfg.daemon, &cfg.chain_audience)),
+            },
+        ),
     };
     let ruler: Arc<dyn Ruler> = match std::env::var("JUDGE_FAKE_RULING") {
         Ok(j) if cfg.dev => {
@@ -122,7 +130,7 @@ async fn main() -> anyhow::Result<()> {
         cases,
         seal: Arc::new(seal),
         identity: identity.clone(),
-        reader: Arc::new(chain::DaemonReader::new(&cfg.daemon, &cfg.chain_audience)),
+        reader,
         writer: writer.clone(),
         actor: Arc::new(Provisioned { identity: identity.clone(), writer, chain_audience: cfg.chain_audience.clone() }),
         ruler,

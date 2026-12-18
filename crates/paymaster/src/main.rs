@@ -108,10 +108,17 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&data)?;
     carry_over_old_name(&data.join("paymaster-credential.json"));
     let identity = Arc::new(chain::Identity::new(data.join("paymaster-credential.json")));
-    let reader: Arc<dyn chain::ChainReader> = Arc::new(chain::DaemonReader::new(&cfg.daemon, &cfg.repo));
-    let writer: Arc<dyn chain::ChainWriter> = match std::env::var("PAY_SUBMIT_URL") {
-        Ok(url) if cfg.dev => Arc::new(chain::DaemonWriter::at_url(&url)),
-        _ => Arc::new(chain::DaemonWriter::new(&cfg.daemon, &cfg.repo)),
+    // When the repo is a record's address (https://…), read and write the
+    // Dulybound record instead of an SBO daemon.
+    let (reader, writer): (Arc<dyn chain::ChainReader>, Arc<dyn chain::ChainWriter>) = match chain::record::open(&cfg.repo, identity.clone(), cfg.dev)? {
+        Some(record) => record,
+        None => (
+            Arc::new(chain::DaemonReader::new(&cfg.daemon, &cfg.repo)),
+            match std::env::var("PAY_SUBMIT_URL") {
+                Ok(url) if cfg.dev => Arc::new(chain::DaemonWriter::at_url(&url)),
+                _ => Arc::new(chain::DaemonWriter::new(&cfg.daemon, &cfg.repo)),
+            },
+        ),
     };
     let publisher = Arc::new(publish::ChainPublisher {
         identity: identity.clone(),

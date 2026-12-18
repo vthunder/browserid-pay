@@ -32,6 +32,9 @@ base64 = "0.22"
 rand = "0.8"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
+# The Dulybound record (vthunder/dulybound-record). It brings its own copy of browserid-core (a newer rev) until sbo-core goes and the pins above can move to that rev.
+record-client = { git = "https://github.com/vthunder/dulybound-record", rev = "613658d2c077f369a636f5a8c56a296ee7838c38" }
+record-core = { git = "https://github.com/vthunder/dulybound-record", rev = "613658d2c077f369a636f5a8c56a296ee7838c38" }
 # The SBO reference implementation (vthunder/sbo), pinned by rev like mingo does.
 sbo-core = { git = "https://github.com/vthunder/sbo", rev = "82e2b9e5498206175cef3a8f23b4596fc10fa3b8", default-features = false }
 ml-kem = { version = "0.2", features = ["deterministic"] }

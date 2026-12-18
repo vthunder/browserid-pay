@@ -172,6 +172,10 @@ impl Identity {
             .assertion_with_access_seed(chain_audience)
             .await
             .map_err(|e| anyhow!("minting access cert for {chain_audience}: {e}"))?;
+        // The Dulybound record takes a signed entry; SBO takes an envelope.
+        if crate::record::is_record(chain_audience) {
+            return crate::record::sign_entry(spec, &owner, &presentation, &seed);
+        }
         assemble_device_wire(&seed, &presentation, spec, &owner)
     }
 }
