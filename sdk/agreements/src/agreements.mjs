@@ -194,6 +194,8 @@ export class Agreements {
     this.agent = o.agent;
     this.http = o.http || fetch;
     this.chain = o.chain || new DaemonChain({ http: this.http });
+    // Reading the Dulybound record takes a grant too, so it asks for one first.
+    if (typeof this.chain.attach === "function") this.chain.attach(this.agent, { ensure: () => this.#ensureChainWarrant() });
     this.repo = o.repo || this.chain.repo || DEFAULTS.repo;
     this.broker = o.broker || "https://browserid.me";
     this.manager = o.manager ? String(o.manager).replace(/\/+$/, "") : null;
@@ -329,7 +331,7 @@ export class Agreements {
   async #ensureChainWarrant() {
     const aud = this.repo;
     if (await this.managedGrant(aud)) return;
-    const want = CHAIN_SCOPES(this.email);
+    const want = typeof this.chain.scopes === "function" ? this.chain.scopes() : CHAIN_SCOPES(this.email);
     // Check the SCOPES, not just the audience. Holding *a* warrant for this
     // ledger says nothing about whether it covers what we are about to write:
     // when the scope list widened (the `/u/` namespace move, then
@@ -344,6 +346,16 @@ export class Agreements {
 
   async post(path, id, payload, schema, opts = {}) {
     await this.#ensureChainWarrant();
+    // The Dulybound record takes entries, not signed objects at paths.
+    if (typeof this.chain.write === "function") {
+      try {
+        const { submission } = await this.chain.write({ path, id, payload, schema });
+        return { submission, path, id };
+      } catch (e) {
+        if (e?.name === "Error" || !e?.code) throw e;
+        throw new AgreementError(e.code, e.detail);
+      }
+    }
     const { presentation, accessKey } = await this.agent.assertionWithAccessKey(this.repo);
     const body = Buffer.from(JSON.stringify(payload));
     const { wire } = buildEnvelope({

@@ -8,7 +8,7 @@ import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { KeyPair } from "@browserid-ng/agent";
 import {
-  Agreements, MemoryChain, presentationRecords, CHAIN_SCOPES, agreementId, isAgreementId, writerPath, evidencePath, totalOf,
+  Agreements, MemoryChain, canonicalize, presentationRecords, CHAIN_SCOPES, agreementId, isAgreementId, writerPath, evidencePath, totalOf,
   commitment, combineParts, termsParts, termsCommitment, contentCommitment, generateSealingKey, open,
   isSealedRuling, openRuling, rulingKey, sealRuling, dealClock, scheduleFor, longestRun, HOLD_MARGIN_SECS, UNPAID_AFTER_SECS,
 } from "../index.mjs";
@@ -241,7 +241,7 @@ export async function fakePaymaster(chain, { identity = PAYMASTER, fee = "0.50",
     const money = p.mode === "public" ? termsParts(p.terms).money : terms?.money;
     if (p.mode !== "public" && (!money || combineParts(commitment(money), terms.rest_hash) !== p.commitment)) return refuse(409, "terms_mismatch");
     for (const k of ["fees", "contribution", "payment", "schedule"]) {
-      if (p[k] !== undefined && JSON.stringify(p[k]) !== JSON.stringify(money[k])) return refuse(409, "terms_mismatch");
+      if (p[k] !== undefined && canonicalize(p[k]) !== canonicalize(money[k])) return refuse(409, "terms_mismatch");
     }
     if (minor(money.fees?.paymaster ?? "0") < minor(fee)) return refuse(409, "fee_too_low");
     if (money.price.currency !== "USD" || cap.currency !== "USD") return refuse(409, "unsupported_currency");
@@ -317,7 +317,7 @@ export async function fakePaymaster(chain, { identity = PAYMASTER, fee = "0.50",
     }
     const a = await readAgreement(chain, id);
     const evs = a.evidence.map((x) => ({ id: x.id, kind: x.payload.kind, by: x.payload.by, ok: x.payload.ok, time: x.time, block: x.block }));
-    const clock = dealClock({ schedule: a.p.schedule, roles: a.p.roles, approved_at: a.approved.time, evidence: evs, now });
+    const clock = dealClock({ schedule: a.p.schedule, roles: a.p.roles, approved_at: a.approved.time, approved_block: a.approved.block, evidence: evs, now });
     if (clock.state === "accepted") { await charge(id, e, clock.accepted, e.price); return e; }
     if (clock.state === "missed") { e.state = "ended"; if (e.held) account(e.payerAccount).balance += totalOf(e.money); return e; }
     if (clock.state !== "disputed") { e.state = { delivering: clock.round ? "changes" : "approved", review: "delivered" }[clock.state]; return e; }
