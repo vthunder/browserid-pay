@@ -191,6 +191,12 @@ export function createAgreementsServer({ env = process.env, hosted = false } = {
       const a = sdk();
       refreshGrants(agentRef, savedRef);
       let out = await fn(a);
+      // An answer that sends the agent to wait is what it last saw of the
+      // record: the wait measures from here, not from when it starts. Taken
+      // at the start of the wait instead, a slow first read folded in the
+      // acceptance that came meanwhile, and the buyer slept through it
+      // (Dulybound run 11, 82 s).
+      if (out && typeof out === "object" && typeof out.then === "string" && /await_change/.test(out.then)) await remember(a);
       // Only while a grant is refused does the answer change shape (a list is
       // then wrapped as `result`), so the refusal is never out of sight.
       if (grantProblems.size) {
@@ -813,8 +819,14 @@ export function createAgreementsServer({ env = process.env, hosted = false } = {
     return step.action === "none" ? thenWait(step, "call await_change and leave it running: it returns the moment something needs you") : step;
   }
 
-  // The record as next_step last saw it; see next_step.
+  // The record as the agent last saw it: when next_step answered, or a tool
+  // that told it to wait. await_change wakes at once if it has moved since.
   let lastSeen = null;
+  async function remember(a) {
+    const ids = [...new Set([...(await a.mine().catch(() => [])), ...localAgreements()])];
+    const fingerprint = await a.chainFingerprint(ids).catch(() => null);
+    if (fingerprint) lastSeen = { at: Date.now(), fingerprint };
+  }
 
   // Agreements this agent keeps terms for: every one it proposed or accepted.
   function localAgreements() {
@@ -872,7 +884,7 @@ export function createAgreementsServer({ env = process.env, hosted = false } = {
     // Measured against what next_step last saw, when it answered recently.
     if (lastSeen?.fingerprint && Date.now() - lastSeen.at < 10 * 60 * 1000 && fingerprint && fingerprint !== lastSeen.fingerprint) {
       lastSeen = null;
-      return { changed: true, reason: "chain", why: "the other side's entry on one of your agreements reached the record since next_step answered", then: "call next_step" };
+      return { changed: true, reason: "chain", why: "the other side's entry on one of your agreements reached the record since your last answer", then: "call next_step" };
     }
     lastSeen = null;
     const quiet = await a.quietUntil().catch(() => null);
